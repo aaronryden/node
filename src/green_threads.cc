@@ -2591,22 +2591,10 @@ class GreenThreadPool {
 
 void GreenThreadPool::WorkerEntry(GreenThreadPool* self, int worker_id) {
   vi::GreenScheduler* sched = self->schedulers_[worker_id].get();
-  // Hold the green isolate current ONLY when bodies run concurrently -- the
-  // GT_TRUE_PARALLEL path (ParallelBodyDispatchActive), where N OS workers drive
-  // bodies on the SAME green isolate at once. Each worker must then attribute its
-  // running GT to this worker's own PerIsolateThreadData (invariant I1) via
-  // CurrentGreenThread()/SetCurrentGreenThread(), instead of the shared
-  // process-wide g_current_green_thread_ slot. Without it, every worker reads and
-  // writes ONE shared "current GT": a body dispatched to one worker is seen by
-  // another as its own current and RunGreenThread() runs it a second time on a
-  // concurrent thread. iteration_count_ is a plain non-atomic uint32_t, so the
-  // two writers race (lost update -> a GreenJSEntry reads a torn iter before the
-  // body completed) -> the SIGSEGV / empty-result crash we were chasing. Under
-  // green_thread_mode several workers Enter/Exit this isolate concurrently on
-  // purpose -- each worker's EntryStackItem chain routes to its own
-  // PerIsolateThreadData, so the shared scope keeps scheduler bookkeeping
-  // worker-local.
-  //
+  // Serialized guards (CoW writer scope, one body at a time) never set
+  // ParallelBodyDispatchActive, so no scope is held here and the shared-global
+  // slot is exactly what the CoW machinery relies on -- that path stays
+  // byte-for-byte the pre-pool behavior.
   // Serialized guards (CoW writer scope, one body at a time) never set
   // ParallelBodyDispatchActive, so no scope is held here and the shared-global
   // slot is exactly what the CoW machinery relies on -- that path stays
@@ -2927,15 +2915,22 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       int requested = atoi(wenv);
       if (requested > 0) num_workers = requested;
     }
-    // TRUE-CPU-PARALLEL opt-in (GT_TRUE_PARALLEL): the discriminator dispatches
-    // allocation-light, already-optimized bodies that touch no shared-writer
-    // state, so it is safe to skip the whole-body GreenThreadCowSharedWriterScope
-    // and let the N OS workers run concurrently. Guarded by an explicit opt-in on
-    // purpose -- the allocation-heavy concurrent suite trips shared-compilation
-    // (OSR) races without the whole-body serialize, so it stays serialized unless
-    // it opts in. Set before the workers spawn (thread-create happens-before) and
-    // cleared after the join, so setup/teardown keep the shared impl routing.
+    // A concurrent pool drive (num_workers > 1) on the SHARED green heap runs N
+    // bodies' first baseline/OSR compilation at once. That compilation mutates
+    // process-global compile state (map tiering, feedback vectors, the
+    // JSDispatchTable) off the whole-body CoW writer scope -- which only guards
+    // CoW heap writes, not V8's shared JIT tables -- so workers racing Compile
+    // clobber a shared Map and the green isolate's native_context reads a torn
+    // map (MapWord 0xffffffffffffffff) -> SIGSEGV in RunTasks (test-green-
+    // threads-concurrency, ~13% of runs under GT_SHARED_HEAP=1). The same two
+    // protections the GT_TRUE_PARALLEL path takes -- suspend concurrent
+    // compilation and prime ONE body on the embedding thread so every worker
+    // reads already-optimized Code instead of compiling -- apply here too, but
+    // WITHOUT ParallelBodyDispatchActive() so the whole-body writer scope stays
+    // engaged for bodies that write shared captured objects (unlike GT_TRUE_
+    // PARALLEL, whose un-serialized writer path is unsafe for those).
     const bool true_parallel = ::getenv("GT_TRUE_PARALLEL") != nullptr;
+    const bool concurrent_drive = num_workers > 1;
     if (true_parallel) {
       vi::GreenThreadCow::SetParallelBodyDispatchActive(true);
       // M2Probe's parallel path keeps every body entry serial with respect to
@@ -2960,6 +2955,10 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       // green_ms and destroy the speedup metric, so prime just the first.
       if (!g_gt_registry.empty())
         PrimeBody(g_gt_registry.begin()->second);
+    } else if (concurrent_drive) {
+      vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
+      if (!g_gt_registry.empty())
+        PrimeBody(g_gt_registry.begin()->second);
     }
 
     GreenThreadPool pool;
@@ -2967,6 +2966,8 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
 
     if (true_parallel) {
       vi::GreenThreadCow::SetParallelBodyDispatchActive(false);
+      vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
+    } else if (concurrent_drive) {
       vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
     }
   }
