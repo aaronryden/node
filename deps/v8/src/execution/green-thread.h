@@ -75,6 +75,23 @@ class GreenThread {
   // Iteration counter.
   uint32_t iteration_count() const { return iteration_count_; }
   void increment_iteration_count() { iteration_count_++; }
+  // Set once, atomically, in GreenJSEntry so exactly one draw runs the body
+  // even if the same GT is driven concurrently by more than one worker under a
+  // torn iteration_count_. The old iteration_count()>=2 phase gate could bail
+  // on the first draw and skip the body, leaving result_p empty -> SIGSEGV.
+  bool body_claimed() const { return body_claimed_.load(std::memory_order_acquire); }
+
+  // Atomically claim this GT's body so exactly one draw (worker) runs it.
+  // Returns true for the winner (which then executes the body) and false if
+  // another worker already claimed it (which then skips). GreenJSEntry uses this
+  // as its phase gate, replacing the torn iteration_count_ check. Implemented
+  // here (rather than as friend access to body_claimed_) because GreenJSEntry
+  // lives in an anonymous namespace and so cannot be named as a friend.
+  bool claim_body() {
+    bool expected = false;
+    return body_claimed_.compare_exchange_strong(expected, true,
+                                                 std::memory_order_acq_rel);
+  }
   GreenThread(Isolate* isolate);
   ~GreenThread();
 
@@ -253,6 +270,12 @@ class GreenThread {
   // Iteration counter: incremented each time RunGreenThread is called.
   // Used by the entry function to track which phase to execute.
   uint32_t iteration_count_ = 0;
+
+  // Set once, atomically, in GreenJSEntry so exactly one draw runs the body
+  // even if the same GT is driven concurrently by more than one worker under a
+  // torn iteration_count_. The old iteration_count()>=2 phase gate could bail
+  // on the first draw and skip the body, leaving result_p empty -> SIGSEGV.
+  std::atomic<bool> body_claimed_{false};
 
   // COW state.
   HeapRefTable* cow_ref_table_;

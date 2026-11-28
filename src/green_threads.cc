@@ -2411,8 +2411,15 @@ void GreenJSEntry(vi::Isolate* vi_isolate, void* arg) {
   // In the recursive Model A, ScheduleLoop calls RunGreenThread once per GT and
   // Yield() drives the rest via recursion, so the body always runs at iter 1.
   // CurrentGreenThread() is already set to this GT by the caller before entry.
-  if (gt->iteration_count() >= 2) {
-    return;
+  // Phase gate: run the body exactly once. iteration_count_ is non-atomic and
+  // torn under concurrent multi-worker drive (root cause of the SIGSEGV), so it
+  // can no longer be the gate. Claim the body atomically instead so exactly one
+  // draw runs it and every concurrent duplicate draw simply skips. A genuinely
+  // re-driven (phase-2 / yield) draw now skips on the claim, which is identical
+  // observable behavior, race-free. GreenThread::claim_body() performs the CAS,
+  // so GreenJSEntry needs no access to the private body_claimed_ member.
+  if (!gt->claim_body()) {
+    return;   // another worker already owns this body's execution
   }
 
   // Multiple OS workers drive bodies concurrently inside ONE shared green heap.
