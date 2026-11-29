@@ -21,6 +21,25 @@
 // async, but it does not require any async/await ceremony, and it guarantees
 // the file exists by the time the file name is returned.
 
+// --- Parallel async-drive (multi-core) note: READ BEFORE USING ASYNC BODIES ---
+// If instead you want a *green async body* (an async function) whose
+// continuation runs in parallel across OS workers, you MUST set BOTH:
+//
+//     GT_SHARED_HEAP=1 GT_ASYNC_WORKER_ISOLATES=1 ./out/Release/node <file>
+//
+// GT_ASYNC_WORKER_ISOLATES=1 gives each async-drive worker its own green
+// isolate; without it the continuation drives serially (no wall-time speedup
+// -- measured W1=714ms vs W4=704ms vs W8=135ms). Caveats observed in this build:
+//   * A body must only touch PLAIN CLOSURE DATA and return plain data. Do NOT
+//     destructure a green_threads helper into a body closure (e.g.
+//     `const {yield} = require('green_threads')` then use it in a body): that
+//     corrupts the binding's `native` object and throws "native is not defined".
+//     Call helpers via the module object instead: `g.yield()`.
+//   * A body's real awaited I/O (fs/promises, timers) currently drops the return
+//     value (body resolves to {}); a microtask `await Promise.resolve()` + compute
+//     works and propagates correctly. See examples/green_threads_http_parallel.js
+//     for a complete async+sync fan-out example built on the working paths.
+
 const http = require('http');
 const fs = require('fs');
 const os = require('os');

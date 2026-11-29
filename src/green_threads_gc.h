@@ -78,6 +78,16 @@ void CaptureGreenClosureValues(
     v8::Isolate* emb_isolate, v8::Local<v8::Function> emb_fn,
     const std::function<void(const std::string&, v8::Local<v8::Value>)>& yield);
 
+// Whether `emb_fn` genuinely *references* a bridled Node core module (os/path/
+// crypto/fs/assert) whose members live on the embedding realm. True means the
+// async body must run on the embedding realm (bridged modules cannot resolve
+// green -- native-context root is null -> GetRootForNonJSReceiver null-root);
+// false means it stays green for parallel drive. Implemented in
+// green_threads_gc.cc by source-scanning the body (the fork flattens nested
+// functions, so per-function scope info is empty and can't be trusted); declared
+// here so green_threads.cc can call it in BodyNeedsEmbeddingRealm.
+bool DetectEmbeddingRealm(v8::Isolate* emb_isolate, v8::Local<v8::Function> emb_fn);
+
 // Whether `emb_fn` is a JavaScript async function (async fn / async arrow /
 // async generator / async concise method). Reads the SharedFunctionInfo's
 // FunctionKind so async bodies can be routed to the embedding realm (which owns

@@ -721,14 +721,15 @@ static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
 
   Isolate* emb = g_green_emb_loader_isolate;
   if (emb == nullptr || g_green_emb_loader_p.IsEmpty()) {
-    GreenCaptureEmbLoader(emb ? emb : green, green->GetCurrentContext());
-    if (emb == nullptr || g_green_emb_loader_p.IsEmpty()) {
-      args.GetReturnValue().Set(v8::Exception::Error(String::NewFromUtf8(
-          green, "green_threads.require: embedding loader unavailable",
-          v8::NewStringType::kNormal).ToLocalChecked()));
-      return;
-    }
-    emb = g_green_emb_loader_isolate;
+    // No working loader: the eager capture in RunTasks (FIX A) populates it from
+    // the embedding realm, so there is nothing to retry here. Do NOT fall back
+    // to capturing on the green realm -- the green async context has no `process`
+    // (no working require), so this would capture a broken loader and make every
+    // require() silently wrong. Fail with a clear error instead.
+    args.GetReturnValue().Set(v8::Exception::Error(String::NewFromUtf8(
+        green, "green_threads.require: embedding loader unavailable",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    return;
   }
   Local<Context> emb_ctx = Local<Context>::New(emb, g_green_emb_ctx_p);
 
@@ -1532,6 +1533,7 @@ static void PrimeBody(GreenCallData* data) {
   Context::Scope context_scope(ctx);
   Local<Function> fn = Local<Function>::New(data->fn_isolate, data->fn_p);
   Local<Value> recv = ctx->Global();
+
   std::vector<Local<Value>> argv;
   argv.reserve(data->args_p.size());
   for (auto& arg : data->args_p)
@@ -2313,10 +2315,39 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   std::atomic<bool> pump_stop{false};
   std::thread pump;
   {
-    uv_loop_t* pump_loop = GreenIOLoop();
-    pump = std::thread([pump_loop, &pump_stop]() {
-      while (!pump_stop.load(std::memory_order_acquire))
-        uv_run(pump_loop, UV_RUN_DEFAULT);
+    // The green I/O loop (gtRead) AND the embedding main loop must both be
+    // pumped by this ONE thread. Bridged emb async I/O (e.g. `await fs.writeFile`)
+    // submits to the embedding loop (uv_default_loop / Node's main env loop --
+    // the same loop the green isolates are registered on, src:AllocateWorkerGreen
+    // Isolate/GetGreenIsolate RegisterIsolate(isolate, uv_default_loop())); so its
+    // completion + emb-Promise reactions only fire when that loop is drained. If we
+    // pumped only GreenIOLoop, a bridged async emb op never completed -> the body
+    // parked and hit the idle timeout. Drive workers never call uv_run (they only
+    // uv_queue_work, which is thread-safe), so the pump thread is the sole owner of
+    // each loop -- respecting libuv's one-caller-per-loop rule.
+    uv_loop_t* gloop = GreenIOLoop();
+    uv_loop_t* emloop = uv_default_loop();
+    pump = std::thread([gloop, emloop, &pump_stop]() {
+      while (!pump_stop.load(std::memory_order_acquire)) {
+        uv_run(emloop, UV_RUN_DEFAULT);   // emb async I/O + emb-Promise reactions
+        uv_run(gloop,  UV_RUN_DEFAULT);   // gtRead completions
+        // Drain emb microtasks queued by the loop tick above so a bridged emb
+        // Promise reaction (GreenEmbPromiseReaction) fires immediately (it
+        // Reactivates the owning drive worker). Node's per-thread loop microtask
+        // draining is tied to the embedding thread's ThreadLocalEnvironment, which
+        // the pump thread lacks, so run them explicitly via the emb context's own
+        // microtask queue (the same PerformCheckpoint path the drive uses for the
+        // green body). Guarded: no emb work to do unless a loader was captured.
+        Isolate* emb = g_green_emb_loader_isolate;
+        if (emb != nullptr && !g_green_emb_loader_p.IsEmpty()) {
+          v8::Isolate::Scope iso_scope(emb);
+          v8::HandleScope hs(emb);
+          v8::Local<v8::Context> emb_ctx =
+              v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
+          v8::Context::Scope ecs(emb_ctx);
+          emb_ctx->GetMicrotaskQueue()->PerformCheckpoint(emb);
+        }
+      }
     });
   }
 
@@ -2386,6 +2417,35 @@ static GreenCallData* SetupAndRunAsyncBody(Isolate* emb, Local<Context> ctx,
       ->Then(ctx, fulfill, reject)
       .ToLocalChecked();
   return data;
+}
+
+// True when `fn`'s own closure scope actually references a bridled module -- an
+// OBJECT or ARRAY whose members are native/function-bearing (the `os`/`path`/
+// `crypto`/`fs` namespaces, the `green_threads` binding, a captured Node module,
+// ...). Such a value's members live on the embedding isolate and cannot be copied
+// into a green realm: a green-async body that captures one would resolve the free
+// variable against the fresh green realm, whose native-context root is null, so
+// ANY property/method access (os.pid, fs.writeFile, crypto.randomBytes) FATALs
+// with GetRootForNonJSReceiver. The fix (per the doc block above this section) is
+// to run those bodies on the embedding realm where the modules have valid native
+// contexts. A bare captured function (is_fn: re-parsed into fresh green code) and
+// a bare primitive captured value (is_fn=false plain lift) are BOTH green-safe, so
+// only the object/array-with-function-members case flags the embedding realm.
+//
+// The fork FLATTENS nested functions, so the body's closure context is the
+// enclosing module scope -- which would over-capture unreferenced `os`/`fs`/`g`
+// (a gtRead-only body would inherit them and be wrongly routed). Rather than walk
+// scope info, the body's own SOURCE is used as the ground-truth for what it
+// actually references: only a bridled module used with member/index access (or
+// via `require('os')`) forces routing. Route async bodies that genuinely reference
+// a bridled Node core module
+// (os/path/crypto/fs/assert) to the embedding realm, where those modules have
+// valid native contexts. Pure-compute async bodies stay green for parallel
+// drive. Per-body detection (compile-free scope info, accounting for the fork
+// flatten + lazy bodies) lives in DetectEmbeddingRealm (green_threads_gc.cc).
+static bool BodyNeedsEmbeddingRealm(Isolate* emb, Local<Context> ctx,
+                                    Local<Function> fn) {
+  return DetectEmbeddingRealm(emb, fn);
 }
 
 // Green scheduler entry point: drives a single green thread's JavaScript body.
@@ -2751,11 +2811,31 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     // target. Live for the whole RunTasks; destroyed once the drive completes.
     g_async_drive_scheduler = new vi::GreenScheduler(vi_isolate_for_gt);
 
+    // FIX A (eager embedding-loader capture): capture ONE working embedding
+    // loader from the EMBEDDING realm (isolate+ctx are the embedding realm here,
+    // where `process.mainModule.require` exists) up front. The green `require`
+    // bridge (GreenBridgeRequire) and GreenEmbWrapValue read this on every call,
+    // so a body that bridges `require('os'|'fs'|'path'|'crypto')` always finds a
+    // working loader. This is the ONLY capture site -- GreenBridgeRequire no
+    // longer falls back to the (process-less) green realm (FIX A, step 2).
+    GreenCaptureEmbLoader(isolate, ctx);
+
     GreenValueCopier args_copier;
     args_copier.src = isolate;
     args_copier.dst = green_isolate_ret;
     for (uint32_t i = 0; i < n; i++) {
       if (GTIsAsyncFunction(isolate, fns[i])) {
+        // Async body: if it captures a bridled embedding module (os/path/crypto/
+        // fs/...), the fresh green realm's native-context root is null and ANY
+        // property/method access on that module FATALs (GetRootForNonJSReceiver).
+        // Run THOSE bodies on the embedding realm (SetupAndRunAsyncBody), where
+        // the modules are real -- fs.writeFile, crypto.randomBytes, etc. work
+        // there. Pure-compute async bodies (no bridled closure) stay green for
+        // parallel drive on the green isolate.
+        if (BodyNeedsEmbeddingRealm(isolate, ctx, fns[i])) {
+          datas[i] = SetupAndRunAsyncBody(isolate, ctx, fns[i], task_arrays[i]);
+          continue;
+        }
         // Async body runs GREEN on the green isolate (Option C): its control
         // flow stays green and `await` parks it cooperatively; the async drive
         // loop below resumes it. Arguments are copied green (like sync bodies)
@@ -3085,7 +3165,26 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
         // promise pending -- the documented "valid, unsettled" outcome -- and
         // avoid dereferencing an empty emb_val (a null read).
         Local<Context> rctx = Local<Context>::New(isolate, datas[i]->caller_ctx_p);
-        resolver->Resolve(rctx, Local<Value>::New(isolate, *emb_val));
+        Local<Value> resolved_val = Local<Value>::New(isolate, *emb_val);
+        // Reject the caller Promise when the body REJECTED (not merely resolved
+        // with its error): a thrown body must surface as a rejection so the JS
+        // caller's await throws the real error instead of resolving with it. The
+        // body promise is rooted on the body's own green isolate (a per-worker
+        // isolate under GT_ASYNC_WORKER_ISOLATES), so read its state there.
+        bool rejected = false;
+        {
+          v8::Isolate::Scope iso_scope(datas[i]->isolate);
+          HandleScope hs(datas[i]->isolate);
+          if (!datas[i]->async_promise_p.IsEmpty()) {
+            Local<Promise> body_p =
+                Local<Promise>::New(datas[i]->isolate, datas[i]->async_promise_p);
+            rejected = body_p->State() == v8::Promise::PromiseState::kRejected;
+          }
+        }
+        if (rejected)
+          resolver->Reject(rctx, resolved_val);
+        else
+          resolver->Resolve(rctx, resolved_val);
       }
       results->Set(ctx, i, resolver->GetPromise()).Check();
     }
