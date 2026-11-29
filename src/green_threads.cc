@@ -2007,6 +2007,32 @@ struct ScopeMut {
   }
 };
 
+// RAII that holds an AlwaysAllocate (GC-free) window on a single isolate's heap
+// for as long as the object lives. Each async-drive partition drives exactly one
+// green isolate on one OS worker, so that isolate's heap has a single mutator;
+// arming AlwaysAllocate stops that isolate's OWN nursery from self-triggering a
+// concurrent Scavenger (and its mark-compact) while the partition allocates and
+// checkpoints the parked async bodies. Without it, the per-worker isolate under
+// GT_ASYNC_WORKER_ISOLATES + GT_SHARED_HEAP is never under the GC-free window
+// (RunTasks/DriveGreenAsyncBodiesParallel arm it only on green_isolate_ret, which
+// the per-worker bodies do NOT allocate on) -- so its nursery fills during the
+// drive, a platform Scavenger job task then scans young objects that this worker
+// is mid-writing, and reads a torn Map (a Smi in the map slot, or a non-canonical
+// map base) -> EXC_BAD_ACCESS/SIGSEGV/SIGBUS inside Scavenger::EvacuateObject.
+// Each Enter/Leave is balanced (always_allocate_scope_count_ is refcounted), so
+// nesting over the RunTasks-level window is harmless.
+struct GreenPartitionGCPause {
+  v8::Isolate* iso;
+  explicit GreenPartitionGCPause(v8::Isolate* i) : iso(i) {
+    if (iso != nullptr) node::GreenEnterAlwaysAllocation(iso);
+  }
+  ~GreenPartitionGCPause() {
+    if (iso != nullptr) node::GreenLeaveAlwaysAllocation(iso);
+  }
+  GreenPartitionGCPause(const GreenPartitionGCPause&) = delete;
+  GreenPartitionGCPause& operator=(const GreenPartitionGCPause&) = delete;
+};
+
 static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                                            Isolate* emb,
                                            std::vector<GreenCallData*>& datas,
@@ -2069,6 +2095,11 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     // Derive iso from the partition's bodies so the drive runs green on the
     // correct isolate.
     Isolate* iso = bodies.empty() ? green : bodies[0]->isolate;
+    // Hold a GC-free window on THIS partition's isolate heap for the whole drive.
+    // This partition owns only iso (per-worker isolates are grouped by isolate
+    // above), so its single mutator + suppressed concurrent Scavenger prevents the
+    // torn-young-map SIGSEGV. Nesting over the RunTasks-level window is refcounted.
+    GreenPartitionGCPause gc_free(iso);
     // Activate the green isolate on THIS OS worker + per-worker handle scope.
     // The per-thread CurrentGreenThread() slot left null here (no gt for async),
     // which is what makes the CoW barrier a no-op for async-allocated objects.
