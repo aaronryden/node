@@ -2008,6 +2008,7 @@ struct ScopeMut {
 };
 
 static bool DriveGreenAsyncBodiesParallel(Isolate* green,
+                                           Isolate* emb,
                                            std::vector<GreenCallData*>& datas,
                                            bool per_worker_isolates) {
   // Halt incremental marking for the whole drive: parked async bodies keep their
@@ -2327,20 +2328,31 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     // each loop -- respecting libuv's one-caller-per-loop rule.
     uv_loop_t* gloop = GreenIOLoop();
     uv_loop_t* emloop = uv_default_loop();
-    pump = std::thread([gloop, emloop, &pump_stop]() {
+    pump = std::thread([gloop, emloop, emb, &pump_stop]() {
       while (!pump_stop.load(std::memory_order_acquire)) {
+        // The embedding main loop (uv_default_loop) hosts Node's main Environment,
+        // whose immediate-check callback (Environment::CheckImmediate, env.cc) is
+        // always registered (env.cc:1107) and unconditionally enters Node's realm
+        // (env.cc:1587 -> env->context() -> principal_realm() -> Context::Enter())
+        // on every pump tick to drain setImmediate/process.emit immediates. That
+        // realm access needs a valid i::Isolate::Current(); the pump thread has none
+        // unless we scope the embedding isolate here. Without it the check callback
+        // dereferences a null isolate (Isolate::thread_local_top(this=NULL)) and
+        // SIGSEGVs -- the deterministic crash on pure-compute async bodies under
+        // GT_ASYNC_WORKER_ISOLATES (micro_ok.js). Hold the scope around both uv_run
+        // calls so the pump is the sole, correctly-attributed owner of the embedding
+        // loop it drains; the gloop pump and the emb PerformCheckpoint below are
+        // therefore also attribution-safe.
+        v8::Isolate::Scope emb_scope(emb);
         uv_run(emloop, UV_RUN_DEFAULT);   // emb async I/O + emb-Promise reactions
         uv_run(gloop,  UV_RUN_DEFAULT);   // gtRead completions
         // Drain emb microtasks queued by the loop tick above so a bridged emb
         // Promise reaction (GreenEmbPromiseReaction) fires immediately (it
-        // Reactivates the owning drive worker). Node's per-thread loop microtask
-        // draining is tied to the embedding thread's ThreadLocalEnvironment, which
-        // the pump thread lacks, so run them explicitly via the emb context's own
-        // microtask queue (the same PerformCheckpoint path the drive uses for the
-        // green body). Guarded: no emb work to do unless a loader was captured.
-        Isolate* emb = g_green_emb_loader_isolate;
+        // Reactivates the owning drive worker). The emb isolate scope above already
+        // makes CurrentIsolate valid, so the per-thread-thread-local PerformCheckpoint
+        // below works on the pump thread (Node's embedding-thread ThreadLocalEnvironment
+        // is not required). Guarded: no emb work to do unless a loader was captured.
         if (emb != nullptr && !g_green_emb_loader_p.IsEmpty()) {
-          v8::Isolate::Scope iso_scope(emb);
           v8::HandleScope hs(emb);
           v8::Local<v8::Context> emb_ctx =
               v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
@@ -3074,7 +3086,7 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // guard for the parked bodies' promises and resolvers.
   if (shared_heap && has_async) {
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
-    DriveGreenAsyncBodiesParallel(green_isolate_ret, datas,
+    DriveGreenAsyncBodiesParallel(green_isolate_ret, isolate, datas,
                                   g_worker_isolate_count > 0);
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
   }
