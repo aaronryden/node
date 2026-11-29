@@ -390,6 +390,17 @@ static std::vector<Isolate*> g_worker_isolates;
 static std::unordered_map<Isolate*, std::unique_ptr<Persistent<Context>>> g_worker_ctx_by_iso;
 static int g_worker_isolate_count = 0;
 
+// A persistent copy of the last-built per-worker isolate SET (Isolate* pointers,
+// shallow). Reused across RunTasks rounds so the ~3.5ms/isolate Genesis
+// (BootstrapIsolate + Context::New bootstrap + AlwaysAllocate arm) in
+// EnsureWorkerIsolates is paid ONCE per distinct GT_NUM_WORKERS value instead of
+// once per spawnAll round -- the anti-parallel floor proven by the diagnostic
+// subagent. g_worker_isolate_cache_count is the GT_NUM_WORKERS the set was built
+// for; a different value supersedes it. The rooted bridging contexts live in
+// g_worker_ctx_by_iso (single source of truth, preserved across reuse).
+static std::vector<Isolate*> g_worker_isolate_cache;
+static int g_worker_isolate_cache_count = 0;
+
 // Embedding loader for the green `require` bridge. `require`/`module` are module
 // scoped (not on the embedding realm global in file-entry), so green bodies have
 // no working require of their own in shared-heap mode. We capture ONE working
@@ -769,21 +780,63 @@ static thread_local bool g_in_green_body = false;
 
 static Isolate* AllocateWorkerGreenIsolate(Isolate* embedding);
 
+static void DisposeWorkerGreenContext(Isolate* wiso) {
+  auto it = g_worker_ctx_by_iso.find(wiso);
+  if (it != g_worker_ctx_by_iso.end() && it->second) {
+    it->second->Reset();
+    g_worker_ctx_by_iso.erase(it);
+  }
+}
+
+// Release a per-worker isolate: drop its rooted bridging MainContext, and dispose
+// it. The GC-free window on each isolate is ALREADY released by the owning
+// RunTasks teardown before this runs (this only fires at the start of a later
+// run, on supersede or flag-off), so re-leaving here would underflow the
+// refcounted always_allocate_scope_count_ and leave GC wrongly enabled -> torn
+// map. Never called while the window is still armed (the Genesis error path
+// disposes its freshly-armed isolates directly). Callers share the pointer with
+// g_worker_isolate_cache (shallow copy), so a set is disposed via ONE path per
+// generation -- never both.
+static void DisposeWorkerGreenIsolate(Isolate* wiso) {
+  if (wiso == nullptr) return;
+  DisposeWorkerGreenContext(wiso);
+  per_process::v8_platform.Platform()->DisposeIsolate(wiso);
+}
+
+// Free the entire cached per-worker isolate set (used on supersede when
+// GT_NUM_WORKERS changes, and when GT_ASYNC_WORKER_ISOLATES is turned off).
+// Preserves the per-round GC cadence: windows are disarmed so any in-flight
+// collection stops, then the isolates + rooted contexts are torn down.
+static void DisposeWorkerIsolateCache() {
+  for (Isolate* wiso : g_worker_isolate_cache) DisposeWorkerGreenIsolate(wiso);
+  g_worker_isolate_cache.clear();
+  g_worker_isolate_cache_count = 0;
+}
+
+static void LiftEmbeddingGlobals(Isolate* embedding, Local<Context> emb_ctx,
+                                 Local<Context> ctx, Isolate* wiso);
+static void CreateWorkerGreenContext(Isolate* wiso, Isolate* embedding,
+                                     Local<Context> emb_ctx);
 // Create g_worker_isolate_count per-worker green isolates (if GT_ASYNC_WORKER
 // _ISOLATES is set), each with a rooted MainContext holding the gtRead/require
 // bridge + lifted embedding globals. Runs on the embedding thread before any
 // body setup. When the flag is off this is a no-op and the baseline path (one
 // shared green isolate) is untouched. Returns the count actually created.
-static void LiftEmbeddingGlobals(Isolate* embedding, Local<Context> emb_ctx,
-                                 Local<Context> ctx, Isolate* wiso);
-static void CreateWorkerGreenContext(Isolate* wiso, Isolate* embedding,
-                                     Local<Context> emb_ctx);
 static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
                                 int max_bodies) {
-  g_worker_isolate_count = 0;
-  g_worker_isolates.clear();
-  g_worker_ctx_by_iso.clear();
-  if (::getenv("GT_ASYNC_WORKER_ISOLATES") == nullptr) return 0;
+  const bool flag_on = (::getenv("GT_ASYNC_WORKER_ISOLATES") != nullptr);
+  // Reuse across rounds is opt-out via GT_NO_WORKER_ISOLATE_REUSE so the tester
+  // can compare against the original per-round Genesis behaviour.
+  const bool allow_reuse = (::getenv("GT_NO_WORKER_ISOLATE_REUSE") == nullptr);
+
+  if (!flag_on) {
+    // Per-worker isolates disabled: release any cached set so nothing dangles.
+    DisposeWorkerIsolateCache();
+    g_worker_isolate_count = 0;
+    g_worker_isolates.clear();
+    g_worker_ctx_by_iso.clear();
+    return 0;
+  }
 
   int hw = static_cast<int>(std::thread::hardware_concurrency());
   if (hw < 1) hw = 1;
@@ -803,11 +856,38 @@ static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
   if (max_bodies > 0 && count > max_bodies) count = max_bodies;
   g_worker_isolate_count = count;
 
+  // REUSE a previously-built set for the same count: Genesis is the per-round
+  // anti-parallel tax, so skip it. Re-arm the GC-free window for this round's
+  // body setup + drive (bodies attach to the cached isolate via
+  // SetupAndRunGreenAsyncBody, whose fresh Function/argument copies allocate on
+  // the now-GC-free window); the rooted bridging contexts in g_worker_ctx_by_iso
+  // persist untouched. On teardown the window is released again, so GC re-enables
+  // every round exactly as before -- the only thing removed is the Genesis.
+  if (allow_reuse && g_worker_isolate_cache_count == count && count > 0) {
+    g_worker_isolates = g_worker_isolate_cache;
+    for (Isolate* wiso : g_worker_isolates)
+      node::GreenEnterAlwaysAllocation(wiso);
+    return count;
+  }
+
+  // First build or superseded (GT_NUM_WORKERS changed): free the old cached set,
+  // then Genesis a fresh one and persist it for subsequent rounds.
+  DisposeWorkerIsolateCache();
+  g_worker_isolate_count = 0;
+  g_worker_isolates.clear();
+  g_worker_ctx_by_iso.clear();
+
+  g_worker_isolate_count = count;
   for (int w = 0; w < count; w++) {
     Isolate* wiso = AllocateWorkerGreenIsolate(embedding);
     if (wiso == nullptr) {
       for (Isolate* earlier : g_worker_isolates)
         per_process::v8_platform.Platform()->DisposeIsolate(earlier);
+      // Discard any previously-cached generation so a later successful reuse can
+      // never resurrect these (now-disposed) isolates. The partial set above and
+      // the cache are disjoint (cache = prior generation, still alive from its
+      // prior teardown); DisposeWorkerIsolateCache tears the prior one down.
+      DisposeWorkerIsolateCache();
       g_worker_isolate_count = 0;
       g_worker_isolates.clear();
       g_worker_ctx_by_iso.clear();
@@ -815,11 +895,14 @@ static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
     }
     // Arm the GC-free window BEFORE Genesis (Context::New) so the bootstrap
     // Maps/functions can't be collected. The window is released in RunTasks
-    // teardown after the drive completes.
+    // teardown and re-armed here / in the reuse branch each round.
     node::GreenEnterAlwaysAllocation(wiso);
     g_worker_isolates.push_back(wiso);
     CreateWorkerGreenContext(wiso, embedding, emb_ctx);
   }
+  // Persist this freshly-built set for reuse on the next round (same count).
+  g_worker_isolate_cache = g_worker_isolates;
+  g_worker_isolate_cache_count = count;
   return g_worker_isolate_count;
 }
 
@@ -994,6 +1077,22 @@ static void DisposeGreenIsolate(void* /*arg*/) {
     per_process::v8_platform.Platform()->DisposeIsolate(g_green_isolate);
     g_green_isolate = nullptr;
   }
+}
+
+// Process-exit hook: dispose the cached per-worker isolate set before
+// V8::Dispose() runs, mirroring DisposeGreenIsolate. With round-reuse the
+// worker isolates are never Disposed between runs (only re-built on a GT_NUM_WORKERS
+// change), so without this the shared IsolateGroup keeps N extra references and
+// IsolateGroup::TearDownOncePerProcess() asserts "group->reference_count_.load() == 1".
+// This AtExit runs at FreeEnvironment, before TearDownOncePerProcess()/V8::Dispose().
+// The GC-free windows are already released by the last RunTasks teardown, so this
+// only resets each rooted context and Disposes the isolate through the platform
+// (same UnregisterIsolate->Shutdown path as DisposeGreenIsolate, to null
+// flush_tasks_ first).
+static void DisposeWorkerIsolatesOnExit(void* /*arg*/) {
+  for (Isolate* wiso : g_worker_isolate_cache) DisposeWorkerGreenIsolate(wiso);
+  g_worker_isolate_cache.clear();
+  g_worker_isolate_cache_count = 0;
 }
 
 // GreenGCPause is defined in green_threads_gc.cc; see that file for the full
@@ -3373,20 +3472,18 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     isolate->ThrowException(Local<Value>::New(isolate, *thrown_exc));
   }
   if (gt_shared) node::GreenLeaveAlwaysAllocation(working_isolate);
-  // Stage 1 per-worker isolates: release their GC-free windows, drop the rooted
-  // MainContexts, and dispose the isolates. Done after the drive joined + after
-  // the results-teardown loop so no drive worker or caller handle still points
-  // at them. No-op when the flag is unset (g_worker_isolates empty).
+  // Stage 1 per-worker isolates: release their GC-free windows so GC re-enables
+  // and the previous round's garbage on a reused isolate is reclaimable (the
+  // per-round GC cadence is UNCHANGED -- we only skip Genesis). The isolates
+  // themselves + their rooted bridging MainContexts are cached for reuse across
+  // rounds (EnsureWorkerIsolates), so we do NOT dispose or reset them here; that
+  // happens only when the cached set is superseded (GT_NUM_WORKERS changes) or
+  // the flag is turned off. g_worker_ctx_by_iso is left intact for the next
+  // round. No-op when the flag is unset (g_worker_isolates empty).
   for (size_t w = 0; w < g_worker_isolates.size(); w++) {
     Isolate* wiso = g_worker_isolates[w];
     if (wiso == nullptr) continue;
     node::GreenLeaveAlwaysAllocation(wiso);
-    auto it = g_worker_ctx_by_iso.find(wiso);
-    if (it != g_worker_ctx_by_iso.end() && it->second) {
-      it->second->Reset();
-      g_worker_ctx_by_iso.erase(it);
-    }
-    per_process::v8_platform.Platform()->DisposeIsolate(wiso);
   }
   g_worker_isolate_count = 0;
   g_worker_isolates.clear();
@@ -4289,6 +4386,11 @@ void InitGreenThreads(Local<Object> exports,
   Environment* env = Environment::GetCurrent(context);
   if (env != nullptr) {
     env->AtExit(DisposeGreenIsolate, nullptr);
+    // Dispose the reused per-worker isolate set at process exit too, so the
+    // shared group reference returns to 1 before V8::Dispose() (see
+    // DisposeWorkerIsolatesOnExit). Registered after DisposeGreenIsolate so it
+    // runs first (AtExit hooks are LIFO).
+    env->AtExit(DisposeWorkerIsolatesOnExit, nullptr);
   }
   node::SetMethod(context, exports, "spawn", Spawn);
   node::SetMethod(context, exports, "spawnAll", SpawnAll);
