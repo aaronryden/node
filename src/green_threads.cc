@@ -778,7 +778,8 @@ static void LiftEmbeddingGlobals(Isolate* embedding, Local<Context> emb_ctx,
                                  Local<Context> ctx, Isolate* wiso);
 static void CreateWorkerGreenContext(Isolate* wiso, Isolate* embedding,
                                      Local<Context> emb_ctx);
-static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx) {
+static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
+                                int max_bodies) {
   g_worker_isolate_count = 0;
   g_worker_isolates.clear();
   g_worker_ctx_by_iso.clear();
@@ -792,6 +793,14 @@ static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx) {
     if (requested > 0 && requested < count) count = requested;
   }
   if (count < 1) count = 1;
+  // Only as many per-worker isolates as there are bodies to drive: the async
+  // drive is already capped at async_bodies.size() (num_workers), and each body
+  // selects its owning isolate by i % count (RunTasks), so more isolates than
+  // bodies are never visited. Capping here keeps isolate creation O(min(bodies,
+  // GT_NUM_WORKERS)) instead of O(GT_NUM_WORKERS), eliminating the anti-parallel
+  // overhead of Genesis+context-lift+AlwaysAllocate on throwaway isolates every
+  // round. max_bodies<=0 means "no bound" (flag off).
+  if (max_bodies > 0 && count > max_bodies) count = max_bodies;
   g_worker_isolate_count = count;
 
   for (int w = 0; w < count; w++) {
@@ -2845,7 +2854,7 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       // Stage 1 per-worker isolates (GT_ASYNC_WORKER_ISOLATES): create N isolated
       // green isolates, each armed with its own GC-free window + MainContext.
       // Returns 0 when the flag is unset, leaving the shared-green baseline path.
-      EnsureWorkerIsolates(isolate, ctx);
+      EnsureWorkerIsolates(isolate, ctx, static_cast<int>(n));
     }
 
     // The shared green-async drive reactivates bodies through this scheduler.
