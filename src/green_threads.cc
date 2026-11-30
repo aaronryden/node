@@ -200,13 +200,27 @@ struct GreenCallData;
 // gtRead model (GreenIoWork stores buf/err on a libuv pool thread and the
 // owning drive worker reads + resolves it after Reactivate).
 struct GreenEmbReact {
-  GreenCallData* data;             // Owning body (never freed for its lifetime).
-  vi::GreenScheduler* sched;       // Shared async-drive scheduler.
+  // Owning body. MAY be freed (RunTasks teardown, on the async-drive stall path)
+  // before the bridged emb-Promise settles, so GreenEmbPromiseReaction must NOT
+  // touch this pointer once the drive is gone -- see that reaction.
+  GreenCallData* data;
+  // Shared async-drive scheduler. Valid only while g_async_drive_active: it is
+  // deleted in RunTasks (:3239) after the drive returns, so read it behind the
+  // same guard the reaction uses.
+  vi::GreenScheduler* sched;
   Persistent<Context> green_ctx_p; // Body's green context (resolve GP here).
-  Persistent<Promise::Resolver> gp_res_p; // Green resolver GP = gp_res_p->GetPromise().
-  Persistent<Value> settle_val_p;   // emb-rooted: fulfilled value or rejection reason.
+  // Green resolver GP = gp_res_p->GetPromise(). Resolved only by the drive
+  // worker (normal path); never on the late (stall) path.
+  Persistent<Promise::Resolver> gp_res_p;
+  // emb-rooted: fulfilled value or rejection reason. Rooted on the emb isolate,
+  // so it is safe to Reset/free on the emb realm (the reaction's thread).
+  Persistent<Value> settle_val_p;
   std::atomic<bool> emb_settled{false}; // release by reaction, acquire by drive worker.
   bool is_error;                    // Set at creation: false=fulfilled, true=rejected.
+  // Free-owner guard. The drive worker (normal path) or the reaction (late
+  // stall path, where no worker will drain) frees this react exactly once; the
+  // exchange guards the single delete so neither frees twice.
+  std::atomic<bool> released{false};
 };
 
 // Per-green-thread JavaScript invocation state. A single instance is shared
@@ -457,6 +471,14 @@ static void GreenCaptureEmbLoader(Isolate* emb, Local<Context> emb_ctx) {
   }
 }
 
+// True only while an async-drive round (DriveGreenAsyncBodiesParallel) owns the
+// bridged emb-Promise reactions: the drive workers drain + resolve + free each
+// GreenEmbReact, and data/sched are valid. Flipped false after the drive returns
+// (RunTasks) and before teardown frees data -- so a reaction whose emb-Promise
+// settles late (the stall path) can tell the drive is gone and must not touch the
+// now-dangling data/sched, nor double-free a react the teardown stopped owning.
+static std::atomic<bool> g_async_drive_active{false};
+
 // Embedding-promise settle reaction. Fires ON the embedding realm (the emb
 // Promise lives there, so its reactions run there when its event loop progresses
 // it). Records the settle value (args[0]) into an emb-rooted Persistent and flags
@@ -464,6 +486,12 @@ static void GreenCaptureEmbLoader(Isolate* emb, Local<Context> emb_ctx) {
 // can resolve the GREEN promise GP the body awaited. Like GreenIoExecute handing
 // buf/err back from a libuv pool thread, this only touches emb state + the
 // reactivation signal -- all green work happens later on the owning drive worker.
+//
+// UAF-safety: a stranded react (its emb-Promise has not settled when the drive
+// stalls) is deliberately NOT freed by RunTasks teardown -- ownership is
+// transferred to this reaction (see RunTasks's async teardown). So r is valid
+// here on both paths. On the normal path (drive active) the worker owns r; on
+// the late path (drive gone) this reaction is the last owner and frees r.
 static void GreenEmbPromiseReaction(const FunctionCallbackInfo<Value>& args) {
   GreenEmbReact* r = static_cast<GreenEmbReact*>(
       v8::External::Cast(*args.Data())->Value());
@@ -471,8 +499,23 @@ static void GreenEmbPromiseReaction(const FunctionCallbackInfo<Value>& args) {
   v8::HandleScope hs(emb);
   r->settle_val_p.Reset(emb, args[0]);
   r->emb_settled.store(true, std::memory_order_release);
-  if (r->sched != nullptr && r->data->gt != nullptr)
-    r->sched->ReactivateGreenThread(r->data->gt);
+  if (g_async_drive_active.load(std::memory_order_acquire)) {
+    // Drive still running: the react is still in the body's pending_emb and a
+    // drive worker will drain it, resolve GP with settle_val_p, and free r.
+    // Hand off -- leave r owned by the worker and do NOT touch data/sched once
+    // the drive is gone (they dangle after RunTasks).
+    if (r->sched != nullptr && r->data != nullptr && r->data->gt != nullptr)
+      r->sched->ReactivateGreenThread(r->data->gt);
+    return;
+  }
+  // Drive already torn down (stall path): no worker will drain this react, and
+  // RunTasks transferred its ownership to the reaction (teardown did NOT free
+  // it), so this late reaction -- which runs on the embedding realm after
+  // RunTasks returned -- is the last reference. Only r->settle_val_p (emb-rooted)
+  // and the atomic flag are touched; r's green Persistents are disposed by the
+  // delete on the same emb/RunTasks thread path that already resets them at
+  // teardown. Free it exactly once (released guards a race with a worker free).
+  if (!r->released.exchange(true)) delete r;
 }
 
 // One bridged embedding method, exposed to green as a plain JS function. Its
@@ -881,8 +924,18 @@ static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
   for (int w = 0; w < count; w++) {
     Isolate* wiso = AllocateWorkerGreenIsolate(embedding);
     if (wiso == nullptr) {
-      for (Isolate* earlier : g_worker_isolates)
+      // An isolate-alloc failure at iteration w>0 leaves iso0..iso(w-1) in
+      // g_worker_isolates, each with its GC-free AlwaysAllocate window already
+      // armed (GreenEnterAlwaysAllocation at :942, before the push). Disposing a
+      // heap with always_allocate>0 is improper (it still thinks collection is
+      // suspended), so RELEASE the window before Platform()->DisposeIsolate. This
+      // path is the allocate-FAILURE branch only; the success path reuses the
+      // window bookkeeping unchanged (armed at :942 / in the reuse branch,
+      // released in RunTasks), keeping enter/leave balanced to 0 between rounds.
+      for (Isolate* earlier : g_worker_isolates) {
+        node::GreenLeaveAlwaysAllocation(earlier);
         per_process::v8_platform.Platform()->DisposeIsolate(earlier);
+      }
       // Discard any previously-cached generation so a later successful reuse can
       // never resurrect these (now-disposed) isolates. The partial set above and
       // the cache are disjoint (cache = prior generation, still alive from its
@@ -2358,7 +2411,10 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                   res->Resolve(rctx, gval);
               }
               progressed = true;
-              delete re;
+              // Owns this react on the normal path: the reaction handed it off
+              // (drive was active) and will not fire again. released guards a
+              // race with the stall-path late reaction free.
+              if (!re->released.exchange(true)) delete re;
             }
           }
         }
@@ -3225,15 +3281,27 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // guard for the parked bodies' promises and resolvers.
   if (shared_heap && has_async) {
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
+    // Flag the drive active so bridged emb-Promise reactions (which may settle
+    // late, on the embedding realm after this returns) know the workers still
+    // own + free their GreenEmbReact and data/sched are valid. Cleared before
+    // teardown frees data, so a late reaction takes the safe "drive gone" path.
+    g_async_drive_active.store(true, std::memory_order_release);
     DriveGreenAsyncBodiesParallel(green_isolate_ret, isolate, datas,
                                   g_worker_isolate_count > 0);
+    g_async_drive_active.store(false, std::memory_order_release);
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
   }
 
-  // The drive owns all Reactivate targets; once it returns every body has
-  // settled (no outstanding reads, no libuv pool thread will Reactivate again).
-  // Tear the shared scheduler down so a late Reactivate (if any) hits stopping_
-  // rather than a freed object, matching Shutdown's guard elsewhere.
+  // The drive owns all Reactivate targets. It normally returns true only once
+  // every body has settled (no outstanding reads, no libuv pool thread will
+  // Reactivate again) -- BUT it can return false on the stall path, where a body
+  // parked on I/O that never completes in bound: that body's bridged emb-Promise
+  // (emb_p) is still pending and its GreenEmbReact is still in data->pending_emb.
+  // Those stranded reactions are deliberately kept alive (ownership transferred to
+  // GreenEmbPromiseReaction in the async teardown below) so a late emb-Promise
+  // settle can never read a freed react -- see that loop and the reaction. Tear
+  // the shared scheduler down so any later Reactivate hits stopping_ rather than a
+  // freed object, matching Shutdown's guard elsewhere.
   if (has_async && g_async_drive_scheduler != nullptr) {
     g_async_drive_scheduler->Shutdown();
     delete g_async_drive_scheduler;
@@ -3447,6 +3515,19 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     data->caller_ctx_p.Reset();
     data->args_p.clear();
     data->fn_p.Reset();
+    // Hand any STILL-PENDING bridged emb-Promise reactions out of data's
+    // ownership BEFORE deleting data below. On the normal path pending_emb is
+    // already empty (the drive worker drained + freed each settled react), so
+    // this is a no-op. On the drive-stall path the body never settled and its
+    // bridged emb-Promise (emb_p) may settle on the embedding realm's loop AFTER
+    // RunTasks returns -- firing GreenEmbPromiseReaction, which reads this
+    // GreenEmbReact. If teardown freed it here, that late reaction would be a
+    // use-after-free. Transferring ownership to the reaction (its emb-Promise
+    // reaction job holds the External wrapping the react) keeps the react valid
+    // until that reaction fires and frees it, so no reaction outlives a freed
+    // react and nothing leaks. re.release() drops the unique_ptr without deleting
+    // (the react is owned by the reaction from here on).
+    for (std::unique_ptr<GreenEmbReact>& re : data->pending_emb) re.release();
     // The pool never ran this descriptor through RunGreenThread/COW, so it needs
     // no GreenThreadCow::Teardown -- just free the bare GreenThread* created in
     // SetupAndRunGreenAsyncBody (its destructor is a no-op: no stack, no COW view).
