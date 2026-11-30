@@ -193,8 +193,14 @@ console.error('green_threads COW regression: all scenarios passed');
 })();
 `;
 
+// cow.js's intended mode is the CoW shared-heap view (scenario 5 asserts
+// addrOf vs cowCloneOf diverge). Pin GT_SHARED_HEAP=1 to assert that intent
+// under the new default-on flags; GT_ASYNC_WORKER_ISOLATES=0 keeps the single
+// green-isolate Model A this test exercises. The parent process env is passed
+// through so other GT_* vars are unaffected.
 const res = spawnSync(process.execPath, ['-e', CHILD_SCENARIOS], {
   encoding: 'utf8',
+  env: { ...process.env, GT_SHARED_HEAP: '1', GT_ASYNC_WORKER_ISOLATES: '0' },
 });
 
 assert.equal(res.status, 0,

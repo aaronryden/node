@@ -111,7 +111,7 @@ const runOnce = (env) => spawnSync(process.execPath, ['-e', CHILD], {
 // pass on a lucky run.
 const configs = [
   { label: 'shared-heap', env: { GT_SHARED_HEAP: '1' } },
-  { label: 'serial', env: {} },
+  { label: 'serial', env: { GT_SHARED_HEAP: '0', GT_ASYNC_WORKER_ISOLATES: '0', GT_NUM_WORKERS: '1' } },
 ];
 
 for (const { label, env } of configs) {

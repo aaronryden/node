@@ -21,6 +21,14 @@
 
 'use strict';
 
+// Pin the worker/isolate env BEFORE require('green_threads'): the native module
+// reads GT_NUM_WORKERS / GT_ASYNC_WORKER_ISOLATES via getenv() when the green
+// worker pool is created (on the first g.spawn() below). Setting it here makes
+// the single-worker x25 routing proof deterministic regardless of how the test
+// is launched (tools/test.py, direct node, CI shell), matching the intent below.
+process.env.GT_NUM_WORKERS = '1';               // single worker: this is a single-body x25 resume proof
+process.env.GT_ASYNC_WORKER_ISOLATES = '1';     // keep per-worker execution-state intent explicit
+
 // Phase-2 Stage 1 ABI proof. TEST-ONLY, NO V8 BUILD, NO serialization change.
 //
 // Proves the compiled-in per-worker execution-state routing (x25 ->

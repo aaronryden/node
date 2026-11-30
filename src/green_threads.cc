@@ -378,7 +378,29 @@ inline Address UntaggedObjectAddress(Local<Object> obj) {
 // ====================================================================
 
 static bool GreenHeapEnabled() {
-  return ::getenv("GT_SHARED_HEAP") != nullptr;
+  // Default ON: shared-heap green threads are the whole point of this fork.
+  // Callers can opt out with GT_SHARED_HEAP=0.
+  const char* v = ::getenv("GT_SHARED_HEAP");
+  return v == nullptr || v[0] != '0';
+}
+
+// Per-worker green isolates for async-drive continuation parallelism.
+// Default ON (parallel continuations); opt out with GT_ASYNC_WORKER_ISOLATES=0.
+static bool AsyncWorkerIsolatesEnabled() {
+  const char* v = ::getenv("GT_ASYNC_WORKER_ISOLATES");
+  return v == nullptr || v[0] != '0';
+}
+
+// Effective green-thread drive-pool size. Unset or invalid (<=0) -> 2 (the new
+// default). Positive -> that value. Lets a harness pin the OS worker pool to a
+// fixed number regardless of host cores, so real multi-core parallelism is
+// exercised deterministically instead of one worker per core.
+static int GTNumWorkers(int hw) {
+  if (hw < 1) hw = 1;
+  const char* wenv = ::getenv("GT_NUM_WORKERS");
+  if (wenv == nullptr) return 2;
+  int requested = atoi(wenv);
+  return (requested > 0) ? requested : 2;
 }
 
 // Green isolate (created lazily, tied to the process lifetime). It joins
@@ -867,7 +889,7 @@ static void CreateWorkerGreenContext(Isolate* wiso, Isolate* embedding,
 // shared green isolate) is untouched. Returns the count actually created.
 static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
                                 int max_bodies) {
-  const bool flag_on = (::getenv("GT_ASYNC_WORKER_ISOLATES") != nullptr);
+  const bool flag_on = AsyncWorkerIsolatesEnabled();
   // Reuse across rounds is opt-out via GT_NO_WORKER_ISOLATE_REUSE so the tester
   // can compare against the original per-round Genesis behaviour.
   const bool allow_reuse = (::getenv("GT_NO_WORKER_ISOLATE_REUSE") == nullptr);
@@ -883,11 +905,8 @@ static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
 
   int hw = static_cast<int>(std::thread::hardware_concurrency());
   if (hw < 1) hw = 1;
-  int count = hw;
-  if (const char* wenv = ::getenv("GT_NUM_WORKERS")) {
-    int requested = atoi(wenv);
-    if (requested > 0 && requested < count) count = requested;
-  }
+  int count = GTNumWorkers(hw);
+  if (count > hw) count = hw;
   if (count < 1) count = 1;
   // Only as many per-worker isolates as there are bodies to drive: the async
   // drive is already capped at async_bodies.size() (num_workers), and each body
@@ -2223,14 +2242,10 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     if (d->async_green) async_bodies.push_back(d);
   if (async_bodies.empty()) return true;
 
-  int num_workers = static_cast<int>(std::thread::hardware_concurrency());
-  if (num_workers < 1) num_workers = 1;
-  if (const char* wenv = ::getenv("GT_NUM_WORKERS")) {
-    int requested = atoi(wenv);
-    if (requested > 0 && requested < num_workers) num_workers = requested;
-  }
+  int num_workers = GTNumWorkers(static_cast<int>(std::thread::hardware_concurrency()));
   if (num_workers > static_cast<int>(async_bodies.size()))
     num_workers = static_cast<int>(async_bodies.size());
+  if (num_workers < 1) num_workers = 1;
 
   // Round-robin partition: body i is owned by worker (i % num_workers).
   std::vector<std::vector<GreenCallData*>> partitions;
@@ -3208,16 +3223,11 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   vi::SetIsolateHandleScopePerWorker(reinterpret_cast<vi::Isolate*>(working_isolate), true);
 
   {
-    int num_workers = static_cast<int>(std::thread::hardware_concurrency());
+    // Pin the green-thread worker pool to GT_NUM_WORKERS (default 2) to control
+    // parallelism regardless of the host core count. Raise it to force more
+    // workers (e.g. GT_NUM_WORKERS=4) for deterministic multi-core GT runs.
+    int num_workers = GTNumWorkers(static_cast<int>(std::thread::hardware_concurrency()));
     if (num_workers < 1) num_workers = 1;
-    // Override with GT_NUM_WORKERS (when set and > 0) to pin the green-thread
-    // worker pool to a fixed number of OS threads, regardless of the host core
-    // count. This lets a harness exercise real multi-core GT parallelism
-    // deterministically (e.g. GT_NUM_WORKERS=4) instead of one worker per core.
-    if (const char* wenv = ::getenv("GT_NUM_WORKERS")) {
-      int requested = atoi(wenv);
-      if (requested > 0) num_workers = requested;
-    }
     // A concurrent pool drive (num_workers > 1) on the SHARED green heap runs N
     // bodies' first baseline/OSR compilation at once. That compilation mutates
     // process-global compile state (map tiering, feedback vectors, the

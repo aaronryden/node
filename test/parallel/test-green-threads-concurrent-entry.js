@@ -53,12 +53,23 @@ const report = g.__concurrent_entry(Number(process.argv[1]));
 process.exit(report.concurrent ? 0 : 1);
 `;
 
+// Pin the worker/isolate env explicitly: this probe proves N OS worker threads
+// Enter the SAME single green isolate concurrently and touches no green-heap
+// objects. Assert it here (rather than relying on the default flip) so M1's
+// "single green isolate" premise is fixed regardless of how the suite is run.
+const ENTRY_ENV = {
+  ...process.env,
+  GT_SHARED_HEAP: '0',
+  GT_ASYNC_WORKER_ISOLATES: '0',
+  GT_NUM_WORKERS: '2',
+};
+
 for (const n of scenarios) {
   const res = spawnSync(process.execPath, [
     '-e',
     BODY,
     String(n),
-  ], { encoding: 'utf8' });
+  ], { encoding: 'utf8', env: ENTRY_ENV });
   assert.equal(
     res.status,
     0,
