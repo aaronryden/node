@@ -1807,15 +1807,19 @@ struct GreenIoWork {
   // resolved + freed here on GreenIoComplete (a fallback, unreachable for a real
   // async body). `finished` is set (release) by GreenIoExecute once buf/err are
   // valid, so the owning worker that reads it (acquire) observes a stable result.
-  // `consumed` is set (release) by the owning driver AFTER it has resolved the
-  // promise and copied buf into its own storage -- it gates GreenIoComplete, the
-  // race-free free point (the libuv after-callback, which runs strictly after
-  // the pool worker's post-execute bookkeeping). Until consumed, a completion
-  // pumped before the driver drained it must not free w (the driver still needs
-  // w to resolve).
+  // `consumed` is set (release) by the owning driver AFTER it Resolves the
+  // promise and Resets the green resolver Persistent (so it no longer owns any
+  // handle root in rd). `pump_done` is set (release) by GreenIoComplete, the
+  // libuv after-callback, which runs strictly AFTER the pool worker's
+  // post-execute bookkeeping on w. consumed marks "the driver is done touching
+  // rd"; pump_done marks "the pump has released w and never owns its free" --
+  // after which the driver is the sole owner of the free and must wait for
+  // pump_done before it deletes w (avoids freeing while the pump thread is still
+  // inside GreenIoComplete).
   bool owned = false;
   std::atomic<bool> finished{false};
   std::atomic<bool> consumed{false};
+  std::atomic<bool> pump_done{false};
   char* buf = nullptr;
   size_t len = 0;
   int err = 0;
@@ -1855,23 +1859,21 @@ static void GreenIoExecute(uv_work_t* req) {
 static void GreenIoComplete(uv_work_t* req, int status) {
   GreenIoWork* w = reinterpret_cast<GreenIoWork*>(req);
   if (w->owned) {
-    // The owning driver resolves the promise (into its own microtask queue --
-    // same thread that checkpoints it) and owns buf; it copies buf before it
-    // sets consumed. Free here, in the libuv after-callback, which runs only
-    // AFTER the pool worker finished all post-execute bookkeeping on this req
-    // (moving w->wq into the loop, uv_async_send). Freeing w from the driver
-    // raced with that pool reference (SIGSEGV worker(arg=0x0) on the pool).
-    // Defer the free until consumed so a completion pumped before its driver
-    // drained it does not free a read the driver still has to resolve.
+    // Single-owner handoff: GreenIoComplete runs EXACTLY ONCE per req on the libuv
+    // pump thread, and ONLY after the pool worker finished all post-execute
+    // bookkeeping on this req (moving w->wq into the loop, uv_async_send). It no
+    // longer frees w here -- the owning driver is now the sole owner of the free.
+    // It only records pump_done (release), signalling "the pump has released w".
+    // If this callback fires BEFORE the driver drained/resolved the read, it still
+    // just records pump_done and returns, so the driver's later drain+free is the
+    // only free (no leak); if it fires AFTER, the driver waits on pump_done before
+    // deleting w, so it never frees while the pump thread may still be in here.
     //
-    // P1 (single-loop pump): freeing runs on the dedicated libuv pump thread,
-    // concurrently with the drive workers' green JS. buf is malloc'd and w is a
-    // plain heap struct -- neither touches the green heap, so the green-isolate
-    // Persistent reset moved to the driver (it Resolves, then Resets, here). Only
-    // race-free free/delete remain, so this is safe off the drive workers' lock.
-    if (!w->consumed.load(std::memory_order_acquire)) return;
-    ::free(w->buf);
-    delete w;
+    // buf is malloc'd and w is a plain heap struct -- neither touches the green
+    // heap, so the green-isolate Persistent resolver was moved off here and is
+    // Reset by the driver (Resolves, then Resets). GreenIoComplete touches nothing
+    // but the pump_done flag, so it is safe off the drive workers' lock.
+    w->pump_done.store(true, std::memory_order_release);
     return;
   }
   // Non-owned fallback (unreachable for a real green-async body -- the setup and
@@ -2320,9 +2322,10 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         // Resolving a finished read may inline-resume the body, which then pushes
         // its next read into pending_reads -- mutating the vector we would be
         // iterating, so empty the finished ones first. pending_reads then holds
-        // only unfinished reads (possibly empty). `finished` holds raw pointers:
-        // GreenIoComplete (the libuv after-callback) owns freeing them, so the
-        // vector must not delete -- a double free would otherwise follow.
+        // only unfinished reads (possibly empty). `finished` holds raw pointers;
+        // the driver frees each rd after the pump hands off (it waits pump_done) --
+        // it is the single owner of the free now -- so the vector must not delete
+        // them (the driver's free already ran, which would otherwise double-free).
         std::vector<std::unique_ptr<GreenIoWork>> still;
         std::vector<GreenIoWork*> finished;
         still.reserve(d->pending_reads.size());
@@ -2361,17 +2364,20 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                                       .ToLocalChecked());
             }
           }
-          // Release the green resolver root BEFORE publishing `consumed`: the pump
-          // (GreenIoComplete, libuv uv_run thread) frees w the instant it observes
-          // consumed=true (scheduler.cc:1617). Publishing consumed first would open a
-          // window where the pump deletes rd while the driver is still touching
-          // rd->green_resolver_p above -- a use-after-free. Once consumed=true the
-          // driver must never touch rd again; the resolver `res` Local created at
-          // :2047 is already rooted in an enclosing HandleScope, so Reset() here is
-          // safe (it empties the Persistent but does not free the still-rooted
-          // Resolver).
+          // Publish `consumed` (the driver is done touching rd's resolver root).
+          // GreenIoComplete no longer frees rd -- it only records pump_done -- so the
+          // driver becomes the single owner of the free. Wait for the pump to finish
+          // GreenIoComplete (pump_done) before freeing: the pump runs strictly after
+          // the pool worker's post-execute bookkeeping on this req, so until pump_done
+          // is set the pump thread may still be inside GreenIoComplete and freeing w
+          // early would race. buf was already copied into the resolver string above,
+          // so freeing it now is safe (and free(nullptr) is a no-op on the error path).
           rd->green_resolver_p.Reset();
           rd->consumed.store(true, std::memory_order_release);
+          while (!rd->pump_done.load(std::memory_order_acquire))
+            std::this_thread::yield();
+          ::free(rd->buf);
+          delete rd;
           progressed = true;
         }
 
@@ -2503,11 +2509,14 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   // by exactly one caller (libuv rule), but that caller must NOT be each drive
   // worker serialized on g_green_mutator_lock (that was the async ceiling). One
   // pump thread owns uv_run(GreenIOLoop()) for the whole drive and drains every
-  // completion callback -- GreenIoComplete now only frees malloc'd buf + the plain
-  // GreenIoWork (no green-isolate dynamic state), so it is safe on the pump
-  // concurrently with the workers' green JS. Workers keep uv_queue_work (thread-
-  // safe) to submit reads, then park until Reactivate; the pump frees the completed
-  // reads. UV_RUN_DEFAULT makes it block idle instead of spinning.
+  // completion callback -- GreenIoComplete no longer frees owned reads here: it
+  // only records pump_done (release), so it stays safe on the pump concurrently
+  // with the workers' green JS (it touches nothing but the flag, no green-isolate
+  // state). The owning drive worker is now the sole owner of the free: after it
+  // Resolves the read it waits on pump_done for the pump to hand off, then frees
+  // buf + GreenIoWork exactly once. Workers keep uv_queue_work (thread-safe) to
+  // submit reads, then park until Reactivate. UV_RUN_DEFAULT makes it block idle
+  // instead of spinning.
   std::atomic<bool> pump_stop{false};
   std::thread pump;
   {
