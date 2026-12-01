@@ -1345,7 +1345,20 @@ static std::unique_ptr<Persistent<Function>> RelocateFunction(Isolate* emb_isola
   // reparsed body's free variables resolve. Runs inside the ambient
   // GreenGCPause above; pass 1 reads the embedding closure context, pass 2
   // GreenRebuilds structured values onto green.
-  LiftCapturedValues(emb_isolate, emb_fn, green_ctx, green_iso);
+  //
+  // The embedding heap is frozen for this read with always-allocate so a
+  // concurrent embedding collection cannot relocate or reclaim a closure object
+  // (e.g. the `green_threads` exports) mid-enumeration -- which leaves its Map's
+  // native backing (DescriptorArray / FunctionTemplateInfo rare-data) as freed
+  // high-bit garbage that GetPropertyNames/ToString then dereference ->
+  // EXC_BAD_ACCESS at green_threads.cc:1644 / :1678. GreenGCPause(green_iso)
+  // only stops green's incremental marking; always-allocate also suppresses
+  // scavenge + mark-compact on the embedding side (the same guard M2Probe uses
+  // at green_threads.cc:4508). Both scopes release before the green compile.
+  {
+    node::GreenAlwaysAllocateScope emb_gc_guard(emb_isolate);
+    LiftCapturedValues(emb_isolate, emb_fn, green_ctx, green_iso);
+  }
   Local<Script> script = Script::Compile(
       green_ctx, String::NewFromUtf8(green_iso, program.c_str(),
                                      v8::NewStringType::kNormal)

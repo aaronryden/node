@@ -45,6 +45,35 @@ class GreenGCPause final {
   bool was_running_;
 };
 
+// Arm the isolate's always-allocate window for the enclosing scope -- the
+// inverse of GreenGCPause: GreenGCPause only stops incremental MARKING, so an
+// in-flight collection can still relocate (mark-compact) or reclaim (evict)
+// objects on the heap. Always-allocate makes the heap grow instead of
+// collecting -- the young scavenger, incremental marking, and mark-compact all
+// skip -- so NO object is relocated or reclaimed for the scope's duration.
+// Defined in green_threads_gc.cc (it touches Heap::always_allocate) so heap.h
+// stays out of green_threads.cc, mirroring GreenGCPause. Used to freeze the
+// embedding heap while a green body's closure values are enumerated during
+// RelocateFunction (green_threads.cc): with GT_ASYNC_WORKER_ISOLATES, green
+// worker isolates drive bodies on other OS threads whose allocation pressure
+// pushes the (group-shared) heap to a collection, and an embedding background
+// mark-compact relocating/collecting a closure object mid-enumeration leaves
+// its Map's native backing (DescriptorArray / FunctionTemplateInfo rare-data)
+// as freed high-bit garbage that the enumeration dereferences -> EXC_BAD_ACCESS.
+// The same always-allocate guard stabilizes the embedding side in M2Probe
+// (green_threads.cc:4508). This class is the exception-safe RAII wrapper for it.
+class GreenAlwaysAllocateScope final {
+ public:
+  explicit GreenAlwaysAllocateScope(v8::Isolate* iso);
+  ~GreenAlwaysAllocateScope();
+
+  GreenAlwaysAllocateScope(const GreenAlwaysAllocateScope&) = delete;
+  GreenAlwaysAllocateScope& operator=(const GreenAlwaysAllocateScope&) = delete;
+
+  private:
+  v8::Isolate* isolate_;
+};
+
 // Discover the names of the variables the green body `emb_fn` captures from its
 // enclosing lexical scopes (its free variables), innermost-first.
 //

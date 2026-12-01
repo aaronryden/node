@@ -131,6 +131,15 @@ GreenGCPause::~GreenGCPause() {
   }
 }
 
+GreenAlwaysAllocateScope::GreenAlwaysAllocateScope(v8::Isolate* iso)
+    : isolate_(iso) {
+  node::GreenEnterAlwaysAllocation(iso);
+}
+
+GreenAlwaysAllocateScope::~GreenAlwaysAllocateScope() {
+  node::GreenLeaveAlwaysAllocation(isolate_);
+}
+
 // Discover the names of the variables the green body `emb_fn` captures from its
 // enclosing lexical scopes (its free variables), innermost-first.
 //
