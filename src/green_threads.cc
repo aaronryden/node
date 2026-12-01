@@ -4440,6 +4440,19 @@ void M2Probe(const FunctionCallbackInfo<Value>& args) {
   //    writes); only after all setup do workers run.
   Isolate* green = GetGreenIsolate(isolate);
   EnsureGreenContext(isolate, ctx);
+  // EnsureGreenContext above opens AND closes its own green HandleScope, so on
+  // return the green shared cursor is left empty (level == sealed_level). Every
+  // green handle created below -- Local<Context>::New at the loop, the
+  // Persistent::Reset calls, and the marker block -- would then run on an
+  // unentered green cursor and abort in HandleScope::Extend with "Cannot create
+  // a handle without a HandleScope" (the M2Probe crash). GreenJSEntry (the
+  // working green-body drive path, ~:2822) opens a green HandleScope before any
+  // green handle; mirror that here: keep a live green HandleScope open for the
+  // whole setup + warmup so the green cursor never goes empty. The explicit-
+  // isolate HandleScope ctor routes to green's own cursor via the passed
+  // isolate (handles-inl.h:178), so the embedding isolate stays current and the
+  // embedding HandleScope from line 4412 is unaffected.
+  v8::HandleScope green_handle_scope(green);
 
    // Item 2 (acceptance gate for item 1): an env-gated forced-GC knob.
    // Unset = current behavior (byte-for-byte unchanged). "young"|"full"|"both"
