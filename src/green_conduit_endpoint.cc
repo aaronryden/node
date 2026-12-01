@@ -1,0 +1,715 @@
+// Copyright 2025 the Node.js authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "node_internals.h"
+#include "green_threads_gc.h"
+#include "green_conduit_endpoint.h"
+
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "v8.h"
+#include "uv.h"
+
+namespace node {
+
+// --- Forward declarations (wrappers referenced by address in BuildWrapper) ---
+struct GreenConduitEndpoint;
+v8::Local<v8::Object> BuildWrapper(v8::Isolate* iso, v8::Local<v8::Context> ctx,
+                                   int64_t id, GreenConduitEndpoint* ep);
+void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitDrain(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitClose(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitSetBudget(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitInstallRun(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitFeed(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitFeedEof(const v8::FunctionCallbackInfo<v8::Value>& args);
+
+// uv_close() completion callback for the endpoint's re-arm handle: erase the
+// endpoint from the process-global table (freeing its native state) and clear
+// arm_ok so no further uv_async_send fires on the terminated handle. Runs on
+// the MAIN loop only, so it never races with the pool-thread FnConduitWrite.
+void FnConduitArmCloseCb(uv_handle_t* h);
+
+// ---------------------------------------------------------------------------
+// The endpoint: native reference-counted state OUTSIDE any V8 isolate heap.
+//
+// It holds NO v8::Handle of its own. The CoW machinery deep-copies the green
+// heap at spawn, so there is nothing there to clone/migrate. A wrapper on any
+// isolate addresses the endpoint purely through its id, resolved from the
+// process-global table. This is the single documented shared-state exception in
+// an otherwise copy model (plan §6): tightly bounded, ref-counted, outside the
+// heap. Only the id crosses CoW; the native endpoint is never duplicated.
+//
+// The outbound pipe is bounded: `out_pipe` holds at most `budget` bytes actively
+// backed to res (drained on the MAIN LOOP only, since the socket/res is
+// single-owner, plan invariant #3 / libuv affinity). `out_overflow` holds the
+// body's further production, drained onto out_pipe as res write-space frees.
+// res.write(false) pauses draining; the res 'drain' event resumes it. That
+// pause/resume, plus the byte budget, is the Phase 2 byte-credit model: it
+// bounds queued + pending-write memory (plan §7).
+struct GreenConduitEndpoint {
+  int64_t id = 0;
+  bool closed = false;
+  bool stream_active = false;  // bound to a res on the main loop (Phase 2)
+  uint64_t budget = 65536;     // max bytes actively backed to res
+  uint64_t out_bytes = 0;      // bytes currently in out_pipe
+  uint64_t overflow_bytes = 0; // bytes produced but waiting for write-space
+  uint64_t delivered = 0;      // bytes accepted into res (write returned true)
+
+
+  uv_async_t arm;
+  bool arm_ok = false;
+
+  std::mutex out_mtx;
+  std::deque<std::string> out_pipe;      // actively backed, out_bytes <= budget
+  std::deque<std::string> out_overflow;  // produced, waiting for space
+
+  // Inbound (main loop -> body): pushed ONLY by the main loop and pulled ONLY by
+  // the owning DriveResumePass (both the main-loop thread), so in_mtx serializes
+  // those two against each other and is never held while taking the scheduler's
+  // react_mutex_ (the persist path leaves g_async_drive_scheduler null). A fed
+  // chunk is a marshalled plain string; EOF is an in_eof flag resolved as JS
+  // null so the body can end its read loop.
+  std::mutex in_mtx;
+  std::deque<std::string> in_pipe;  // buffered inbound chunks, FIFO
+  bool in_eof = false;               // pending EOF -> resolve the next read null
+
+  // Main-isolate drain runner, set by the main loop (conduit_bind). The arm
+  // callback invokes it on the MAIN LOOP thread only.
+  v8::Persistent<v8::Function> drain_fn;
+
+  ~GreenConduitEndpoint() {
+    if (!drain_fn.IsEmpty()) drain_fn.Reset();
+    // Terminate the arm if it is still live. uv_close is async and the endpoint
+    // is erased from the table by FnConduitArmCloseCb BEFORE this dtor runs
+    // (arm_ok guards re-entrancy), so h->data stays valid in the close cb.
+    if (arm_ok) uv_close(reinterpret_cast<uv_handle_t*>(&arm), FnConduitArmCloseCb);
+  }
+};
+
+// Error helper. ThrowTypeError lives in green_threads.cc; keep this local so the
+// module stays self-contained.
+static void ThrowConduitError(v8::Isolate* iso, const char* msg) {
+  iso->ThrowException(v8::Exception::TypeError(
+      v8::String::NewFromUtf8(iso, msg, v8::NewStringType::kNormal)
+          .ToLocalChecked()));
+}
+
+// Process-global id->endpoint table, living entirely outside V8. One native
+// destruction per endpoint happens at process exit when this static dies; each
+// wrapper only releases its local reference, never the native endpoint.
+namespace {
+std::mutex g_tbl_mtx;
+std::unordered_map<int64_t, std::shared_ptr<GreenConduitEndpoint>> g_tbl;
+std::atomic<int64_t> g_next_id{1000};
+}  // namespace
+
+std::shared_ptr<GreenConduitEndpoint> LookupEndpoint(int64_t id) {
+  std::lock_guard<std::mutex> lk(g_tbl_mtx);
+  auto it = g_tbl.find(id);
+  return it == g_tbl.end() ? nullptr : it->second;
+}
+
+// The endpoint a wrapper addresses: internal-field backref first (O(1), the
+// plan's "backref to the shared endpoint"), falling back to an id table lookup
+// (durable key) when the backref is absent. Both resolve to the one native
+// endpoint the table owns.
+static GreenConduitEndpoint* EndpointFrom(v8::Local<v8::Object> obj) {
+  const int kIdField = 0;
+  const int kBackrefField = 1;
+  if (obj->InternalFieldCount() <= kBackrefField) return nullptr;
+
+  v8::Local<v8::External> backref =
+      v8::Local<v8::External>::Cast(obj->GetInternalField(kBackrefField));
+  if (backref->IsExternal() && backref->Value() != nullptr) {
+    // Re-validate the raw backref before trusting it. close() schedules an
+    // async uv_close(); on completion FnConduitArmCloseCb() erases the endpoint
+    // from g_tbl, which frees the GreenConduitEndpoint -- but the JS wrapper
+    // keeps its stale raw backref. A late ep.write/drain/close/read on the freed
+    // instance would then defer a freed pointer: FnConduitClose locks
+    // ep->out_mtx on freed memory -> std::mutex lock() aborts (SIGABRT 134), and
+    // the idempotency guard (ep->closed) is unreachable because the crash is in
+    // the lock, not on a reachable ep. Only honor the backref while g_tbl still
+    // owns that exact instance (matched by the id in field 0). If the table has
+    // erased it, return nullptr so the caller's existing null-guard runs.
+    v8::Local<v8::External> id_ext =
+        v8::Local<v8::External>::Cast(obj->GetInternalField(kIdField));
+    if (id_ext->IsExternal()) {
+      const int64_t id = static_cast<int64_t>(
+          reinterpret_cast<uintptr_t>(id_ext->Value()));
+      const auto still = LookupEndpoint(id);  // shared_ptr: holds ep alive here
+      if (still &&
+          static_cast<GreenConduitEndpoint*>(backref->Value()) == still.get())
+        return still.get();
+      // Stale backref: endpoint already erased+freed -> dereferencing it is a
+      // use-after-free; treat the wrapper as not bound (nullptr).
+      return nullptr;
+    }
+    return nullptr;
+  }
+  v8::Local<v8::External> id_ext2 =
+      v8::Local<v8::External>::Cast(obj->GetInternalField(kIdField));
+  if (id_ext2->IsExternal()) {
+    int64_t id = static_cast<int64_t>(
+        reinterpret_cast<uintptr_t>(id_ext2->Value()));
+    auto ep = LookupEndpoint(id);
+    return ep ? ep.get() : nullptr;
+  }
+  return nullptr;
+}
+
+// Build a per-isolate wrapper for an endpoint. The wrapper carries only an id +
+// a backref in its internal fields; it owns no V8 heap state of its own and is
+// trivially reconstructible on any isolate from those two fields.
+v8::Local<v8::Object> BuildWrapper(v8::Isolate* iso, v8::Local<v8::Context> ctx,
+                                   int64_t id, GreenConduitEndpoint* ep) {
+  v8::HandleScope scope(iso);
+  // The wrapper's two internal fields (id + endpoint backref) only exist once the
+  // instance is created from a template that declares the count; a bare
+  // Object::New has zero fields and SetInternalField aborts "out of bounds".
+  v8::Local<v8::ObjectTemplate> tpl = v8::ObjectTemplate::New(iso);
+  tpl->SetInternalFieldCount(2);
+  v8::Local<v8::Object> obj = tpl->NewInstance(ctx).ToLocalChecked();
+  obj->SetInternalField(0,
+                        v8::External::New(iso, reinterpret_cast<void*>(id)));
+  obj->SetInternalField(1, v8::External::New(iso, reinterpret_cast<void*>(ep)));
+  obj->Set(ctx,
+           v8::String::NewFromUtf8(iso, "id", v8::NewStringType::kNormal)
+               .ToLocalChecked(),
+           v8::Number::New(iso, static_cast<double>(id))).Check();
+  auto wire = [&](const char* name,
+                  void (*cb)(const v8::FunctionCallbackInfo<v8::Value>&)) {
+    v8::Local<v8::Function> f =
+        v8::FunctionTemplate::New(iso, cb)
+            ->GetFunction(ctx)
+            .ToLocalChecked();
+    obj->Set(ctx,
+             v8::String::NewFromUtf8(iso, name, v8::NewStringType::kNormal)
+                 .ToLocalChecked(),
+             f).Check();
+  };
+  wire("write", &FnConduitWrite);
+  wire("drain", &FnConduitDrain);
+  wire("read", &FnConduitRead);
+  wire("close", &FnConduitClose);
+  return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Main-loop drain plumbing.
+//
+// The res/socket is single-owner (plan invariant #3): every res.write must run
+// on the main event-loop thread. Conduit writes may be issued from a green body
+// on a worker/isolate thread, so they never touch res directly. Instead each
+// write uv_async_sends the endpoint's arm (thread-safe); the arm callback runs
+// on the MAIN LOOP and invokes the persisted JS drain runner, which resolves the
+// endpoint's id, drains the bounded out_pipe, and writes to res -- pausing on
+// res.write(false) and resuming on res 'drain'. This mirrors Phase 0's
+// uv_async re-arm mechanism and keeps the body from ever holding res.
+// ---------------------------------------------------------------------------
+
+static void FnConduitArmCb(uv_async_t* h) {
+  auto* ep = static_cast<GreenConduitEndpoint*>(h->data);
+  if (ep == nullptr || !ep->arm_ok || ep->drain_fn.IsEmpty() || !ep->stream_active)
+    return;
+  // Runs on the main loop thread == main isolate that persisted drain_fn.
+  v8::Isolate* iso = v8::Isolate::GetCurrent();
+  v8::HandleScope scope(iso);
+  v8::Context::Scope ctx_scope(iso->GetCurrentContext());
+  v8::Local<v8::Function> fn = v8::Local<v8::Function>::New(iso, ep->drain_fn);
+  v8::Local<v8::Value> argv[1] = {v8::Number::New(iso, static_cast<double>(ep->id))};
+  fn->Call(iso->GetCurrentContext(), v8::Null(iso), 1, argv);
+}
+
+// __conduit_bind(id, drainFn): mark the endpoint stream-active and persist the
+// main-loop drain runner. Runs on the main loop. The drain runner pops out_pipe
+// via native.__conduit_drain and writes each chunk to res, handling pause/drain.
+void FnConduitBind(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 2 || !args[0]->IsNumber() || !args[1]->IsFunction()) {
+    ThrowConduitError(iso, "__conduit_bind(id, drainFn): id must be number, drainFn a function");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) {
+    iso->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8(iso, "unknown conduit endpoint id",
+                                v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    ep->stream_active = true;
+  }
+  v8::Local<v8::Function> f = v8::Local<v8::Function>::Cast(args[1]);
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    if (!ep->drain_fn.IsEmpty()) ep->drain_fn.Reset();
+    ep->drain_fn.Reset(iso, f);
+  }
+  args.GetReturnValue().SetUndefined();
+}
+
+// __conduit_drain(id): pop out_pipe (and repopulate from overflow up to budget),
+// advance byte bookkeeping, RETURN the popped chunks as a JS array. Called by
+// the main-loop drain runner from the embedding loop.
+static void FnConduitDrainInternal(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso, "__conduit_drain(id): id must be a number");
+    return;
+  }
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  std::deque<std::string> items;
+  auto ep = LookupEndpoint(id);
+  if (ep) {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    if (!ep->closed && ep->stream_active) {
+      items.swap(ep->out_pipe);
+      ep->out_bytes = 0;
+      while (!ep->out_overflow.empty() &&
+             ep->out_bytes + ep->out_overflow.front().size() <= ep->budget) {
+        const std::string& c = ep->out_overflow.front();
+        ep->out_overflow.pop_front();
+        ep->overflow_bytes -= c.size();
+        ep->out_pipe.push_back(c);
+        ep->out_bytes += c.size();
+      }
+    }
+  }
+  v8::Local<v8::Array> arr = v8::Array::New(iso, static_cast<uint32_t>(items.size()));
+  for (size_t i = 0; i < items.size(); i++) {
+    arr->Set(ctx, static_cast<uint32_t>(i),
+             v8::String::NewFromUtf8(iso, items[i].c_str(),
+                                     v8::NewStringType::kNormal)
+                 .ToLocalChecked())
+        .Check();
+  }
+  args.GetReturnValue().Set(arr);
+}
+
+// write(chunk): marshal a plain string chunk onto the shared endpoint. Runs on
+// whichever isolate owns the wrapper (main or green). Takes out_mtx ONLY --
+// never while the scheduler holds react_mutex_ (the scheduler wait predicate,
+// green-thread-scheduler.cc:490, is the other lock and this path never runs
+// under it). That ordering is what keeps the conduit from deadlocking the
+// green-thread scheduler.
+void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  GreenConduitEndpoint* ep =
+      EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
+  if (ep == nullptr) {
+    // Late write on a freed endpoint: report not-writable (safe no-op). The
+    // abort path locked a freed out_mtx mutex; never touch ep here.
+    args.GetReturnValue().SetFalse();
+    return;
+  }
+  if (args.Length() < 1 || !args[0]->IsString()) {
+    ThrowConduitError(iso, "conduit.write(chunk): chunk must be a string");
+    return;
+  }
+  v8::String::Utf8Value chunk(iso, args[0]);
+  const std::string s(*chunk, chunk.length());
+  const size_t len = s.size();
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    if (ep->closed) {
+      args.GetReturnValue().SetFalse();
+      return;
+    }
+    if (ep->out_bytes + len <= ep->budget) {
+      ep->out_pipe.push_back(s);
+      ep->out_bytes += len;
+    } else {
+      ep->out_overflow.push_back(s);
+      ep->overflow_bytes += len;
+    }
+  }
+  // Wake the main loop so the chunk is relayed to res on the next tick. The arm
+  // callback runs on the main loop only (socket single-owner). Guard on arm_ok:
+  // a closed endpoint has terminated its arm; sending on a closed/terminating
+  // arm is the double-close that fired SIGABRT.
+  if (ep->arm_ok)
+    uv_async_send(reinterpret_cast<uv_async_t*>(&ep->arm));
+  args.GetReturnValue().Set(true);
+}
+
+// drain(): return and clear EVERYTHING in the pipe + overflow, as a JS array of
+// strings. Phase-1 shared-identity evidence accessor (main loop only).
+void FnConduitDrain(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  GreenConduitEndpoint* ep =
+      EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
+  if (ep == nullptr) {
+    // Late drain on a freed endpoint: safe no-op (empty array / undefined).
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  std::deque<std::string> items;
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    items.swap(ep->out_pipe);
+    for (auto& o : ep->out_overflow) items.push_back(std::move(o));
+    ep->out_overflow.clear();
+    ep->out_bytes = 0;
+    ep->overflow_bytes = 0;
+  }
+  v8::Local<v8::Array> arr = v8::Array::New(iso, static_cast<uint32_t>(items.size()));
+  for (size_t i = 0; i < items.size(); i++) {
+    arr->Set(ctx, static_cast<uint32_t>(i),
+             v8::String::NewFromUtf8(iso, items[i].c_str(),
+                                     v8::NewStringType::kNormal)
+                 .ToLocalChecked())
+        .Check();
+  }
+  args.GetReturnValue().Set(arr);
+}
+
+// uv_close() completion: erase the endpoint from the table and clear arm_ok.
+// Must run on the main loop after the arm is fully closed.
+void FnConduitArmCloseCb(uv_handle_t* h) {
+  GreenConduitEndpoint* ep = static_cast<GreenConduitEndpoint*>(h->data);
+  if (ep == nullptr) return;
+  // Keep the endpoint alive across the whole callback. g_tbl is the endpoint's
+  // sole owner, so the erase below frees it; the write to ep->arm_ok that
+  // followed would then be a use-after-free (a backref to ep may still be live
+  // in a JS wrapper until EndpointFrom re-validation drops it). Holding a
+  // shared_ptr until the end closes that window (STRONGER FIX; the primary fix
+  // makes EndpointFrom return nullptr for a freed endpoint).
+  std::shared_ptr<GreenConduitEndpoint> keep;
+  {
+    std::lock_guard<std::mutex> lk(g_tbl_mtx);
+    auto it = g_tbl.find(ep->id);
+    if (it == g_tbl.end()) return;  // already gone (defensive): don't touch freed ep
+    keep = it->second;              // shared ownership -> defer the free until here
+    g_tbl.erase(it);
+  }
+  ep->arm_ok = false;
+  // keep destroyed here; arm_ok is already false (set by FnConduitClose before
+  // uv_close), so the dtor does NOT schedule a second uv_close (no recursion).
+}
+
+void FnConduitClose(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  GreenConduitEndpoint* ep =
+      EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
+  if (ep == nullptr) {
+    // Late close on a freed endpoint: safe no-op (the EXIT=134 surface). Do NOT
+    // touch ep -- FnConduitArmCloseCb already freed it; locking ep->out_mtx here
+    // is what aborted. Just return.
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    // Idempotent: if the arm is already closing, do not close it twice (the
+    // double-close that fired SIGABRT). Closing is async; the arm stays live
+    // for the pending close to finish.
+    if (ep->closed) {
+      args.GetReturnValue().SetUndefined();
+      return;
+    }
+    ep->closed = true;
+    ep->arm_ok = false;
+    uv_close(reinterpret_cast<uv_handle_t*>(&ep->arm), FnConduitArmCloseCb);
+  }
+  // Cancellation: a read parked on this endpoint (or any endpoint) now sees
+  // ep->closed on the next DriveResumePass and rejects instead of blocking on
+  // EOF. Arm every persistent drive set so that pass runs on the next tick.
+  // Runs on the main loop; the arm wake + body settle are deferred, so nothing
+  // nests into the drive, and it never takes the scheduler's react_mutex_.
+  GreenPersistArmAll();
+  args.GetReturnValue().SetUndefined();
+}
+
+// __conduit_set_budget(id, bytes): cap bytes actively backed to res.
+void FnConduitSetBudget(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso, "__conduit_set_budget(id, bytes): bad args");
+    return;
+  }
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(iso->GetCurrentContext()).ToChecked()));
+  const uint64_t b = args.Length() > 1 && args[1]->IsNumber()
+                         ? static_cast<uint64_t>(
+                               static_cast<double>(args[1]->NumberValue(iso->GetCurrentContext()).ToChecked()))
+                         : 65536;
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    ep->budget = b;
+  }
+  args.GetReturnValue().SetUndefined();
+}
+
+// __conduit_query(id): return {id, budget, out_pipe_bytes, overflow_bytes,
+// delivered_bytes, stream_active, closed} for harness assertions.
+void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso, "__conduit_query(id): id must be a number");
+    return;
+  }
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  auto ep = LookupEndpoint(id);
+  uint64_t out_bytes = 0, overflow_bytes = 0, delivered = 0;
+  bool stream_active = false, closed = false;
+  uint64_t budget = 65536;
+  if (ep) {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    out_bytes = ep->out_bytes;
+    overflow_bytes = ep->overflow_bytes;
+    delivered = ep->delivered;
+    stream_active = ep->stream_active;
+    closed = ep->closed;
+    budget = ep->budget;
+  }
+  v8::Local<v8::Object> o = v8::Object::New(iso);
+  auto seti = [&](const char* n, uint64_t v) {
+    o->Set(ctx, v8::String::NewFromUtf8(iso, n).ToLocalChecked(),
+           v8::Number::New(iso, static_cast<double>(v))).Check();
+  };
+  seti("id", static_cast<uint64_t>(id));
+  seti("budget", budget);
+  seti("out_pipe_bytes", out_bytes);
+  seti("overflow_bytes", overflow_bytes);
+  seti("delivered_bytes", delivered);
+  seti("stream_active", stream_active ? 1u : 0u);
+  seti("closed", closed ? 1u : 0u);
+  args.GetReturnValue().Set(o);
+}
+
+void FnCreateEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  int64_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
+  auto ep = std::make_shared<GreenConduitEndpoint>();
+  ep->id = id;
+  ep->closed = false;
+  GreenConduitEndpoint* ep_raw = ep.get();
+  // The arm is created on the embedding (main) loop; endpoint creation happens
+  // on the main loop, so this is safe. uv_async_send from any thread then just
+  // wakes the loop; the callback runs on the main loop only.
+  if (uv_async_init(uv_default_loop(), reinterpret_cast<uv_async_t*>(&ep->arm),
+                    FnConduitArmCb) == 0) {
+    ep->arm.data = ep_raw;
+    ep->arm_ok = true;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_tbl_mtx);
+    g_tbl.emplace(id, std::move(ep));
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  args.GetReturnValue().Set(BuildWrapper(iso, ctx, id, ep_raw));
+}
+
+void FnWrapEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (!args[0]->IsNumber()) {
+    ThrowConduitError(
+        iso, "green_threads.__wrap_conduit_endpoint(id): id must be a number");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) {
+    iso->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8(iso, "unknown conduit endpoint id",
+                                v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  args.GetReturnValue().Set(BuildWrapper(iso, ctx, id, ep.get()));
+}
+
+// --- Phase 3 inbound delivery (main-loop thread only) ------------------------
+//
+// The main loop owns the inbound side: it pushes plain-data chunks (+ an EOF)
+// onto the endpoint's in_pipe and re-arms the parked body's drive set. The
+// owning DriveResumePass (main-loop arm callback) then pulls the next chunk and
+// resolves the body's awaited conn.read() into its own queue -- the same
+// owner-local park/resume hand-off as gtRead. No live inbound Handle is ever
+// carried across an isolate; only marshalled plain strings move.
+
+// Pull the next buffered inbound read for `id`. Returns true when a read is
+// ready: *out is the chunk payload (empty string) and *eof marks EOF. Checks the
+// real chunks first (FIFO), then a pending EOF, so a burst of fed chunks is
+// consumed in order and only drained chunks later surface EOF. Locks in_mtx --
+// never under the scheduler react_mutex_.
+bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject) {
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return false;
+  // Cancellation: a read parked on an endpoint that has since been closed must
+  // reject rather than block on EOF -- the connection was torn down mid-read.
+  // ep->closed is written only on the main loop (FnConduitClose), the same
+  // thread this run on, so the read is race-free without taking out_mtx here
+  // (and avoids holding in_mtx + out_mtx together, preserving lock order).
+  if (ep->closed) {
+    *reject = true;
+    *eof = false;
+    out.clear();
+    return true;
+  }
+  std::lock_guard<std::mutex> lk(ep->in_mtx);
+  *reject = false;
+  if (!ep->in_pipe.empty()) {
+    out = std::move(ep->in_pipe.front());
+    ep->in_pipe.pop_front();
+    return true;
+  }
+  if (ep->in_eof) {
+    ep->in_eof = false;
+    *eof = true;
+    out.clear();
+    return true;
+  }
+  return false;
+}
+
+// Non-blocking check whether `id` has a buffered chunk or a pending EOF. Used by
+// DriveResumePass to decide whether to re-arm the set (burst draining).
+bool ConduitPeekInbound(int64_t id) {
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return false;
+  std::lock_guard<std::mutex> lk(ep->in_mtx);
+  return !ep->in_pipe.empty() || ep->in_eof;
+}
+
+// conn.read() -- the green-body entry. Runs on whichever isolate owns the
+// wrapper; when called from inside a green body (args_this addresses a live
+// endpoint) it returns a green Promise that parks the body until the main loop
+// feeds the endpoint, via GreenStartInboundRead. Called OUTSIDE a body (e.g. the
+// main loop re-wrapping an id) there is no driving body to suspend, so it reports
+// a clear error rather than silently returning a promise that never settles.
+void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  GreenConduitEndpoint* ep =
+      EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
+  if (ep == nullptr) {
+    ThrowConduitError(iso, "conduit endpoint wrapper is not bound to an endpoint");
+    return;
+  }
+  int64_t id = ep->id;
+  v8::Local<v8::Promise> p = GreenStartInboundRead(iso, id);
+  if (p.IsEmpty()) return;  // GreenStartInboundRead already threw the reason.
+  args.GetReturnValue().Set(p);
+}
+
+// __conduit_feed(id, payload): main-loop delivery of one inbound chunk. Pushes
+// the plain string onto the endpoint's in_pipe (in_mtx) and re-arms every
+// persistent drive set so each owning DriveResumePass can resolve the next
+// conn.read(). Runs on the event-loop thread only -- never from a worker/IO path.
+void FnConduitFeed(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 2 || !args[0]->IsNumber() || !args[1]->IsString()) {
+    ThrowConduitError(iso,
+        "__conduit_feed(id, payload): id must be number, payload a string");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  v8::String::Utf8Value payload(iso, args[1]);
+  const std::string s(*payload, payload.length());
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return;  // unknown/closed endpoint: nothing to deliver to.
+  {
+    std::lock_guard<std::mutex> lk(ep->in_mtx);
+    ep->in_pipe.push_back(s);
+  }
+  GreenPersistArmAll();
+  args.GetReturnValue().SetUndefined();
+}
+
+// __conduit_feed_eof(id): main-loop delivery of an EOF (the connection closed).
+// Resolves the body's next conn.read() as JS null, letting the co-process end its
+// read loop cleanly. Same main-loop-only, arm-the-set delivery as __conduit_feed.
+void FnConduitFeedEof(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso, "__conduit_feed_eof(id): id must be a number");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lk(ep->in_mtx);
+    ep->in_eof = true;
+  }
+  GreenPersistArmAll();
+  args.GetReturnValue().SetUndefined();
+}
+
+void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
+  v8::Isolate* iso = v8::Isolate::GetCurrent();
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  node::SetMethod(ctx, exports, "create_conduit_endpoint", &FnCreateEndpoint);
+  node::SetMethod(ctx, exports, "__wrap_conduit_endpoint", &FnWrapEndpoint);
+  // Phase 2 internal surface (main-loop drain plumbing + introspection).
+  node::SetMethod(ctx, exports, "__conduit_bind", &FnConduitBind);
+  node::SetMethod(ctx, exports, "__conduit_drain", &FnConduitDrainInternal);
+  node::SetMethod(ctx, exports, "__conduit_set_budget", &FnConduitSetBudget);
+  node::SetMethod(ctx, exports, "__conduit_query", &FnConduitQuery);
+  node::SetMethod(ctx, exports, "close_conduit_endpoint", &FnConduitClose);
+  // Phase 3 inbound delivery: main-loop pushes plain-data chunks (+ EOF) onto an
+  // endpoint's in_pipe and re-arms the parked body's drive set.
+  node::SetMethod(ctx, exports, "__conduit_feed", &FnConduitFeed);
+  node::SetMethod(ctx, exports, "__conduit_feed_eof", &FnConduitFeedEof);
+}
+
+void InstallGreenConduitGlobals(v8::Local<v8::Context> green_ctx,
+                                v8::Isolate* green_iso) {
+  // Match InstallGreenAsyncGlobals: bind the factory to the calling green
+  // isolate so the body's free-variable `__wrap_conduit_endpoint` resolves and
+  // runs on the isolate the body executes on. GreenGCPause guards the freshly
+  // installed free variable across the allocate window.
+  v8::Isolate::Scope isolate_scope(green_iso);
+  v8::HandleScope scope(green_iso);
+  v8::Context::Scope ctx_scope(green_ctx);
+  GreenGCPause gc(green_iso);
+  v8::Local<v8::Function> f =
+      v8::FunctionTemplate::New(green_iso, &FnWrapEndpoint)
+          ->GetFunction(green_ctx)
+          .ToLocalChecked();
+  v8::Local<v8::String> key =
+      v8::String::NewFromUtf8(green_iso, "__wrap_conduit_endpoint",
+                              v8::NewStringType::kNormal)
+          .ToLocalChecked();
+  green_ctx->Global()->Set(green_ctx, key, f).Check();
+}
+
+}  // namespace node

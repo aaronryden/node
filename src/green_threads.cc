@@ -96,6 +96,7 @@
 // per_process::v8_platform); those two headers define the same symbols under
 // different include guards and collide. See green_threads_gc.h for details.
 #include "green_threads_gc.h"
+#include "green_conduit_endpoint.h"
 
 // Environment / SnapshotData (and the inline accessors used below) live here so
 // the green isolate can share the embedding isolate's V8 snapshot blob.
@@ -223,6 +224,19 @@ struct GreenEmbReact {
   std::atomic<bool> released{false};
 };
 
+// One pending conduit inbound read (a green body's `await conn.read()`). The
+// main loop feeds the plain-data payload (and EOF) onto the endpoint's native
+// in_pipe; DriveResumePass -- the same main-loop arm callback that resolves
+// gtReads -- pulls the next chunk here and resolves this body's awaited green
+// Promise into its OWN queue, so the body resumes with the marshalled value.
+// Like pending_reads, appended only by the driving body (conn.read() runs green
+// with g_green_driving_body pinned) and drained only by its owning drive pass,
+// so the vector needs no lock and no live Handle ever crosses an isolate.
+struct GreenInboundWork {
+  int64_t endpoint_id = -1;             // which conduit endpoint to pull from
+  Persistent<Promise::Resolver> green_resolver_p;  // resolved by DriveResumePass
+};
+
 // Per-green-thread JavaScript invocation state. A single instance is shared
 // between the scheduler's C++ entry point and the running spawnAll call.
 struct GreenCallData {
@@ -243,6 +257,13 @@ struct GreenCallData {
   // like pending_reads, appended only by the setup/green-thread that owns the
   // body and drained only by its owning drive worker -- never concurrently.
   std::vector<std::unique_ptr<GreenEmbReact>> pending_emb;
+  // Pending conduit inbound reads (a green body's `await conn.read()`). The main
+  // loop feeds payloads onto the endpoint's native in_pipe and re-arms the drive
+  // set; the owning DriveResumePass resolves each finished read into this body's
+  // own queue. Appended only by the driving body (conn.read() runs green with
+  // g_green_driving_body pinned) and drained only by that pass -- no lock, no
+  // Handle crossing an isolate. Kept on data until the async teardown clears it.
+  std::vector<std::unique_ptr<GreenInboundWork>> pending_inbound;
   // Owned per green-async body: its own MicrotaskQueue. Each async body drives
   // its continuations from its own queue (via Context::GetMicrotaskQueue), so
   // N workers can resume disjoint bodies concurrently without racing one shared
@@ -569,6 +590,25 @@ struct GreenBridgeMethod {
   // GreenIoExecute needs no global at all, since it reactivates via the per-read
   // owner pointer captured at submission.
   static vi::GreenScheduler* g_async_drive_scheduler = nullptr;
+
+// --- Phase 0 persistent (park/resume-across-ticks) async drive --------------
+// The one-shot driver joins its workers before RunTasks returns, so a green
+// async body cannot be parked and later resumed across separate main-loop ticks.
+// The persistent path below solves that on the embedding thread: a drive returns
+// promptly with bodies parked, and each completed read uv_async_sends a per-drive
+// "arm" handle that re-drives the parked set on a later main-loop tick. Two
+// process-global pieces coordinate the read-completion path (a libuv pool thread)
+// with those main-loop ticks:
+//   * g_persistent_drive_count > 0  -> a persistent drive is live, so a completing
+//     read must re-arm rather than Reactivate a parked drive worker (there is none).
+//   * g_persist_arms                -> the arm handles still registered to receive
+//     that re-arm (guarded by g_persist_arms_mtx; touched only on the main loop
+//     except by GreenIoExecute, which briefly takes the lock to broadcast).
+// Forward declaration; defined in the persistent-driver section below.
+static void PersistSendArms();
+static std::atomic<int> g_persistent_drive_count{0};
+static std::mutex g_persist_arms_mtx;
+static std::vector<uv_async_t*> g_persist_arms;
 
 struct GreenValueCopier {
   Isolate* src;  // Isolate the source handle lives on.
@@ -1851,6 +1891,15 @@ static void GreenIoExecute(uv_work_t* req) {
   // before, below) so the worker's acquire observes a stable buf/err. Guarded:
   // the non-owned fallback path never binds an owner.
   auto reactivate = [](GreenIoWork* w) {
+    if (g_persistent_drive_count.load(std::memory_order_relaxed) > 0) {
+      // Persistent (park/resume-across-ticks) drive: there is no parked drive
+      // worker to Reactivate -- a main-loop uv_async re-drives the parked set.
+      // Broadcast to every live arm so each parked drive re-checks on a later
+      // main-loop tick. No scheduler/react_mutex_ is involved here, so taking the
+      // brief arm-list lock cannot violate the scheduler lock-ordering rule.
+      PersistSendArms();
+      return;
+    }
     if (w->owner_gt != nullptr && w->owner_sched != nullptr)
       w->owner_sched->ReactivateGreenThread(w->owner_gt);
   };
@@ -1972,6 +2021,7 @@ static void GreenGtRead(const FunctionCallbackInfo<Value>& args) {
 
 
 
+
 // Install the green async I/O globals on the green context's global object so a
 // relocated async body's gtRead(...) free variable resolves here.
 static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_iso) {
@@ -2000,6 +2050,10 @@ static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_is
         green_iso, "require", v8::NewStringType::kNormal).ToLocalChecked();
     green_ctx->Global()->Set(green_ctx, req_key, req).Check();
   }
+  // Green free-variable factory so a body rebuilds its conduit wrapper from an
+  // endpoint id (only the id crosses CoW; the endpoint itself is native state
+  // outside the heap and is never duplicated by spawn).
+  InstallGreenConduitGlobals(green_ctx, green_iso);
 }
 
 // The reaction chained onto the green-async body promise (installed as BOTH the
@@ -3590,6 +3644,471 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   return scope.Escape(results);
 }
 
+// ====================================================================
+// Phase 0 — Persistent, GC-safe async drive (park/resume across ticks)
+// --------------------------------------------------------------------
+// The one-shot driver (DriveGreenAsyncBodiesParallel / RunTasks) drives every
+// async body to settlement inside a single synchronous call: RunTasks joins the
+// drive workers, and its pump uv_run's the embedding loop, before returning -- so
+// a body cannot be parked and later resumed across separate main-loop ticks, and
+// the whole drive blocks the event loop.
+//
+// The persistent path below fixes that on the embedding thread:
+//   * __drive_persist(tasks) runs each body to its first await, then returns a
+//     row of caller-facing Promises IMMEDIATELY while the body is parked. The
+//     main event loop is free to run (and GC can run on the green heap) while
+//     bodies are parked.
+//   * When a body's outstanding read completes (a libuv pool thread), GreenIoExecute
+//     uv_async_sends a per-drive "arm" handle on the embedding loop (see the
+//     g_persistent_drive_count branch in GreenIoExecute). The arm's callback runs
+//     on the MAIN LOOP thread and drives one more pass: it resolves finished reads
+//     into each body's own private microtask queue and checkpoints that queue (the
+//     existing resolver + queue model), advancing the parked body.
+//   * GC-safe between turns: AlwaysAllocate is armed only around a single pass and
+//     released while a body is parked (no body is mid-write then), so the green
+//     heap collects between ticks. Every parked-body root is a durable Persistent --
+//     the body promise (data->async_promise_p), the awaited resolver (each read's
+//     green_resolver_p), the async closure (data->fn_p), and the context/microtask
+//     queue (data->context_p / data->body_mq_p) -- so they survive the GC window.
+//   * Serial-vs-parallel is preserved structurally: shared-heap mode drives on the
+//     one shared green isolate; per-worker-isolate mode drives each body on its own
+//     owned isolate (disjoint heaps). Execution is serial on the main loop (no
+//     concurrent workers) -- the safe baseline N workers already run behind
+//     (g_green_mutator_lock) -- so no per-iteration mutator lock is needed. True
+//     cross-body parallelism in the persistent path is a follow-up; Phase 0 proves
+//     park/resume, GC-safety across turns, and main-loop ownership.
+// ====================================================================
+
+// Per-drive persistent state, kept alive across the ticks a body is parked until
+// every body has settled and teardown runs. Owned by a unique_ptr in g_persist_sets;
+// the arm callback claims it out of that set for the duration of a settle pass.
+struct GreenResumeSet {
+  std::vector<GreenCallData*> parked;   // bodies still awaiting a resume
+  std::vector<GreenCallData*> done;     // bodies settled this run (freed at teardown)
+  std::vector<Isolate*> gc_isos;        // isolates whose GC-free window the pass toggles
+  uv_async_t arm;                        // re-arm handle on the embedding loop
+  bool armed = false;
+};
+
+// Live persistent drives, in insertion order. The arm callback claims one out of
+// here for a settle pass; teardown claims it too. Guarded access only on the main
+// loop except PersistSendArms (pool thread), which touches g_persist_arms, not this.
+static std::vector<std::unique_ptr<GreenResumeSet>> g_persist_sets;
+
+// Broadcast an async wake to every drive still registered to receive one. Called
+// from a libuv pool thread on read completion (GreenIoExecute); briefly takes
+// g_persist_arms_mtx, but never while holding react_mutex_, so the scheduler's
+// lock-ordering rule is preserved.
+static void PersistSendArms() {
+  // Hold the lock across the whole snapshot+send so a main-thread teardown
+  // (PersistRelease erase, then uv_close) -- which also takes this lock --
+  // cannot erase and close an arm that a pool thread captured into its send
+  // snapshot between lock release and send. A uv_close'd arm has loop==NULL, so
+  // uv_async_send on it EXC_BAD_ACCESSs (the Phase 0 SIGSEGV). uv_async_send is
+  // asynchronous (it only wakes the loop later), so holding the lock here is not
+  // re-entrant and never risks the react_mutex_ lock-ordering rule.
+  std::lock_guard<std::mutex> lk(g_persist_arms_mtx);
+  if (g_persist_arms.empty()) return;
+  for (uv_async_t* h : g_persist_arms) uv_async_send(h);
+}
+
+
+// Resolve/reject a settled body's caller-facing Promise on the embedding isolate,
+// marshalling the captured green settle value across (CopyValueAcross). A body
+// that threw rejects its body promise, so its caller rejects with the reason --
+// the harness's `await` then throws the real value instead of resolving with it.
+static void PersistResolveCaller(GreenCallData* d) {
+  Isolate* emb = d->caller_isolate;
+  const bool reject = !d->async_promise_p.IsEmpty();
+  {
+    v8::Isolate::Scope emb_scope(emb);
+    HandleScope emb_hs(emb);
+    Local<Context> rctx = Local<Context>::New(emb, d->caller_ctx_p);
+    Local<Promise::Resolver> resolver =
+        Local<Promise::Resolver>::New(emb, d->caller_resolver_p);
+    if (d->settle_value_p.IsEmpty()) {
+      resolver->Resolve(rctx, Undefined(emb));
+      return;
+    }
+    // Hold the green Isolate::Scope + HandleScope ACROSS CopyValueAcross, exactly
+    // as RunTasks does (green_threads.cc ~3424-3428). gval is backed by a
+    // handle-stack slot: the instant this scope ends, CopyValueAcross's own
+    // nested HandleScope reclaims that slot and clobbers the value mid-copy.
+    // (This was the rc=133 'GetRootForNonJSReceiver null-root' crash: the settled
+    // array/string being copied was read from a freed handle slot on the main
+    // loop drive thread.)
+    v8::Isolate::Scope green_scope(d->isolate);
+    HandleScope green_hs(d->isolate);
+    Local<Value> gval = Local<Value>::New(d->isolate, d->settle_value_p);
+    GreenValueCopier copier{d->isolate, emb};
+    std::unique_ptr<Persistent<Value>> emb_val = CopyValueAcross(copier, gval);
+    // Reject the caller Promise when the body REJECTED (not merely resolved with
+    // its error), so the JS caller's await throws the real reason -- mirroring
+    // RunTasks 3440-3453. Read the body promise state on its own green isolate.
+    bool body_rejected = false;
+    if (reject) {
+      v8::Isolate::Scope iso_scope(d->isolate);
+      HandleScope hs(d->isolate);
+      Local<Promise> bp = Local<Promise>::New(d->isolate, d->async_promise_p);
+      body_rejected = bp->State() == Promise::PromiseState::kRejected;
+    }
+    Local<Value> ev = Local<Value>::New(emb, *emb_val);
+    if (body_rejected) resolver->Reject(rctx, ev);
+    else resolver->Resolve(rctx, ev);
+  }
+}
+
+// Live reentrancy depth of the cooperative drive pass and its historical max.
+// Inbound feed and outbound drain are distinct uv_async arms, so this must stay
+// at exactly 1 during normal full-duplex operation; the depth probe (below)
+// exposes the max so a harness can assert no nested-drive reentrancy occurred.
+static int g_green_drive_depth = 0;
+static int g_green_drive_max_depth = 0;
+
+// One drive pass over the parked set: pump the green I/O loop, resolve every
+// finished gtRead into its body's own queue, and checkpoint that queue to run the
+// resumed continuations. Bodies that settle move to done (caller Promise resolved
+// here); the rest stay parked. AlwaysAllocate is held only for this pass and
+// released afterwards so GC runs while bodies are parked (no mutator is live then).
+static void DriveResumePass(GreenResumeSet* rs) {
+  if (rs->parked.empty()) return;
+  // Reentrancy guard for the bidirectional probe: inbound feed (FnConduitFeed)
+  // and outbound drain (FnConduitArmCb) are separate uv_async arms, so a resume
+  // pass is only ever invoked off its OWN arm callback -- never nested inside
+  // another pass. Depth must stay exactly 1; >1 would mean a nested drive.
+  if (++g_green_drive_depth > g_green_drive_max_depth)
+    g_green_drive_max_depth = g_green_drive_depth;
+  for (Isolate* iso : rs->gc_isos) node::GreenEnterAlwaysAllocation(iso);
+  std::vector<GreenCallData*> still;
+  for (GreenCallData* d : rs->parked) {
+    if (d->async_settled) continue;
+    Isolate* iso = d->isolate;
+    bool settled = false;
+    {
+      v8::Isolate::Scope iso_scope(iso);
+      HandleScope handle_scope(iso);
+      Local<Context> bctx = Local<Context>::New(iso, d->context_p);
+      Context::Scope ctx_scope(bctx);
+      // Run completed reads' after-callbacks (they set pump_done) before freeing
+      // their GreenIoWork -- the persistent driver pumps this loop itself.
+      uv_run(GreenIOLoop(), UV_RUN_NOWAIT);
+
+      v8::TryCatch tc(iso);
+      GreenCallData* const prior = g_green_driving_body;
+      g_green_driving_body = d;
+
+      std::vector<GreenIoWork*> finished;
+      std::vector<std::unique_ptr<GreenIoWork>> still_reads;
+      for (auto& rd : d->pending_reads)
+        if (rd->finished.load(std::memory_order_acquire)) finished.push_back(rd.release());
+        else still_reads.push_back(std::move(rd));
+      d->pending_reads.swap(still_reads);
+
+      // Resolve finished reads: resolving the awaited resolver enqueues the body's
+      // continuation into its OWN queue (same thread checkpoints that queue).
+      for (GreenIoWork* rd : finished) {
+        Local<Promise::Resolver> res = Local<Promise::Resolver>::New(iso, rd->green_resolver_p);
+        if (rd->err != 0) {
+          std::string msg = std::string("green_threads gtRead: ") + std::string(strerror(rd->err));
+          res->Reject(bctx, v8::Exception::Error(
+              String::NewFromUtf8(iso, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+        } else {
+          std::string contents(rd->buf, rd->len);
+          res->Resolve(bctx, String::NewFromUtf8(iso, contents.c_str(),
+                                               v8::NewStringType::kNormal).ToLocalChecked());
+        }
+        rd->green_resolver_p.Reset();
+        rd->consumed.store(true, std::memory_order_release);
+        while (!rd->pump_done.load(std::memory_order_acquire))
+          uv_run(GreenIOLoop(), UV_RUN_NOWAIT);
+        ::free(rd->buf);
+        delete rd;
+      }
+
+      // Phase 3 inbound: resolve any conn.read()s the main loop has fed into the
+      // endpoint's in_pipe. Pulling the plain chunk here and building a fresh
+      // green string at resolve time is the single CoW copy-in of inbound data --
+      // no live inbound Handle ever crosses an isolate. A real chunk resolves as a
+      // string; EOF (a delivered disconnect) resolves as null, which the body
+      // treats as its stream end. Resolving enqueues the continuation the
+      // checkpoint below runs -- the same park/resume hand-off as gtRead, on the
+      // same main-loop thread that owns the parked body.
+      {
+        struct Ready { GreenInboundWork* w; std::string payload; bool eof; bool reject; };
+        std::vector<Ready> ready;
+        std::vector<std::unique_ptr<GreenInboundWork>> in_kept;
+        for (auto& w : d->pending_inbound) {
+          std::string payload; bool eof = false; bool reject = false;
+          if (ConduitTryDequeueInbound(w->endpoint_id, payload, &eof, &reject))
+            ready.push_back({w.release(), std::move(payload), eof, reject});
+          else
+            in_kept.push_back(std::move(w));
+        }
+        d->pending_inbound.swap(in_kept);
+        for (auto& rd : ready) {
+          v8::Local<v8::Promise::Resolver> res =
+              v8::Local<v8::Promise::Resolver>::New(iso, rd.w->green_resolver_p);
+          {
+            v8::Context::Scope cs(bctx);
+            if (rd.reject) {
+              // Cancellation: reject the parked read so the body's await throws
+              // and its async promise rejects; the caller then rejects via
+              // PersistResolveCaller (mirrors the gtRead error-reject path).
+              // Reject with a plain-data STRING, not an Error: the green->
+              // embedding CopyValueAcross structured copy drops an Error's
+              // non-enumerable name/message (a direct `throw new Error(...)` in
+              // a green body loses its message too -- a known cross-isolate
+              // limitation), but plain strings survive byte-for-byte. So the
+              // caller's await throws the exact reason string.
+              res->Reject(bctx, v8::String::NewFromUtf8(
+                  iso, "conduit endpoint closed while conn.read() was parked",
+                  v8::NewStringType::kNormal).ToLocalChecked());
+            } else if (rd.eof) {
+              res->Resolve(bctx, v8::Null(iso));
+            } else {
+              res->Resolve(bctx, v8::String::NewFromUtf8(
+                  iso, rd.payload.c_str(), v8::NewStringType::kNormal).ToLocalChecked());
+            }
+          }
+          rd.w->green_resolver_p.Reset();
+          delete rd.w;
+        }
+      }
+
+      // Advance the body: run queued continuations. It may await again (-> parked)
+      // or settle (its settle reaction captures settle_value_p here).
+      d->body_mq_p->PerformCheckpoint(iso);
+      g_green_driving_body = prior;
+
+      if (!d->async_settled && !d->async_promise_p.IsEmpty()) {
+        Local<Promise> p = Local<Promise>::New(iso, d->async_promise_p);
+        if (p->State() != Promise::PromiseState::kPending) {
+          d->async_settled = true;
+          settled = true;
+        }
+      }
+      if (settled) rs->done.push_back(d);
+    }
+    if (settled) PersistResolveCaller(d);
+    else still.push_back(d);
+  }
+  rs->parked = std::move(still);
+  // Burst re-arm: a parked body whose conn.read() endpoint still holds
+  // buffered chunks (fed faster than consumed, so several feeds coalesced into
+  // one arm wake) is re-woken to drain the next chunk this tick -- one chunk per
+  // main-loop tick, FIFO, no spin. uv_async_send on this live set's own arm is
+  // safe here: the set is owned (in g_persist_sets) until DriveResumePass returns,
+  // so the arm cannot be closed mid-send, and no arm handle is duplicated into
+  // g_persist_arms (which would dangle after teardown).
+  {
+    bool rearm = false;
+    for (GreenCallData* d : rs->parked) {
+      if (d->async_settled) continue;
+      for (auto& w : d->pending_inbound)
+        if (ConduitPeekInbound(w->endpoint_id)) { rearm = true; break; }
+      if (rearm) break;
+    }
+    if (rearm) uv_async_send(reinterpret_cast<uv_async_t*>(&rs->arm));
+  }
+  for (Isolate* iso : rs->gc_isos) node::GreenLeaveAlwaysAllocation(iso);
+  --g_green_drive_depth;
+}
+
+// Remove the body's own rooted state and free it. async_green bodies are owned by
+// the drive (no RUNNABLE green thread was created for them); awaiting (embedding
+// realm) bodies are owned by their own settle reactions and are not here.
+static void PersistFreeBody(GreenCallData* d) {
+  d->async_promise_p.Reset();
+  d->settle_value_p.Reset();
+  d->caller_resolver_p.Reset();
+  d->caller_ctx_p.Reset();
+  d->args_p.clear();
+  d->fn_p.Reset();
+  for (std::unique_ptr<GreenEmbReact>& re : d->pending_emb) re.release();
+  if (d->gt != nullptr) { delete d->gt; d->gt = nullptr; }
+  delete d;
+}
+
+// Drop a drive out of the broadcast/arm lists, release its GC-free windows, and
+// free its settled bodies. Leaves the arm's GC-free windows (already released by
+// the final pass) and never touches the shared isolate cache (kept for reuse).
+static void PersistRelease(GreenResumeSet* rs) {
+  {
+    std::lock_guard<std::mutex> lk(g_persist_arms_mtx);
+    for (auto it = g_persist_arms.begin(); it != g_persist_arms.end(); ++it)
+      if (*it == &rs->arm) { g_persist_arms.erase(it); break; }
+  }
+  if (g_persistent_drive_count.load(std::memory_order_acquire) > 0)
+    g_persistent_drive_count.fetch_sub(1, std::memory_order_release);
+  for (Isolate* iso : rs->gc_isos) node::GreenLeaveAlwaysAllocation(iso);
+  for (GreenCallData* d : rs->done) PersistFreeBody(d);
+  rs->done.clear();
+  rs->parked.clear();
+  g_worker_isolate_count = 0;
+}
+
+static void GreenPersistArmCallback(uv_async_t* handle) {
+  GreenResumeSet* rs = static_cast<GreenResumeSet*>(handle->data);
+  // g_persist_sets owns rs for the arm's WHOLE lifetime. The set must stay alive
+  // across the ticks a body is parked: the old model move-claimed rs into a local
+  // unique_ptr and freed it on the parked-non-empty early return, leaving the arm
+  // still registered in g_persist_arms -- so a later pool-thread PersistSendArms
+  // broadcast on the dangling arm was exactly the SIGSEGV (uv_async_send on a freed
+  // handle, loop==NULL). Keep rs here; re-arm stays registered while parked.
+  for (auto it = g_persist_sets.begin(); it != g_persist_sets.end(); ++it) {
+    if (it->get() != rs) continue;
+    DriveResumePass(rs);
+    if (!rs->parked.empty())
+      return;  // still parked: set stays owned here, arm stays registered; a later
+               // read completion (PersistSendArms) re-arms it on a subsequent tick.
+    // Fully settled: drop the arm from broadcasts, then close + free rs in the
+    // close callback (uv_close is async; the arm must not be freed before libuv
+    // finishes closing it). Erasing rs from g_persist_sets frees it here.
+    PersistRelease(rs);
+    uv_close(reinterpret_cast<uv_handle_t*>(&rs->arm), [](uv_handle_t* h) {
+      GreenResumeSet* r = static_cast<GreenResumeSet*>(h->data);
+      for (auto jt = g_persist_sets.begin(); jt != g_persist_sets.end(); ++jt)
+        if (jt->get() == r) { g_persist_sets.erase(jt); break; }
+    });
+    break;
+  }
+}
+
+// green_threads.__drive_persist(tasks): run async bodies persistently. Returns an
+// array of caller-facing Promises (one per body) immediately; green-async bodies
+// parked on I/O resume on later main-loop ticks when their reads complete, and
+// their Promises settle then. A body with no await settles within this call.
+static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
+  Isolate* isolate = args.GetIsolate();
+  HandleScope scope(isolate);
+  Local<Context> ctx = isolate->GetCurrentContext();
+  if (!args[0]->IsArray()) {
+    ThrowTypeError(isolate, "green_threads.__drive_persist(tasks): tasks must be an array of [fn, ...args]");
+    return;
+  }
+  Local<Array> tasks = Local<Array>::Cast(args[0]);
+  const uint32_t n = tasks->Length();
+
+  std::vector<Local<Function>> fns;
+  std::vector<Local<Array>> task_arrays;
+  fns.reserve(n); task_arrays.reserve(n);
+  for (uint32_t i = 0; i < n; i++) {
+    Local<Value> item;
+    if (!tasks->Get(ctx, i).ToLocal(&item) || !item->IsArray()) {
+      ThrowTypeError(isolate, "green_threads.__drive_persist(tasks): each task must be an array [fn, ...args]");
+      return;
+    }
+    Local<Array> task = Local<Array>::Cast(item);
+    Local<Function> fn;
+    if (!task->Get(ctx, 0).As<Function>().ToLocal(&fn) || !GTIsAsyncFunction(isolate, fn)) {
+      ThrowTypeError(isolate, "green_threads.__drive_persist(tasks): each body must be an async function");
+      return;
+    }
+    fns.push_back(fn); task_arrays.push_back(task);
+  }
+
+  if (!GreenHeapEnabled()) {
+    // Phase 0 persists only on the green shared-heap path; serial mode has no
+    // green isolate to park/resume a body on.
+    ThrowTypeError(isolate, "green_threads.__drive_persist(tasks): requires GT_SHARED_HEAP=1");
+    return;
+  }
+
+  g_persistent_drive_count.fetch_add(1, std::memory_order_acq_rel);
+  // The persistent path re-arms via uv_async, not Reactivate: pin the shared
+  // drive scheduler null so a read submitted during setup binds no owner.
+  g_async_drive_scheduler = nullptr;
+
+  Isolate* green = GetGreenIsolate(isolate);
+  node::GreenEnterAlwaysAllocation(green);
+  EnsureGreenContext(isolate, ctx);
+  const bool per_worker = AsyncWorkerIsolatesEnabled();
+  if (per_worker) {
+    EnsureWorkerIsolates(isolate, ctx, static_cast<int>(n));
+  }
+  GreenCaptureEmbLoader(isolate, ctx);
+  // Release the Genesis-time windows; the drive pass re-arms them each turn so GC
+  // can run while bodies are parked.
+  node::GreenLeaveAlwaysAllocation(green);
+  for (Isolate* wiso : g_worker_isolates) node::GreenLeaveAlwaysAllocation(wiso);
+  g_worker_isolate_count = 0;
+
+  // Build each body, running it green to its first await.
+  std::vector<GreenCallData*> datas(n);
+  std::vector<Isolate*> gc_isos{green};
+  for (Isolate* wiso : g_worker_isolates) gc_isos.push_back(wiso);
+  for (uint32_t i = 0; i < n; i++) {
+    // A body that captures a bridled Node core module (os/path/crypto/fs/...)
+    // resolves its members against the green realm, whose native-context root is
+    // null -> any member access FATALs, so route those onto the embedding realm
+    // (SetupAndRunAsyncBody), where Node's async bindings live; they settle through
+    // Node's loop and are not persisted. Pure gtRead bodies stay green and are
+    // driven persistently below.
+    if (BodyNeedsEmbeddingRealm(isolate, ctx, fns[i])) {
+      datas[i] = SetupAndRunAsyncBody(isolate, ctx, fns[i], task_arrays[i]);
+      continue;
+    }
+    Isolate* body_green = green;
+    if (per_worker && g_worker_isolate_count > 0) {
+      int idx = static_cast<int>(i) % g_worker_isolate_count;
+      body_green = g_worker_isolates[idx < 0 ? idx + g_worker_isolate_count : idx];
+    }
+    datas[i] = SetupAndRunGreenAsyncBody(isolate, ctx, body_green, fns[i], task_arrays[i]);
+  }
+
+  auto rs = std::make_unique<GreenResumeSet>();
+  rs->gc_isos = std::move(gc_isos);
+  if (uv_async_init(uv_default_loop(), &rs->arm, GreenPersistArmCallback) != 0) {
+    g_persistent_drive_count.fetch_sub(1, std::memory_order_release);
+    ThrowTypeError(isolate, "green_threads.__drive_persist: uv_async_init failed");
+    return;
+  }
+  rs->arm.data = rs.get();
+  rs->armed = true;
+  for (uint32_t i = 0; i < n; i++)
+    if (datas[i]->async_green) rs->parked.push_back(datas[i]);
+
+  // First pass: settles any body needing no I/O and drives reads already finished
+  // during setup.
+  DriveResumePass(rs.get());
+
+  // Caller-facing Promises (one per body) -- resolve/settle on later ticks.
+  Local<Array> rows = Array::New(isolate, n);
+  for (uint32_t i = 0; i < n; i++) {
+    GreenCallData* d = datas[i];
+    {
+      v8::Isolate::Scope iso_scope(d->caller_isolate);
+      HandleScope hs(d->caller_isolate);
+      Local<Promise::Resolver> resolver =
+          Local<Promise::Resolver>::New(d->caller_isolate, d->caller_resolver_p);
+      rows->Set(ctx, i, resolver->GetPromise()).Check();
+    }
+  }
+
+  if (rs->parked.empty()) {
+    // Every body settled in the first pass: tear down now. Do NOT free rs on
+    // return: uv_close on the async arm defers its close_cb to the next loop
+    // iteration, so freeing rs (which holds arm) here leaves a dangling arm in
+    // loop->closing_handles, dereferenced at NodeMainInstance::Run teardown
+    // (SIGABRT in uv__finish_close: the freed handle carries no UV_HANDLE_CLOSING
+    // bit). Hand ownership to the arm close_cb, mirroring GreenPersistArmCallback
+    // (~3865), so rs survives until libuv finishes closing the arm.
+    PersistRelease(rs.get());
+    uv_close(reinterpret_cast<uv_handle_t*>(&rs->arm), [](uv_handle_t* h) {
+      delete static_cast<GreenResumeSet*>(h->data);
+    });
+    rs.release();  // unique_ptr must not also free rs; the close_cb now owns it.
+  } else {
+    {
+      std::lock_guard<std::mutex> lk(g_persist_arms_mtx);
+      g_persist_arms.push_back(&rs->arm);
+    }
+    g_persist_sets.push_back(std::move(rs));
+    uv_async_send(&g_persist_sets.back()->arm);
+  }
+  args.GetReturnValue().Set(rows);
+}
+
 }  // namespace
 
 // Public API
@@ -4468,11 +4987,35 @@ static void InstallGreenGlobalsShell(Local<Context> green_ctx) {
     am("notEqual", GreenAssertNotEqual);
     set_global("assert", assert_obj);
   }
+  // Green free-variable factory so a sync body rebuilds its conduit wrapper from
+  // an endpoint id (only the id crosses CoW; the endpoint is native state
+  // outside the heap and is never duplicated by spawn). Nested under the
+  // GreenGCPause above, which is safe (a second Stop() is a no-op).
+  InstallGreenConduitGlobals(green_ctx, g_green_isolate);
 }
 
 // ====================================================================
 // Binding registration
 // ====================================================================
+
+// green_threads.__drive_depth_probe() -> { depth, max_depth }.
+////
+// Exposes the cooperative drive pass's current reentrancy depth and the highest
+//// it has reached. Inbound feed (FnConduitFeed) and outbound drain
+//// (FnConduitArmCb) are separate uv_async arms, so a resume pass is invoked only
+//// off its own arm callback and depth stays 1; max_depth lets a full-duplex
+//// harness assert that inbound bursts + outbound drains never nested a drive.
+static void DriveDepthProbe(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  v8::Local<v8::Object> o = v8::Object::New(iso);
+  o->Set(ctx, v8::String::NewFromUtf8(iso, "depth", v8::NewStringType::kNormal).ToLocalChecked(),
+         v8::Number::New(iso, static_cast<double>(g_green_drive_depth))).Check();
+  o->Set(ctx, v8::String::NewFromUtf8(iso, "max_depth", v8::NewStringType::kNormal).ToLocalChecked(),
+         v8::Number::New(iso, static_cast<double>(g_green_drive_max_depth))).Check();
+  args.GetReturnValue().Set(o);
+}
 
 void InitGreenThreads(Local<Object> exports,
                        Local<Value> module,
@@ -4499,6 +5042,9 @@ void InitGreenThreads(Local<Object> exports,
   node::SetMethod(context, exports, "cowCloneOf", CowCloneOf);
   node::SetMethod(context, exports, "__concurrent_entry", ConcurrentEntry);
   node::SetMethod(context, exports, "__m2_probe", M2Probe);
+  node::SetMethod(context, exports, "__drive_persist", PersistDrive);
+  node::SetMethod(context, exports, "__drive_depth_probe", DriveDepthProbe);
+  RegisterGreenConduitBindings(exports);
 
   node::SetMethod(context, exports, "version",
                   [](const FunctionCallbackInfo<Value>& args) {
@@ -4506,6 +5052,53 @@ void InitGreenThreads(Local<Object> exports,
                         args.GetIsolate(), "1",
                         v8::NewStringType::kNormal).ToLocalChecked());
                   });
+}
+
+// ====================================================================
+// Phase 3 inbound bridge (external linkage). green_conduit_endpoint.cc in the
+// same native module calls these across translation units, so they MUST have
+// external linkage -- defined here at namespace-node scope, outside the
+// anonymous-namespace driver block, so they are exported and not
+// dead-code-eliminated. Their bodies still reference the anonymous-namespace
+// driver state (g_green_driving_body, GreenInboundWork, GreenCallData,
+// PersistSendArms) which is visible in this same translation unit.
+// ====================================================================
+
+// conn.read() -- the green-body entry for Phase 3 inbound. Runs green (called
+// from a conduit wrapper's read() method while the body executes), returns a
+// fresh green Promise immediately so the body parks, and registers the pending
+// read on the driving body's own pending_inbound so the owning DriveResumePass
+// resolves it once the main loop feeds the endpoint. Mirrors GreenGtRead: the
+// awaited resolver is a green Persistent, the value is marshalled in at resolve
+// time, and no Handle crosses an isolate. g_green_driving_body is pinned by the
+// setup run and by DriveResumePass's per-body pin, so conn.read() inside a body
+// always routes to the correct owner. A body with no driving body is a misuse
+// (conn.read() is only callable from inside a green body) -- fail loudly.
+v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id) {
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> ctx = green->GetCurrentContext();
+  v8::Local<v8::Promise::Resolver> res;
+  if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return v8::Local<v8::Promise>();
+  auto w = std::make_unique<GreenInboundWork>();
+  w->endpoint_id = id;
+  w->green_resolver_p.Reset(green, res);
+  if (g_green_driving_body == nullptr) {
+    green->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8(green,
+            "green_threads: conn.read() called outside a green body",
+            v8::NewStringType::kNormal).ToLocalChecked()));
+    return v8::Local<v8::Promise>();
+  }
+  g_green_driving_body->pending_inbound.push_back(std::move(w));
+  return res->GetPromise();
+}
+
+// Arm every persistent drive set so its DriveResumePass re-checks inbound. The
+// conduit feed calls this (main-loop thread only) after pushing a chunk onto an
+// endpoint's in_pipe; the actual resolve + checkpoint still run on each set's
+// owning main-loop arm callback, so inbound resume stays owner-local.
+void GreenPersistArmAll() {
+  PersistSendArms();
 }
 
 }  // namespace node

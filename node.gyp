@@ -94,6 +94,7 @@
       'src/env.cc',
       'src/fs_event_wrap.cc',
       'src/green_threads.cc',
+      'src/green_conduit_endpoint.cc',
       'src/green_threads_gc.cc',
       'src/handle_wrap.cc',
       'src/heap_utils.cc',
