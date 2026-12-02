@@ -261,8 +261,11 @@ await conn.consume(async (m) => m === null ? null : 'echo:' + m);
 ```
 
 `consume()` is the supported stream shape for bodies: it drives the parked green read
-loop. (An async-iterator `for await` shape is currently unsupported in this fork — the
-body read rejects with `{}` — so use `consume()`.)
+loop. An async-iterator `for await (const m of conn)` shape also works now — `conn.read()`
+returns a green promise that parks the body, and for-await drives the same park/resume
+cycle. Both shapes settle faithfully: a body read that is cancelled or aborted rejects the
+caller (or, when a body throws, `g.conduitDrive` rejects with the actual `Error`, not an
+empty object `{`). Use whichever reads better; they are equivalent.
 
 ### Direction 1 — body → main loop (stream the response out)
 
