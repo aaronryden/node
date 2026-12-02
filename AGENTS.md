@@ -46,6 +46,11 @@ Reading any of those to cross-check a commit or API is fine; editing them is not
 (This list also appears in the shared file — it's kept *here* on purpose, because
 this rule needs to sit right next to the build commands where the mistake happens.)
 
+**Do NOT spin up a separate git worktree per step.** Everything is done and
+committed in this single node-v26 worktree. Per-step discipline means: commit your
+changes with a focused message before starting the next step; it does not mean
+creating a new worktree. Use `git worktree` only for unrelated parallel branches.
+
 ## Build discipline (hard rule — memory/CPU safety)
 
 This machine has ~30 cores. An unconstrained `ninja`/`clang` build spins up 30
