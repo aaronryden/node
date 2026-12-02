@@ -1385,6 +1385,7 @@ struct GreenIR {
   enum Kind { kPrim, kArray, kObject } kind = kPrim;
   uint64_t addr = 0;  // Source-isolate address (structured values only).
   bool prim_is_undef_null = false;
+  bool prim_is_null = false;   // distinct from undefined: null must survive as Null
   bool prim_is_boolean = false;
   bool prim_is_number = false;
   bool prim_is_string = false;
@@ -1402,8 +1403,11 @@ struct GreenIR {
 // the same object reuses its captured subtree.
 static GreenIR* GreenCapture(Isolate* src, Local<Context> ctx, Local<Value> value,
                              std::unordered_map<uint64_t, GreenIR*>& by_addr) {
-  if (value->IsUndefined() || value->IsNull())
+  if (value->IsUndefined())
     return new GreenIR{.kind = GreenIR::kPrim, .prim_is_undef_null = true};
+  if (value->IsNull())
+    return new GreenIR{.kind = GreenIR::kPrim, .prim_is_undef_null = true,
+                       .prim_is_null = true};
   if (value->IsBoolean())
     return new GreenIR{.kind = GreenIR::kPrim, .prim_is_boolean = true,
                        .prim_bool = value->IsTrue()};
@@ -1487,7 +1491,8 @@ static Local<Value> GreenRebuild(Isolate* dst, const GreenIR* ir, Local<Context>
       return obj;
     }
     case GreenIR::kPrim: {
-      if (ir->prim_is_undef_null) return Undefined(dst);
+      if (ir->prim_is_undef_null)
+        return ir->prim_is_null ? v8::Null(dst) : Undefined(dst);
       if (ir->prim_is_boolean) return Boolean::New(dst, ir->prim_bool);
       if (ir->prim_is_number) return Number::New(dst, ir->prim_num);
       if (ir->prim_is_string)
@@ -3727,9 +3732,13 @@ static void PersistSendArms() {
 
 
 // Resolve/reject a settled body's caller-facing Promise on the embedding isolate,
-// marshalling the captured green settle value across (CopyValueAcross). A body
-// that threw rejects its body promise, so its caller rejects with the reason --
-// the harness's `await` then throws the real value instead of resolving with it.
+// marshalling the captured green settle value across (CopyValueAcross), or
+// rebuilding a thrown Error faithfully. A body that threw rejects its body
+// promise; its caller then rejects with the reason -- the harness's `await`
+// throws the real value instead of resolving with it. A thrown Error-like reason
+// is rebuilt via ReconstructError (its name/message are non-enumerable and would
+// otherwise be dropped by the structural copy, turning the rejection into {});
+// a non-error reason (primitive/array/plain object) is structurally copied.
 static void PersistResolveCaller(GreenCallData* d) {
   Isolate* emb = d->caller_isolate;
   const bool reject = !d->async_promise_p.IsEmpty();
@@ -3743,27 +3752,77 @@ static void PersistResolveCaller(GreenCallData* d) {
       resolver->Resolve(rctx, Undefined(emb));
       return;
     }
-    // Hold the green Isolate::Scope + HandleScope ACROSS CopyValueAcross, exactly
-    // as RunTasks does (green_threads.cc ~3424-3428). gval is backed by a
-    // handle-stack slot: the instant this scope ends, CopyValueAcross's own
-    // nested HandleScope reclaims that slot and clobbers the value mid-copy.
-    // (This was the rc=133 'GetRootForNonJSReceiver null-root' crash: the settled
-    // array/string being copied was read from a freed handle slot on the main
-    // loop drive thread.)
-    v8::Isolate::Scope green_scope(d->isolate);
-    HandleScope green_hs(d->isolate);
-    Local<Value> gval = Local<Value>::New(d->isolate, d->settle_value_p);
-    GreenValueCopier copier{d->isolate, emb};
-    std::unique_ptr<Persistent<Value>> emb_val = CopyValueAcross(copier, gval);
-    // Reject the caller Promise when the body REJECTED (not merely resolved with
-    // its error), so the JS caller's await throws the real reason -- mirroring
-    // RunTasks 3440-3453. Read the body promise state on its own green isolate.
+    // Read the body promise state on its own green isolate so the caller is
+    // rejected only when the body actually REJECTED (not merely resolved with
+    // undefined), mirroring RunTasks 3440-3453.
     bool body_rejected = false;
     if (reject) {
-      v8::Isolate::Scope iso_scope(d->isolate);
-      HandleScope hs(d->isolate);
-      Local<Promise> bp = Local<Promise>::New(d->isolate, d->async_promise_p);
-      body_rejected = bp->State() == Promise::PromiseState::kRejected;
+      {
+        v8::Isolate::Scope iso_scope(d->isolate);
+        HandleScope hs(d->isolate);
+        Local<Promise> bp = Local<Promise>::New(d->isolate, d->async_promise_p);
+        body_rejected = bp->State() == Promise::PromiseState::kRejected;
+      }
+    }
+
+    std::unique_ptr<Persistent<Value>> emb_val;
+    std::string recon_name;
+    std::string recon_msg;
+    bool use_recon = false;
+    {
+      // Hold the green Isolate::Scope + HandleScope ACROSS the value read,
+      // exactly as RunTasks does (green_threads.cc ~3424-3428). gval is backed
+      // by a handle-stack slot: the instant this scope ends, CopyValueAcross's
+      // own nested HandleScope reclaims that slot and clobbers the value mid-copy.
+      // (This was the rc=133 'GetRootForNonJSReceiver null-root' crash: the
+      // settled array/string being copied was read from a freed handle slot on
+      // the main-loop drive thread.)
+      v8::Isolate::Scope green_scope(d->isolate);
+      HandleScope green_hs(d->isolate);
+      Local<Context> gctx = Local<Context>::New(d->isolate, d->context_p);
+      v8::Context::Scope gctx_scope(gctx);
+      Local<Value> gval = Local<Value>::New(d->isolate, d->settle_value_p);
+
+      // A body that THREW rejects its body promise with an Error-like reason.
+      // CopyValueAcross->GreenCapture reads only ENUMERABLE own properties
+      // (green_threads.cc GetPropertyNames), so an Error's `name`/`message`/
+      // `stack` -- which live on the prototype / as non-enumerable own props --
+      // are dropped and the reason is rebuilt as an EMPTY object {}. That empty
+      // object is what the caller's Promise.all rejects with: the exact {} seen
+      // for throwing for-await/conn.read bodies. Rebuild the faithful error from
+      // the live object here (still carrying its prototype and attributes),
+      // mirroring the sync path where GreenJSEntry captures name/message at
+      // throw time and RunTasks rebuilds via ReconstructError.
+      if (body_rejected && gval->IsObject() && !gval->IsArray()) {
+        Local<String> name_key =
+            String::NewFromUtf8(d->isolate, "name",
+                                v8::NewStringType::kNormal).ToLocalChecked();
+        Local<String> msg_key =
+            String::NewFromUtf8(d->isolate, "message",
+                                v8::NewStringType::kNormal).ToLocalChecked();
+        Local<Value> name_v, msg_v;
+        if (Local<Object>::Cast(gval)
+                ->Get(gctx, name_key).ToLocal(&name_v) && name_v->IsString() &&
+            Local<Object>::Cast(gval)
+                ->Get(gctx, msg_key).ToLocal(&msg_v) && msg_v->IsString()) {
+          String::Utf8Value nv(d->isolate, name_v);
+          recon_name.assign(*nv, nv.length());
+          String::Utf8Value mv(d->isolate, msg_v);
+          recon_msg.assign(*mv, mv.length());
+          use_recon = true;
+        }
+      }
+      if (!use_recon) {
+        GreenValueCopier copier{d->isolate, emb};
+        emb_val = CopyValueAcross(copier, gval);
+      }
+      // green_scope released here.
+    }
+    if (use_recon) {
+      // emb is current again (emb_scope held for the whole call): rebuild the
+      // exact error class on the embedding isolate and root it there.
+      emb_val = std::make_unique<Persistent<Value>>(emb,
+          ReconstructError(emb, recon_name, recon_msg));
     }
     Local<Value> ev = Local<Value>::New(emb, *emb_val);
     if (body_rejected) resolver->Reject(rctx, ev);
