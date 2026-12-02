@@ -3929,13 +3929,13 @@ static void DriveResumePass(GreenResumeSet* rs) {
       // checkpoint below runs -- the same park/resume hand-off as gtRead, on the
       // same main-loop thread that owns the parked body.
       {
-        struct Ready { GreenInboundWork* w; std::string payload; bool eof; bool reject; };
+        struct Ready { GreenInboundWork* w; std::string payload; bool eof; bool reject; bool aborted; };
         std::vector<Ready> ready;
         std::vector<std::unique_ptr<GreenInboundWork>> in_kept;
         for (auto& w : d->pending_inbound) {
-          std::string payload; bool eof = false; bool reject = false;
-          if (ConduitTryDequeueInbound(w->endpoint_id, payload, &eof, &reject))
-            ready.push_back({w.release(), std::move(payload), eof, reject});
+          std::string payload; bool eof = false; bool reject = false; bool aborted = false;
+          if (ConduitTryDequeueInbound(w->endpoint_id, payload, &eof, &reject, &aborted))
+            ready.push_back({w.release(), std::move(payload), eof, reject, aborted});
           else
             in_kept.push_back(std::move(w));
         }
@@ -3946,18 +3946,25 @@ static void DriveResumePass(GreenResumeSet* rs) {
           {
             v8::Context::Scope cs(bctx);
             if (rd.reject) {
-              // Cancellation: reject the parked read so the body's await throws
-              // and its async promise rejects; the caller then rejects via
-              // PersistResolveCaller (mirrors the gtRead error-reject path).
-              // Reject with a plain-data STRING, not an Error: the green->
-              // embedding CopyValueAcross structured copy drops an Error's
-              // non-enumerable name/message (a direct `throw new Error(...)` in
-              // a green body loses its message too -- a known cross-isolate
-              // limitation), but plain strings survive byte-for-byte. So the
-              // caller's await throws the exact reason string.
-              res->Reject(bctx, v8::String::NewFromUtf8(
-                  iso, "conduit endpoint closed while conn.read() was parked",
-                  v8::NewStringType::kNormal).ToLocalChecked());
+              if (rd.aborted) {
+                // ABORT/CANCEL: reject the parked read with a REAL Error(msg) so
+                // the body's await throws, its body Promise rejects, and the
+                // caller's Promise.all/spawn settles instead of hanging. The Error
+                // keeps its prototype on the green isolate, so PersistResolveCaller
+                // (green_threads.cc:3765) rebuilds it faithfully across the
+                // isolate via ReconstructError -- real name + message, not {}.
+                // Opposite of EOF (which resolves null so the read loop breaks).
+                res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
+                    iso, rd.payload.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+              } else {
+                // Graceful close: reject with a plain-data STRING (not an Error):
+                // the green->embedding CopyValueAcross structured copy drops an
+                // Error's non-enumerable name/message, but plain strings survive
+                // byte-for-byte, so the caller's await throws the exact reason.
+                res->Reject(bctx, v8::String::NewFromUtf8(
+                    iso, "conduit endpoint closed while conn.read() was parked",
+                    v8::NewStringType::kNormal).ToLocalChecked());
+              }
             } else if (rd.eof) {
               res->Resolve(bctx, v8::Null(iso));
             } else {
@@ -3988,8 +3995,18 @@ static void DriveResumePass(GreenResumeSet* rs) {
          for (auto& w : done) {
            v8::Local<v8::Promise::Resolver> res =
                v8::Local<v8::Promise::Resolver>::New(iso, w->green_resolver_p);
+           // ABORT/CANCEL: reject the parked write so the body's await throws
+           // (mirrors the inbound abort branch + PersistResolveCaller fidelity);
+           // a normal res 'drain' resolve still resolves it. Match by the reserved
+           // endpoint_id; ConduitEndpointAborted reads main-loop-only state.
+           std::string amsg;
+           if (ConduitEndpointAborted(w->endpoint_id, amsg)) {
+             res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
+                 iso, amsg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+           } else {
+             res->Resolve(bctx, v8::Undefined(iso));
+           }
            w->green_resolver_p.Reset();
-           res->Resolve(bctx, v8::Undefined(iso));
          }
       }
 

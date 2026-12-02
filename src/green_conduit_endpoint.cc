@@ -30,6 +30,7 @@ void FnConduitInstallRun(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitFeed(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitFeedEof(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args);
 
 // uv_close() completion callback for the endpoint's re-arm handle: erase the
 // endpoint from the process-global table (freeing its native state) and clear
@@ -57,6 +58,14 @@ void FnConduitArmCloseCb(uv_handle_t* h);
 struct GreenConduitEndpoint {
   int64_t id = 0;
   bool closed = false;
+  // Hard-abort flag (abort/cancel). Set by FnConduitAbort on the main loop
+  // BEFORE it arms the drive set, so the owning DriveResumePass rejects the
+  // body's parked read()/write() with a faithful Error instead of the graceful
+  // null (EOF) or drain-resolve. Opposite of closed: closed rejects parked
+  // reads with a plain 'closed' string; aborted rejects with the caller's msg
+  // as a real Error. Read back on the main loop only (no conduit lock needed).
+  bool aborted = false;
+  std::string abort_msg;  // reason carried across the boundary on abort (no Handle)
   bool stream_active = false;  // bound to a res on the main loop (Phase 2)
   uint64_t budget = 65536;     // max bytes actively backed to res
   uint64_t out_bytes = 0;      // bytes currently in out_pipe
@@ -284,7 +293,12 @@ static void FnConduitDrainInternal(const v8::FunctionCallbackInfo<v8::Value>& ar
       ep->out_bytes = 0;
       while (!ep->out_overflow.empty() &&
              ep->out_bytes + ep->out_overflow.front().size() <= ep->budget) {
-        const std::string& c = ep->out_overflow.front();
+        // Copy the chunk by VALUE before pop_front(): std::deque::pop_front()
+        // invalidates references (C++ standard), so holding a const& c across
+        // pop_front() was a dangling read (UB) that produced empty/zero-length
+        // placeholders and dropped real outbound chunks under budget-pressure
+        // backpressure. Copy first, then pop.
+        const std::string c = ep->out_overflow.front();
         ep->out_overflow.pop_front();
         ep->overflow_bytes -= c.size();
         ep->out_pipe.push_back(c);
@@ -583,22 +597,37 @@ void FnWrapEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
 // real chunks first (FIFO), then a pending EOF, so a burst of fed chunks is
 // consumed in order and only drained chunks later surface EOF. Locks in_mtx --
 // never under the scheduler react_mutex_.
-bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject) {
+bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject, bool* aborted) {
   auto ep = LookupEndpoint(id);
   if (ep == nullptr) return false;
+  // Abort/cancel takes precedence over everything: the connection was torn down
+  // hard mid-read, so the parked read() must REJECT (throw), not resolve. The
+  // caller's message is carried across via *out so DriveResumePass can rebuild a
+  // faithful Error. ep->aborted/abort_msg are written on the main loop by
+  // FnConduitAbort (before it arms the drive) and read here on the main loop, so
+  // no conduit lock is needed and no lock is ever taken under react_mutex_.
+  if (ep->aborted) {
+    *reject = true;
+    *eof = false;
+    *aborted = true;
+    out = ep->abort_msg;
+    return true;
+  }
   // Cancellation: a read parked on an endpoint that has since been closed must
   // reject rather than block on EOF -- the connection was torn down mid-read.
   // ep->closed is written only on the main loop (FnConduitClose), the same
-  // thread this run on, so the read is race-free without taking out_mtx here
+  // thread this runs on, so the read is race-free without taking out_mtx here
   // (and avoids holding in_mtx + out_mtx together, preserving lock order).
   if (ep->closed) {
     *reject = true;
     *eof = false;
-    out.clear();
+    *aborted = false;
+    out = "conduit endpoint closed while conn.read() was parked";
     return true;
   }
   std::lock_guard<std::mutex> lk(ep->in_mtx);
   *reject = false;
+  *aborted = false;
   if (!ep->in_pipe.empty()) {
     out = std::move(ep->in_pipe.front());
     ep->in_pipe.pop_front();
@@ -610,6 +639,17 @@ bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* rej
     out.clear();
     return true;
   }
+  return false;
+}
+
+// Non-blocking abort peek: true when `id`'s endpoint was hard-aborted, and *out
+// carries the caller's abort reason. Read on the main loop only (matches the
+// DriveResumePass outbound loop), no conduit lock -- ep->aborted/abort_msg are
+// main-loop-only.
+bool ConduitEndpointAborted(int64_t id, std::string& out) {
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return false;
+  if (ep->aborted) { out = ep->abort_msg; return true; }
   return false;
 }
 
@@ -693,6 +733,49 @@ void FnConduitFeedEof(const v8::FunctionCallbackInfo<v8::Value>& args) {
   args.GetReturnValue().SetUndefined();
 }
 
+// __conduit_abort(id, msg): main-loop hard abort/cancel of endpoint `id`. Marks
+// the endpoint aborted (ep->aborted, with the caller's reason in ep->abort_msg)
+// BEFORE arming, so the next DriveResumePass REJECTS the body's parked read()
+// (via ConduitTryDequeueInbound -> reject) and parked write() (via the outbound
+// loop -> ConduitEndpointAborted) with a faithful Error(msg) -- the opposite of
+// graceful EOF, which resolves null so the read loop breaks. Rejected parked
+// promises make the body's await throw, its body Promise reject, and the caller's
+// Promise.all/spawn settle instead of hanging.
+//
+// Runs on the main loop only (mirrors __conduit_feed/__conduit_feed_eof); a body
+// never calls it. Sets ep->aborted inside out_mtx to match FnConduitClose's
+// idempotency/closed-write convention, then arms the drive set outside any
+// conduit lock -- so no conduit lock is ever held under the scheduler's
+// react_mutex_.
+void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso, "__conduit_abort(id, msg): id must be a number");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  std::string msg;
+  if (args.Length() >= 2 && args[1]->IsString()) {
+    v8::String::Utf8Value m(iso, args[1]);
+    msg.assign(*m, m.length());
+  }
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return;  // unknown/closed endpoint: nothing to abort.
+  // Mark aborted (and cache the reason) BEFORE arming so the armed DriveResumePass
+  // sees it and rejects parked bodies. Set under out_mtx, same convention as
+  // FnConduitClose writes closed -- never held across GreenPersistArmAll.
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    ep->aborted = true;
+    ep->abort_msg = msg;
+  }
+  GreenPersistArmAll();
+  args.GetReturnValue().SetUndefined();
+}
+
 void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
   v8::Isolate* iso = v8::Isolate::GetCurrent();
   v8::Local<v8::Context> ctx = iso->GetCurrentContext();
@@ -708,6 +791,10 @@ void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
   // endpoint's in_pipe and re-arms the parked body's drive set.
   node::SetMethod(ctx, exports, "__conduit_feed", &FnConduitFeed);
   node::SetMethod(ctx, exports, "__conduit_feed_eof", &FnConduitFeedEof);
+  // Phase 3/abort: main-loop hard abort/cancel of an endpoint -- rejects a
+  // body's parked conn.read()/conn.write() with a faithful Error (not the
+  // graceful EOF null-resolve). Registered like feed/feed_eof.
+  node::SetMethod(ctx, exports, "__conduit_abort", &FnConduitAbort);
 }
 
 void InstallGreenConduitGlobals(v8::Local<v8::Context> green_ctx,

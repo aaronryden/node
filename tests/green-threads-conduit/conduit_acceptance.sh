@@ -13,6 +13,8 @@
 #   3  inbound resolver: __conduit_feed / __conduit_feed_eof        -> PHASE3
 #   4a bidirectional: same body streams OUT + reads IN concurrently  -> PH4_BIDIR
 #   4b lifecycle: all 4 close cases settle pending reads            -> PH4_LIFECYCLE
+#   4c conduit-relay backpressure: public g.conduit() relay 50/50, -> PH4_CONDUIT_BP
+#      no data loss under sustained outbound res.write() backpressure
 #   fork EXIT=134 probe: 2-process server+client round-trip, exit 0 both ends
 #
 # One build at a time if a rebuild is needed:
@@ -102,6 +104,7 @@ run_one "phase2:outbound-fifo"  "$SUITE_DIR/ph2_stream_out.js"     "PHASE2_OK"
 run_one "phase3:inbound-fifo"   "$SUITE_DIR/ph3_inbound.js"        "PHASE3_OK"
 run_one "phase4a:bidirectional" "$SUITE_DIR/ph4_bidir.js"          "PH4_BIDIR_OK"
 run_one "phase4b:lifecycle"     "$SUITE_DIR/ph4_lifecycle.js"      "PH4_LIFECYCLE_OK"
+run_one "phase4c:conduit-relay-backpressure" "$SUITE_DIR/ph4_conduit_backpressure.js" "PH4_CONDUIT_BP_OK"
 run_fork_probe
 
 echo

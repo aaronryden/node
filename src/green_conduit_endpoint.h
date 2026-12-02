@@ -41,7 +41,10 @@ void InstallGreenConduitGlobals(v8::Local<v8::Context> green_ctx,
 // a read is ready and fills *out with the payload (possibly empty) and *eof with
 // whether this is an EOF delivery (empty *out + *eof == true). Returns false when
 // the endpoint has nothing buffered (the parked body stays parked).
-bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject);
+bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject, bool* aborted);
+// Non-blocking abort peek: true when `id`'s endpoint was hard-aborted, and *out
+// carries the abort reason. Read on the main loop only, no conduit lock.
+bool ConduitEndpointAborted(int64_t id, std::string& out);
 // Non-blocking peek: true when `id` holds a buffered chunk or a pending EOF.
 bool ConduitPeekInbound(int64_t id);
 
