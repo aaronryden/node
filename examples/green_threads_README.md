@@ -182,18 +182,66 @@ example that fans out **both** async and sync bodies into one JSON response.
 
 ```js
 async function asyncBody(tag) {
-  await Promise.resolve();              // ← await ONCE to hand the body to the driver
-  const done = heavyCompute();          // heavy CPU runs in parallel across GT_NUM_WORKERS OS workers
+  await Promise.resolve();              // (optional now — see note below) heavy CPU
   return { tag, done: done > 0, kind: 'async' };
 }
 ```
 
-- **Await once first.** That `await` hands the body to the async-drive loop, so the
-  heavy work afterwards runs across the OS workers.
+- **The driver parks your body for you.** The green scheduler runs an async body to
+  its first `await` before it will track it, so `spawn`/`spawnAll`/`conduitDrive`
+  **inject that initial park automatically** — you don't need a leading `await`
+  (it's harmless if you write one; the driver won't wrap it twice). The point of
+  the park is that only bodies which have yielded get scheduled across the
+  `GT_NUM_WORKERS` OS workers; once parked, the body's real work runs there.
 - Each body's parallel work runs on its own green isolate when
   `GT_ASYNC_WORKER_ISOLATES=1`.
 - Awaiting `spawnAll(...)` gives you an array where async rows are still Promises —
   resolve them with `Promise.all(results)`.
+
+### Where things run
+
+Two questions, answered in two simple panels.
+
+**Panel 1 — the layers.** One main thread, a *pool* of green OS workers, and cooperative
+green threads parked on those workers:
+
+```
+main thread          green OS worker pool (size = GT_NUM_WORKERS)
+-----------          ---------------------------------------------
+event loop           |  worker A
+Node main isolate    |     green thread #1  (one body, its own isolate)
+res.write()          |     green thread #2  (one body)
+feed(), timers       |     green thread #3  (one body)
+                     |  ...
+                     |  worker B
+                     |     green thread #4
+                     |     green thread #5
+                     ---------------------------------------------
+
+A body runs inside ONE green thread on ONE green worker — never on the main thread.
+```
+
+**Panel 2 — one body's life.** It runs, parks at `await` (freeing its worker), and
+resumes later on a worker:
+
+```
+spawn(body)
+    |
+    v
+body runs on a green worker  ------------------------+
+    |                                                 |  main loop free
+    |-- hits `await` -> PARKS (yields)                 |  to serve I/O
+    |                                                 |
+    |  ... later, feed() / a read resolves             |
+    v                                                 |
+DriveResumePass re-arms the driver  ------------------+--> body RESUMES on a green worker
+    |
+    v
+body returns  ->  row settles (resolve value; reject if the body threw)
+
+So: many bodies can be in flight at once (spread across the pool), but any single body
+is one green thread at a time — never two copies racing (Locker per isolate).
+```
 
 ## Real awaited embedding I/O
 
