@@ -55,6 +55,17 @@ void FnConduitArmCloseCb(uv_handle_t* h);
 // res.write(false) pauses draining; the res 'drain' event resumes it. That
 // pause/resume, plus the byte budget, is the Phase 2 byte-credit model: it
 // bounds queued + pending-write memory (plan §7).
+//
+// BpMode selects the PARK authority (which check force-parks the body at
+// conn.write()):
+//   kBudgetDepth (default) -- the only mandatory hard force-park, evaluated
+//     synchronously on the body's fiber in FnConduitWrite (the sole race-free
+//     way to stop a runaway body; cannot be removed).
+//   kResWrite            -- the same depth floor PLUS a tighter gate driven by
+//     the main-thread res.write() boolean (ep->downserver_paused), so the body
+//     re-checks against actual socket accept instead of a byte count. The depth
+//     floor is kept; the flag only tightens timing, never replaces the park.
+enum BpMode { kBudgetDepth = 0, kResWrite = 1 };
 struct GreenConduitEndpoint {
   int64_t id = 0;
   bool closed = false;
@@ -67,7 +78,9 @@ struct GreenConduitEndpoint {
   bool aborted = false;
   std::string abort_msg;  // reason carried across the boundary on abort (no Handle)
   bool stream_active = false;  // bound to a res on the main loop (Phase 2)
-  uint64_t budget = 65536;     // max bytes actively backed to res
+  uint64_t budget = 65536;     // max bytes actively backed to res (hard force-park floor in BOTH modes)
+  BpMode mode = kBudgetDepth;  // park authority (plan): kBudgetDepth = depth floor only; kResWrite = depth floor + downserver_paused (res.write-driven) gate
+  bool downserver_paused = false;  // set by the main loop directly off res.write()===false (kResWrite tighter gate); read by the body in FnConduitWrite under out_mtx
   uint64_t out_bytes = 0;      // bytes currently in out_pipe
   uint64_t overflow_bytes = 0; // bytes produced but waiting for write-space
   uint64_t delivered = 0;      // bytes accepted into res (write returned true)
@@ -348,7 +361,16 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
       args.GetReturnValue().SetFalse();
       return;
     }
-    if (ep->out_bytes + len <= ep->budget) {
+    // Park authority (plan §2.2): the depth floor is the MANDATORY hard force-park
+    // in BOTH modes. In kResWrite it is SUPPLEMENTED by ep->downserver_paused, the
+    // main-thread res.write()===false signal read here under out_mtx (never
+    // lock-free) so the body re-checks against actual socket accept. The depth
+    // floor is never removed -- it is the only synchronous, race-free way to stop
+    // a runaway body; downserver_paused only tightens timing.
+    const bool over_depth = (ep->out_bytes + len > ep->budget);
+    const bool park =
+        (ep->mode == kBudgetDepth) ? over_depth : (ep->downserver_paused || over_depth);
+    if (!park) {
       ep->out_pipe.push_back(s);
       ep->out_bytes += len;
     } else {
@@ -497,8 +519,35 @@ void FnConduitSetBudget(const v8::FunctionCallbackInfo<v8::Value>& args) {
   args.GetReturnValue().SetUndefined();
 }
 
+// __conduit_set_paused(id, bool): set ep->downserver_paused on the main loop,
+// driven DIRECTLY by res.write()===false (kResWrite tighter gate). Holds ep->out_mtx
+// exactly like every endpoint state read by FnConduitWrite (never lock-free), and
+// must NOT hold it across GreenPersistArmAll (set under lock, return, then re-arm)
+// -- mirror FnConduitAbort's set-under-lock-then-arm pattern (green_threads.cc close).
+void FnConduitSetPaused(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso, "__conduit_set_paused(id, bool): bad args");
+    return;
+  }
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(iso->GetCurrentContext()).ToChecked()));
+  const bool paused = args.Length() >= 2 && args[1]->IsBoolean()
+                           ? args[1]->BooleanValue(iso)
+                           : false;
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lk(ep->out_mtx);
+    ep->downserver_paused = paused;
+  }
+  args.GetReturnValue().SetUndefined();
+}
+
 // __conduit_query(id): return {id, budget, out_pipe_bytes, overflow_bytes,
-// delivered_bytes, stream_active, closed} for harness assertions.
+// delivered_bytes, stream_active, closed, mode, downserver_paused} for
+// harness assertions.
 void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* iso = args.GetIsolate();
   v8::HandleScope scope(iso);
@@ -513,6 +562,8 @@ void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
   uint64_t out_bytes = 0, overflow_bytes = 0, delivered = 0;
   bool stream_active = false, closed = false;
   uint64_t budget = 65536;
+  BpMode mode = kBudgetDepth;
+  bool downserver_paused = false;
   if (ep) {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
     out_bytes = ep->out_bytes;
@@ -521,6 +572,8 @@ void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
     stream_active = ep->stream_active;
     closed = ep->closed;
     budget = ep->budget;
+    mode = ep->mode;
+    downserver_paused = ep->downserver_paused;
   }
   v8::Local<v8::Object> o = v8::Object::New(iso);
   auto seti = [&](const char* n, uint64_t v) {
@@ -534,6 +587,8 @@ void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
   seti("delivered_bytes", delivered);
   seti("stream_active", stream_active ? 1u : 0u);
   seti("closed", closed ? 1u : 0u);
+  seti("mode", mode == kBudgetDepth ? 0u : 1u);
+  seti("downserver_paused", downserver_paused ? 1u : 0u);
   args.GetReturnValue().Set(o);
 }
 
@@ -544,6 +599,14 @@ void FnCreateEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
   auto ep = std::make_shared<GreenConduitEndpoint>();
   ep->id = id;
   ep->closed = false;
+  // Mode is a construction-time property (plan §3.1): endpoint creation runs on
+  // the main loop single-threaded, so a plain assignment is race-free. Default
+  // kBudgetDepth keeps every existing caller/test/example byte-for-byte unchanged.
+  ep->mode = (args.Length() >= 1 && args[0]->IsNumber() &&
+              static_cast<int64_t>(
+                  static_cast<double>(args[0]->NumberValue(iso->GetCurrentContext()).ToChecked())) != 0)
+                 ? kResWrite
+                 : kBudgetDepth;
   GreenConduitEndpoint* ep_raw = ep.get();
   // The arm is created on the embedding (main) loop; endpoint creation happens
   // on the main loop, so this is safe. uv_async_send from any thread then just
@@ -785,6 +848,7 @@ void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
   node::SetMethod(ctx, exports, "__conduit_bind", &FnConduitBind);
   node::SetMethod(ctx, exports, "__conduit_drain", &FnConduitDrainInternal);
   node::SetMethod(ctx, exports, "__conduit_set_budget", &FnConduitSetBudget);
+  node::SetMethod(ctx, exports, "__conduit_set_paused", &FnConduitSetPaused);
   node::SetMethod(ctx, exports, "__conduit_query", &FnConduitQuery);
   node::SetMethod(ctx, exports, "close_conduit_endpoint", &FnConduitClose);
   // Phase 3 inbound delivery: main-loop pushes plain-data chunks (+ EOF) onto an
