@@ -327,6 +327,7 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::String::Utf8Value chunk(iso, args[0]);
   const std::string s(*chunk, chunk.length());
   const size_t len = s.size();
+  bool over_budget = false;
   {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
     if (ep->closed) {
@@ -337,8 +338,12 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
       ep->out_pipe.push_back(s);
       ep->out_bytes += len;
     } else {
+      // Out of active capacity: hand the chunk to the main loop's overflow relay
+      // (it repopulates out_pipe from out_overflow onto res as res drains) so the
+      // chunk is still delivered even while the body parks on it below.
       ep->out_overflow.push_back(s);
       ep->overflow_bytes += len;
+      over_budget = true;
     }
   }
   // Wake the main loop so the chunk is relayed to res on the next tick. The arm
@@ -347,6 +352,20 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
   // arm is the double-close that fired SIGABRT.
   if (ep->arm_ok)
     uv_async_send(reinterpret_cast<uv_async_t*>(&ep->arm));
+  // Active outbound backpressure (Phase 4): when the write overflowed the budget
+  // AND a green body is driving, park the body on a green Promise -- mirroring
+  // how inbound read() suspends the body -- so `await conn.write()` yields the
+  // green thread until downstream (res 'drain') frees capacity. GreenStartOutboundWrite
+  // returns an EMPTY Local<Promise> when there is NO driving green body (a
+  // non-body write, or a write() whose result is ignored): the body then takes
+  // the passive path and this returns true, so existing behavior is unchanged.
+  if (over_budget) {
+    v8::Local<v8::Promise> p = GreenStartOutboundWrite(iso, ep->id);
+    if (!p.IsEmpty()) {
+      args.GetReturnValue().Set(p);
+      return;
+    }
+  }
   args.GetReturnValue().Set(true);
 }
 

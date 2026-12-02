@@ -237,6 +237,20 @@ struct GreenInboundWork {
   Persistent<Promise::Resolver> green_resolver_p;  // resolved by DriveResumePass
 };
 
+// One pending conduit outbound write (a green body's `await conn.write()` that
+// exceeded the endpoint's outbound budget and parked). The body enqueues the
+// chunk to the endpoint's out_overflow (the main-loop relay drains it onto res),
+// registers this work, and returns a green Promise; DriveResumePass resolves it
+// the next time res 'drain' frees capacity, so the body retries its write loop on
+// the freed out_pipe slot. Like pending_inbound, appended only by the driving body
+// (conn.write() runs green with g_green_driving_body pinned) and drained only by
+// its owning drive pass, so the vector needs no lock and no live Handle ever
+// crosses an isolate.
+struct GreenOutboundWork {
+  int64_t endpoint_id = -1;  // abort hook (sibling plan): reject parked writes by endpoint
+  Persistent<Promise::Resolver> green_resolver_p;  // resolved by DriveResumePass
+};
+
 // Per-green-thread JavaScript invocation state. A single instance is shared
 // between the scheduler's C++ entry point and the running spawnAll call.
 struct GreenCallData {
@@ -264,6 +278,15 @@ struct GreenCallData {
   // g_green_driving_body pinned) and drained only by that pass -- no lock, no
   // Handle crossing an isolate. Kept on data until the async teardown clears it.
   std::vector<std::unique_ptr<GreenInboundWork>> pending_inbound;
+   // Pending conduit outbound writes (a green body's `await conn.write()` that
+   // overflowed the endpoint budget and parked -- Phase 4 active backpressure).
+   // When downstream (res) frees capacity the owning DriveResumePass resolves each
+   // parked write so the body's retry lands in the freed out_pipe slot; the chunk
+   // itself was already handed to the main loop's out_overflow relay. Like
+   // pending_inbound, appended only by the driving body and drained only by that
+   // pass -- no lock, no Handle crossing an isolate. Kept on data until the async
+   // teardown clears it.
+   std::vector<std::unique_ptr<GreenOutboundWork>> pending_outbound;
   // Owned per green-async body: its own MicrotaskQueue. Each async body drives
   // its continuations from its own queue (via Context::GetMicrotaskQueue), so
   // N workers can resume disjoint bodies concurrently without racing one shared
@@ -3949,6 +3972,27 @@ static void DriveResumePass(GreenResumeSet* rs) {
 
       // Advance the body: run queued continuations. It may await again (-> parked)
       // or settle (its settle reaction captures settle_value_p here).
+      // Phase 4 outbound backpressure: resolve the conn.write()s the driving body
+      // parked on. This pass was armed off the res 'drain' event (the only wake
+      // signal, from lib/green_threads.js), so downstream capacity is free --
+      // resolving each parked write lets the body's `await conn.write()` return so
+      // its loop writes the next chunk into the freed out_pipe slot. Mirror the
+      // pending_read handling above: drain the works into a local, resolve each,
+      // then free them. The body re-parks automatically if its retry still
+      // overflows (write() re-checks budget), so resolving unconditionally is safe
+      // and mirrors inbound. The parked chunk is already in the main loop's
+      // out_overflow and is relayed to res independently, so no chunk drops here.
+      {
+         std::vector<std::unique_ptr<GreenOutboundWork>> done;
+         done.swap(d->pending_outbound);
+         for (auto& w : done) {
+           v8::Local<v8::Promise::Resolver> res =
+               v8::Local<v8::Promise::Resolver>::New(iso, w->green_resolver_p);
+           w->green_resolver_p.Reset();
+           res->Resolve(bctx, v8::Undefined(iso));
+         }
+      }
+
       d->body_mq_p->PerformCheckpoint(iso);
       g_green_driving_body = prior;
 
@@ -5129,6 +5173,17 @@ void InitGreenThreads(Local<Object> exports,
   node::SetMethod(context, exports, "__m2_probe", M2Probe);
   node::SetMethod(context, exports, "__drive_persist", PersistDrive);
   node::SetMethod(context, exports, "__drive_depth_probe", DriveDepthProbe);
+  // Phase 4 outbound backpressure wake (main-loop event-loop thread only). The
+  // res 'drain' event (downstream freeing capacity) relays out_onto res, then
+  // re-arms every persistent drive set here -- the ONLY signal that drives
+  // DriveResumePass to resolve green bodies parked on conn.write(). Mirrors how
+  // the inbound feed (native.__conduit_feed -> GreenPersistArmAll) re-arms on a
+  // feed. This keeps the arm originating on the main loop (no new spawn arg).
+  node::SetMethod(context, exports, "__drive_rearm",
+      [](const FunctionCallbackInfo<Value>& args) {
+        GreenPersistArmAll();
+        args.GetReturnValue().SetUndefined();
+      });
   RegisterGreenConduitBindings(exports);
 
   node::SetMethod(context, exports, "version",
@@ -5175,6 +5230,40 @@ v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id) {
     return v8::Local<v8::Promise>();
   }
   g_green_driving_body->pending_inbound.push_back(std::move(w));
+  return res->GetPromise();
+}
+
+// conn.write() -- the green-body entry for Phase 4 outbound backpressure. Runs
+// green (called from a conduit wrapper's write() method while the body executes),
+// returns a fresh green Promise immediately so the body parks, and registers the
+// pending write on the driving body's own pending_outbound so the owning
+// DriveResumePass resolves it once downstream (res) frees capacity. Mirrors
+// GreenStartInboundRead. Distinction: an inbound read OUTSIDE a body is a misuse
+// and throws, but an over-budget write OUTSIDE a body is normal (a non-body
+// write, or a body's write() whose result is ignored), so GreenStartOutboundWrite
+// returns an EMPTY Promise (no throw) in that case -- the caller then keeps the
+// passive enqueue-and-return-true path, so existing behavior is unchanged.
+//
+// No double-park: a green body evaluates conn.write() as a single expression
+// before each await, so it suspends on at most one outbound write at a time --
+// the same sequential-await structure that guards the inbound path (there is no
+// green_thread_suspension_state is_suspended check here, exactly as inbound has
+// none). g_green_driving_body is pinned by the setup run and by DriveResumePass's
+// per-body pin, so conn.write() inside a body always routes to the correct owner.
+v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id) {
+  v8::HandleScope hs(green);
+  v8::Local<v8::Promise::Resolver> res;
+  if (!v8::Promise::Resolver::New(green->GetCurrentContext()).ToLocal(&res))
+    return v8::Local<v8::Promise>();
+  auto w = std::make_unique<GreenOutboundWork>();
+  w->endpoint_id = id;
+  w->green_resolver_p.Reset(green, res);
+  if (g_green_driving_body == nullptr) {
+    // No driving green body (non-body write / ignored write()): EMPTY promise so
+    // the caller falls back to the passive enqueue-and-return-true path.
+    return v8::Local<v8::Promise>();
+  }
+  g_green_driving_body->pending_outbound.push_back(std::move(w));
   return res->GetPromise();
 }
 

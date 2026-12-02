@@ -51,6 +51,18 @@ bool ConduitPeekInbound(int64_t id);
 // executes): returns a fresh green Promise that parks the body until the main
 // loop feeds the endpoint.
 v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id);
+
+// --- Phase 4 outbound backpressure drive bridge (defined in green_threads.cc) --
+// Create + register a green outbound write for a green body awaiting conn.write()
+// that has exceeded the endpoint's outbound budget. Runs green (called from the
+// conduit wrapper's write() method while the body executes): returns a fresh
+// green Promise that parks the body until the main loop relays out_pipe onto res
+// (res 'drain' frees capacity) and re-arms the drive set; DriveResumePass resolves
+// it and the body proceeds. Mirrors GreenStartInboundRead. Returns an EMPTY
+// Local<Promise> (no park) when there is no driving green body -- the caller then
+// falls back to the passive enqueue-and-return-true path, so non-body writes (and
+// non-awaited write() results) are unchanged.
+v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id);
 // Arm every persistent drive set so its DriveResumePass re-checks inbound. The
 // conduit feed calls this (main-loop thread only) after pushing a chunk onto an
 // endpoint's in_pipe; the actual resolve + checkpoint still run on each set's
