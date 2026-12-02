@@ -9,7 +9,7 @@
 const g = require('green_threads');
 const N = 1000;
 
-async function streamBody(id) {
+async function streamBody(id, N) {
   const ep = __wrap_conduit_endpoint(id);
   for (let i = 0; i < N; i++) ep.write('chunk-' + String(i).padStart(4, '0') + '-');
   return { body_writes: N };
@@ -40,7 +40,7 @@ function main() {
     for (const c of parts) res.write(c);
   });
 
-  const rows = g.__drive_persist([[streamBody, id]]);
+  const rows = g.__drive_persist([[streamBody, id, N]]);
   Promise.all(rows).then((r) => {
     let parts = g.__conduit_drain(id);
     while (parts.length) { for (const c of parts) res.write(c); parts = g.__conduit_drain(id); }

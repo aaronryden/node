@@ -29,6 +29,17 @@ async function* makeAsyncReader(conn) {
 // (a) happy for-await: park on read() via async iteration, echo each chunk.
 async function forAwaitEcho(id) {
   const conn = __wrap_conduit_endpoint(id);
+  // Local async-iterable reader. Functions cannot cross the green-body
+  // argument boundary (only plain data does), so the reader lives inside the
+  // body source itself. It drives for-await over conn.read(), mirroring what
+  // the public async-iterable would.
+  async function* makeAsyncReader(c) {
+    for (;;) {
+      const m = await c.read();
+      if (m === null) break;   // EOF: read() resolves null -> end loop
+      yield m;
+    }
+  }
   let received = 0;
   for await (const m of makeAsyncReader(conn)) {
     received += 1;
@@ -40,6 +51,14 @@ async function forAwaitEcho(id) {
 // (b) throwing for-await: blow up on a bad chunk.
 async function forAwaitThrow(id) {
   const conn = __wrap_conduit_endpoint(id);
+  // Local async-iterable reader (see forAwaitEcho — cannot be passed as an arg).
+  async function* makeAsyncReader(c) {
+    for (;;) {
+      const m = await c.read();
+      if (m === null) break;
+      yield m;
+    }
+  }
   for await (const m of makeAsyncReader(conn)) {
     if (m === 'bad') throw new TypeError('malformed chunk: ' + m);
   }

@@ -21,7 +21,7 @@ const payload = 'PHASE0-PARK-RESUME-LINE\n';
 // Several lines so the body parks across MANY ticks (one per read).
 fs.writeFileSync(ioPath, payload);
 
-async function readBody(tag) {
+async function readBody(tag, ioPath) {
   const out = [];
   for (let i = 0; i < 6; i++) {
     const c = await gtRead(ioPath, 'utf8'); // parks; resumes on a later tick
@@ -31,7 +31,7 @@ async function readBody(tag) {
 }
 
 async function main() {
-  const rows = g.__drive_persist([[readBody, 'b0']]);
+  const rows = g.__drive_persist([[readBody, 'b0', ioPath]]);
   assert.deepEqual(Array.isArray(rows), true, 'rows must be an array of promises');
   assert.ok(rows[0] instanceof Promise, 'row 0 must be a promise (body parked)');
 
