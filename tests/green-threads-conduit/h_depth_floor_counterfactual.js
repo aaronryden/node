@@ -87,7 +87,7 @@ const CAPS = [1024, 2048, 8192, 32768, 131072];
     console.log(
       `${String(cap).padEnd(13)}  ${String(BUDGET).padEnd(6)}  ` +
       `${String(r.maxOut).padEnd(11)}  ${String(r.body.parks).padEnd(5)}  ` +
-      `${String(r.delivered).padEnd(9)}`
+      `${String(r.delivered).padEnd(9)}  writeFalse=${String(r.sink.state.writeFalse)}`
     );
   }
   process.exit(0);
