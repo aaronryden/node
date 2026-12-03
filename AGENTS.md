@@ -6,6 +6,58 @@
 > where work happens (and where it never does), and the build/CPU discipline that
 > keeps this machine from OOM-killing the session.
 
+## Green spawn — the three non-negotiable requirements
+
+These are governing constraints for all future green-threads work. Every design
+decision must satisfy all three. If a change breaks one, it is wrong regardless of
+how fast or clean it is.
+
+1. **MUST have a message channel between native green `spawn` threads and the main
+   Node event-loop thread.** Model it on `node:worker_threads` (`src/node_worker.cc`):
+   a `MessagePort` per body, `MessagePort::Entangle`d to a port on the main-loop
+   thread, and bridged through the **EventEmitter `postMessage` / `'message'`** pattern
+   (structured clone, no shared memory). The main loop drives from the event loop;
+   the body drives on its own OS thread. Backpressure, results, and conduit/streaming
+   all flow over this port.
+
+2. **MUST NOT split the surface into two paths.** There is exactly one mechanism for
+   async parallel work: **native spawn**. "Conduit" / `__drive_persist` streaming is a
+   *feature layered on top of native spawn* (backpressure via the port), never a second
+   green-drive path. Unify on native spawn.
+
+3. **Native spawn MUST be able to `require` any system lib** (`fs`, `http`, `os`,
+   `crypto`, …) **and run async with suspend/resume on its own SEPARATE isolate.**
+   Root cause being fixed: today green worker isolates are made with
+   `Isolate::Allocate(embedding->GetGroup())` (green_threads.cc:1050/1115) — the
+   `.GetGroup()` **shares the embedding heap**, so Node's native-module objects keep a
+   **null native-context root** in the green isolate → the 8t GC traces it →
+   `GetRootForNonJSReceiver` FATAL (the `require('fs')` crash). The fix is Node's own
+   recipe, not a bridge: give each body an **own-heap** Node isolate +
+   `SetIsolateUpForNode` + registered external references (src/node_worker.cc:180-195),
+   which is why `node:worker_threads` require works. The cooperative green
+   suspend/resume scheduler then runs *inside* that real Node isolate on its thread.
+
+**Conduit / channel rides this bridge (not a second path).** Data plane + control plane are
+both `postMessage`/`'message'` over the MessagePort: body chunk → `port.postMessage(chunk)` →
+main loop → `res.write()`; `res.write()===false` → `port.postMessage({type:'pause'})` → green
+scheduler parks the body fiber; res-drains → `port.postMessage({type:'drain'})` → green
+scheduler reactivates the parked fiber; inbound `conn.read()` + abort/close likewise flow over
+the port. Conduit is a thin streaming *layer on top of* native spawn's own-isolate body + port —
+never a separate `__drive_persist` green-drive path.
+
+**Consequence / guard rails (do not regress these):**
+- The `GreenBridgeRequire` → `GreenEmbWrapValue` proxy-and-wrap path is a *patch*, not
+  the design. Once an own-heap Node isolate is in place, native modules load natively
+  and the bridge/wrap (and the separate `gtRead` async-read hack) become dead code —
+  remove them so there is a single require path.
+- A body that currently "settles through Node's loop and is not persisted"
+  (green_threads.cc:4178) is the shared-heap symptom; the goal is the opposite — a
+  persisted, own-isolate body that both `require`s native libs *and* resumes across
+  ticks over the port.
+- Design A (own-heap Node isolate + cooperative green scheduler + MessagePort bridge,
+  conduit layered on top) is the agreed direction; design B (reuse raw `node:worker`)
+  is only acceptable if we are willing to drop cooperative yield.
+
 ## Before you run anything — preflight gate
 
 Check these **before** every shell / git / build / `node` command. If any fail,
