@@ -393,10 +393,29 @@ bool DetectEmbeddingRealm(v8::Isolate* emb, v8::Local<v8::Function> fn) {
   // where those modules have a valid native context.
   v8::HandleScope _hs(emb);
   v8::Local<v8::Context> ectx = emb->GetCurrentContext();
-  v8::Local<v8::String> fn_src =
-      fn->ToString(ectx).ToLocalChecked().As<v8::String>();
-  v8::String::Utf8Value utf8(emb, fn_src);
-  std::string source(*utf8, utf8.length());
+  std::string source;
+  // Prefer the ORIGINAL body source preserved by the JS wrapper (wrapped.
+  // __gtOriginalSource): the generic greenBody/greenConduitBody wrapper's own
+  // toString() omits require() / bridled-module references that live in the user
+  // body, which would misroute native-module-using bodies to the green realm
+  // (null native-context root -> FATAL). The wrapper sets this own property; read
+  // it if present, otherwise fall back to the wrapper's own source.
+  {
+    v8::Local<v8::String> key =
+        v8::String::NewFromUtf8(emb, "__gtOriginalSource",
+                                v8::NewStringType::kNormal).ToLocalChecked();
+    if (v8::Local<v8::Value> orig;
+        fn->Get(ectx, key).ToLocal(&orig) && orig->IsString()) {
+      v8::String::Utf8Value utf8(emb, orig);
+      source.assign(*utf8, utf8.length());
+    }
+  }
+  if (source.empty()) {
+    v8::Local<v8::String> fn_src =
+        fn->ToString(ectx).ToLocalChecked().As<v8::String>();
+    v8::String::Utf8Value utf8(emb, fn_src);
+    source.assign(*utf8, utf8.length());
+  }
   return BodyUsesBridgedModule(source);
 }
 }  // namespace node
