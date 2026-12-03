@@ -345,6 +345,7 @@ static bool BodyUsesBridgedModule(const std::string& source) {
       ++j;
     std::string ident = source.substr(i, j - i);
     bool is_call_or_member = false;
+    bool is_require_call = false;
     // Peek past whitespace for a member/index/call operator (test the char
     // immediately following the identifier, not only whitespace-separated ones).
     {
@@ -354,22 +355,37 @@ static bool BodyUsesBridgedModule(const std::string& source) {
         ++k;
       if (k < n && (source[k] == '.' || source[k] == '(' || source[k] == '['))
         is_call_or_member = true;
+      // require must be followed by '(' (NOT d, which is source[i+1] -- the
+      // identifier's 2nd char, so a 'require(' check there is dead code).
+      is_require_call = (k < n && source[k] == '(');
     }
     // require('os') / require("os") / require(`os`)
     bool is_require = (ident == "require");
-    if (is_require && d == '(') {
+    if (is_require && is_require_call) {
+      bool found_literal = false, found_bridged = false;
       for (size_t k = i + 1; k < n && source[k] != ')'; ++k) {
         if ((source[k] == '\'' || source[k] == '"' || source[k] == '`')) {
+          found_literal = true;
           char q = source[k];
           size_t m = k + 1;
           for (; m < n && source[m] != q; ++m)
             if (source[m] == '\\') ++m;
           std::string mod = source.substr(k + 1, m - k - 1);
           for (const std::string& b : bridges)
-            if (mod == b || mod.rfind(b + "/", 0) == 0 || mod.rfind("node:" + b + "/", 0) == 0)
-              return true;
+            if (mod == b || mod.rfind(b + "/", 0) == 0 || mod.rfind("node:" + b + "/", 0) == 0) {
+              found_bridged = true;
+              break;
+            }
         }
       }
+      if (found_bridged) return true;
+      // A require() call with a NON-literal argument (require(kind),
+      // require(cache[key]), require(process.argv[2]), ...) can resolve to ANY
+      // bridled Node core module at run time. Such a body must route to the
+      // embedding realm where Node modules have a valid native context -- a
+      // plain green require would FATAL on the null native-context root. A
+      // require() with a literal that is a non-bridged module stays green.
+      if (!found_literal) return true;
     }
     if (is_call_or_member) {
       for (const std::string& b : bridges)
