@@ -9,11 +9,18 @@
 //                           round trip. In-flight stays ~ budget regardless of
 //                           how big the downstream socket (cap) is.
 //
-//   WITHOUT depth floor  -> the ONLY force-park is ep->downserver_paused, which
-//                           in default (kBudgetDepth) mode is never set (the
-//                           res.write===false signal is ignored), so the body
-//                           floods. In-flight grows to the downstream socket
-//                           cap (and scales with it), not the budget.
+//   WITHOUT depth floor  -> park is gated ONLY on ep->downserver_paused. In
+//                           default (kBudgetDepth) mode the flag is never set
+//                           (the res.write===false setter is a no-op) -> body
+//                           floods to the socket cap. In kResWrite mode the flag
+//                           IS settable, yet empirically parks is STILL 0: the
+//                           body's `await true` microtask loop outruns the async
+//                           main-loop drain, so downserver_paused is always one
+//                           write behind and never parks the racing body (probe
+//                           shows the full stream in out_pipe before the first
+//                           drain). Compare both against the floor build.
+//
+// Run twice and diff: set CONDUIT_TEST_MODE=budget|res-write (default budget).
 //
 // Prints a table: for each downstream socket `cap`, the peak in-flight memory
 // and body.parks. Run once on the WITH-floor build and once on the WITHOUT-floor
@@ -50,9 +57,11 @@ async function outboundBody(total, bytes, conn) {
 }
 
 // Drain the res sink every `throttle` ticks (simulates main-loop lag).
-async function runThrottled(total, bytes, budget, cap, throttle) {
+async function runThrottled(total, bytes, budget, cap, throttle, mode) {
   const sink = makeRes(cap);
-  const { promise, channel } = g.spawn(outboundBody, [total, bytes], { res: sink, budget });
+  const spawnOpts = { res: sink, budget };
+  if (mode === 'res-write') spawnOpts.mode = 'res-write';
+  const { promise, channel } = g.spawn(outboundBody, [total, bytes], spawnOpts);
   let maxOut = 0, guard = 0, delivered = 0;
   let drainTick = 0;
   const pump = () => {
@@ -79,11 +88,12 @@ async function runThrottled(total, bytes, budget, cap, throttle) {
 
 const TOTAL = 500, BYTES = 128, BUDGET = 1024, THROTTLE = 4;
 const CAPS = [1024, 2048, 8192, 32768, 131072];
+const MODE = (process.env.CONDUIT_TEST_MODE || 'budget').toLowerCase();
 
 (async () => {
-  console.log('cap(socket)  budget  max_inflight  parks  delivered');
+  console.log(`MODE=${MODE}  cap(socket)  budget  max_inflight  parks  delivered`);
   for (const cap of CAPS) {
-    const r = await runThrottled(TOTAL, BYTES, BUDGET, cap, THROTTLE);
+    const r = await runThrottled(TOTAL, BYTES, BUDGET, cap, THROTTLE, MODE);
     console.log(
       `${String(cap).padEnd(13)}  ${String(BUDGET).padEnd(6)}  ` +
       `${String(r.maxOut).padEnd(11)}  ${String(r.body.parks).padEnd(5)}  ` +
