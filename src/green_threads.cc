@@ -308,6 +308,15 @@ struct GreenCallData {
   // pinned per body iteration) and consumed only by the persistent pass --
   // no lock, no cross-thread access.
   std::vector<uint64_t> bridge_ids;
+  // Batch 5a: outstanding RPC handler registrations this body issued (green
+  // functions it passed as RPC args, e.g. proxy.on('x', greenFn)). The body's
+  // worker increments it at handler registration and the park predicates use
+  // it lock-free ("this body can be woken by green-call work"); the persist
+  // settle-capture drop and the one-shot settle drop decrement it per dropped
+  // handler id. green_call_handler_ids mirrors bridge_ids: appended only by
+  // the body's own trampoline thread, consumed only by the settle drops.
+  std::atomic<int> pending_green_calls{0};
+  std::vector<uint64_t> green_call_handler_ids;
   // Pending conduit inbound reads (a green body's `await conn.read()`). The main
   // loop feeds payloads onto the endpoint's native in_pipe and re-arms the drive
   // set; the owning DriveResumePass resolves each finished read into this body's
@@ -1083,11 +1092,21 @@ static void GreenBridgeRequireLegacy(const FunctionCallbackInfo<Value>& args) {
 // ============================================================================
 
 struct GreenEmbRpcRequest {
-  enum Kind : uint8_t { kRequire, kCall };
+  enum Kind : uint8_t { kRequire, kCall, kInstanceCall };
   Kind kind;
   std::string module_name;              // kRequire
   uint32_t method_id = 0;               // kCall
-  std::vector<uint8_t> args_wire;       // kCall: serialized argv array
+  // Batch 5a: construct dispatch (kCall with this set -- a constructor IS a
+  // registered function, no new registry): the service side runs the compiled
+  // Reflect.construct helper instead of the invoke helper, and the result
+  // ALWAYS registers as a live instance (never a value snapshot).
+  bool is_construct = false;
+  // Batch 5a (kInstanceCall): the target instance + method. The service side
+  // looks the instance up in the object registry, Gets the method, and applies
+  // it with the registry object as receiver -- no per-method registry entries.
+  uint64_t instance_id = 0;
+  std::string method_name;              // kInstanceCall: wire string
+  std::vector<uint8_t> args_wire;       // kCall/kInstanceCall: serialized argv array
   std::vector<std::shared_ptr<v8::BackingStore>> args_sabs;
   // Completion state: written by the pump under req->mtx, read by the blocked
   // worker after cv.wait(done) -- the mutex gives the happens-before edge.
@@ -1145,6 +1164,14 @@ static std::atomic<uint32_t> g_emb_rpc_next_method_id{1};
 // bridge ids key the worker-local resolver table; starting at 1 keeps the
 // "id 0 is never valid" convention on both).
 static std::atomic<uint64_t> g_emb_rpc_next_bridge_id{1};
+// Batch 5a: three more independent namespaces (same "id 0 is never valid"
+// convention): object ids key the emb instance registry (service-thread),
+// handler ids key the worker-local handler table, and instance-method slot ids
+// key the worker-local instance method table (the green proxy's per-method
+// External payload).
+static std::atomic<uint64_t> g_emb_rpc_next_object_id{1};
+static std::atomic<uint64_t> g_emb_rpc_next_handler_id{1};
+static std::atomic<uint64_t> g_emb_rpc_next_instance_slot{1};
 
 // Batch 3 service-active inputs. g_emb_rpc_service_active is the UNION of the
 // two service contexts that can answer the global queue: the one-shot pump
@@ -1268,22 +1295,35 @@ EmbRpcModuleCache() {
   return *cache;
 }
 
-// JS-level invoke/require helpers, compiled once into the emb context on the
-// pump thread. The pump runs emb JS on a thread that ALTERNATES emb ownership
-// with the main thread, and V8's C++ TryCatch capture depends on handler-chain
-// address classification (TopExceptionHandlerType compares
+// JS-level invoke/require/construct helpers, compiled once into the emb
+// context on the pump thread. The pump runs emb JS on a thread that ALTERNATES
+// emb ownership with the main thread, and V8's C++ TryCatch capture depends on
+// handler-chain address classification (TopExceptionHandlerType compares
 // try_catch_handler_address() against the stack-chained thread->handler_) that
 // is not reliable across that alternation -- a failed embedder-side Call can
 // come back empty with tc.HasCaught() false. Catching INSIDE emb JS removes
 // the dependence entirely: the helpers wrap the real call in try/catch and
 // return a cloneable envelope {ok:true, v} / {ok:false, e:String(message)}, so
-// the pump never needs C++ exception capture for invoke/require at all.
+// the pump never needs C++ exception capture for invoke/require/construct at
+// all.
 static v8::Global<v8::Function> g_emb_rpc_invoke_fn;
 static v8::Global<v8::Function> g_emb_rpc_require_fn;
+// Batch 5a: construct helper -- Reflect.construct(fn, args, fn) in the same
+// envelope shape as the invoke helper. Non-class targets throw naturally
+// (TypeError "not a constructor") -> the honest error envelope; a class
+// returns the fresh instance, which the service side ALWAYS registers as a
+// live instance (§2.3 -- construct results are never value-snapshotted).
+static v8::Global<v8::Function> g_emb_rpc_construct_fn;
 
 static const char* kEmbRpcInvokeSrc =
     "(function (fn, recv, args) {"
     "  try { return { ok: true, v: Reflect.apply(fn, recv, args) }; }"
+    "  catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
+    "})";
+
+static const char* kEmbRpcConstructSrc =
+    "(function (fn, args) {"
+    "  try { return { ok: true, v: Reflect.construct(fn, args, fn) }; }"
     "  catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
     "})";
 
@@ -1308,13 +1348,18 @@ static bool EmbRpcCompileHelper(v8::Isolate* emb, v8::Local<v8::Context> ctx,
 }
 
 static bool EmbRpcEnsureHelpers(v8::Isolate* emb, v8::Local<v8::Context> ctx) {
-  if (!g_emb_rpc_invoke_fn.IsEmpty() && !g_emb_rpc_require_fn.IsEmpty())
+  if (!g_emb_rpc_invoke_fn.IsEmpty() && !g_emb_rpc_require_fn.IsEmpty() &&
+      !g_emb_rpc_construct_fn.IsEmpty())
     return true;
   if (g_emb_rpc_invoke_fn.IsEmpty() &&
       !EmbRpcCompileHelper(emb, ctx, kEmbRpcInvokeSrc, &g_emb_rpc_invoke_fn))
     return false;
   if (g_emb_rpc_require_fn.IsEmpty() &&
       !EmbRpcCompileHelper(emb, ctx, kEmbRpcRequireSrc, &g_emb_rpc_require_fn))
+    return false;
+  if (g_emb_rpc_construct_fn.IsEmpty() &&
+      !EmbRpcCompileHelper(emb, ctx, kEmbRpcConstructSrc,
+                           &g_emb_rpc_construct_fn))
     return false;
   return true;
 }
@@ -1597,6 +1642,722 @@ static void EmbRpcReclaimDeadPersistSlots() {
   }
 }
 
+// ============================================================================
+// Batch 5a: the green object bridge -- construct dispatch, the emb instance
+// registry, green proxy objects, handler marshaling, and the green-calls queue.
+//
+// SURFACE MODEL (plan §2): a green body constructs a real emb object
+// (`new events.EventEmitter()`), gets back a green PROXY (internal-field
+// object, field[0] = instance id -- BuildWrapper idiom, no emb handle ever
+// crosses), and calls its methods through kInstanceCall RPCs. Green functions
+// passed as RPC args (proxy.on('x', greenFn)) become HANDLER MARKERS: the
+// service post-binds an emb wrapper Function carrying ONLY the handler id;
+// when the emb event fires (main or pump -- both emb owners) the wrapper
+// serializes the event args on emb and queues a work entry on the
+// green-calls queue; the owning drive worker drains it, deserializes in the
+// body's green ctx, and invokes the green fn (its promise reactions run at
+// the existing checkpoint).
+//
+// LOCK DISCIPLINE (hazards §5):
+//   g_emb_rpc_service_mtx -> g_emb_rpc_queue_mtx (pop only) -> req->mtx
+//   g_emb_rpc_object_mtx  -- registry mutex; one-way order UNDER service_mtx
+//     (service paths nest it; the handler wrapper takes it ALONE -- it must
+//     never take service_mtx, because a synchronously-invoked emit() fires
+//     wrappers re-entrantly INSIDE a service drain). It is held across emb
+//     V8 calls (identity walk + method-surface capture) -- accepted because
+//     no other g_emb_rpc lock is ever taken under it and the captured
+//     surfaces are plain method objects (accessor surfaces that emit mid-Get
+//     are out of scope, R6).
+//   g_emb_green_calls_mtx -- LEAF (settled_mtx discipline): never held across
+//     a V8 call, a uv_async_send, or any other lock. Wakes happen OUTSIDE it.
+//   Handler / instance-method / instance-cache tables are worker-local
+//   thread_locals (green-heap Persistents only on their OWNING worker --
+//   EmbRpcBridgeTable discipline). Emb objects live ONLY in the emb-heap
+//   registry Globals; the green side carries ids in External/plain integers.
+// ============================================================================
+
+// --- emb instance registry (service-thread + emb-owner wrappers only) -------
+
+struct GreenEmbRpcObject {
+  v8::Global<v8::Object> obj;     // the REAL emb object (emb heap only)
+  std::string ctor;               // constructor name (honest error strings)
+  std::vector<std::string> names; // method surface captured at registration
+};
+
+static std::mutex g_emb_rpc_object_mtx;
+
+static std::unordered_map<uint64_t, std::unique_ptr<GreenEmbRpcObject>>&
+EmbRpcObjectRegistry() {
+  static auto* reg =
+      new std::unordered_map<uint64_t, std::unique_ptr<GreenEmbRpcObject>>();
+  return *reg;
+}
+
+// Registration cap for the captured method surface (function-valued keys over
+// own + IMMEDIATE prototype chain; non-functions skipped -- getters/values are
+// out of scope v1, R6).
+static constexpr int kEmbRpcInstanceMethodCap = 32;
+
+// Capture the method surface ONCE at registration. Best-effort: a throwing
+// key skips itself; the whole capture runs under a TryCatch so an exotic
+// object truncates the surface instead of failing the registration.
+static void EmbRpcCaptureMethodSurface(v8::Isolate* emb,
+                                       v8::Local<v8::Context> ctx,
+                                       v8::Local<v8::Object> obj,
+                                       std::vector<std::string>* names_out) {
+  v8::TryCatch tc(emb);
+  auto scan = [&](v8::Local<v8::Object> scope) {
+    // ALL_PROPERTIES + kOwnOnly: class methods (EventEmitter.prototype.on and
+    // friends) are NON-enumerable -- the default enumerable-only filter would
+    // find nothing on a prototype.
+    v8::Local<v8::Array> keys;
+    if (!scope
+             ->GetPropertyNames(ctx, v8::KeyCollectionMode::kOwnOnly,
+                                v8::ALL_PROPERTIES,
+                                v8::IndexFilter::kIncludeIndices,
+                                v8::KeyConversionMode::kConvertToString)
+                 .ToLocal(&keys))
+      return;
+    for (uint32_t i = 0;
+         i < keys->Length() &&
+         static_cast<int>(names_out->size()) < kEmbRpcInstanceMethodCap;
+         i++) {
+      v8::Local<v8::Value> key, val;
+      if (!keys->Get(ctx, i).ToLocal(&key)) continue;
+      if (!scope->Get(ctx, key).ToLocal(&val)) continue;
+      if (!val->IsFunction()) continue;
+      v8::String::Utf8Value u(emb, key);
+      if (*u != nullptr)
+        names_out->emplace_back(*u, static_cast<size_t>(u.length()));
+    }
+  };
+  scan(obj);
+  v8::Local<v8::Value> proto_v = obj->GetPrototypeV2();
+  if (!proto_v.IsEmpty() && proto_v->IsObject())
+    scan(proto_v.As<v8::Object>());
+}
+
+// --- worker-local tables (green-heap Persistents; owning worker only) -------
+
+// Handler table: handler id -> the green function + the body's green ctx the
+// RPC arg serializer handed it. Mirrors EmbRpcBridgeTable: thread_local,
+// worker-local, entries dropped at settle capture / drive-end teardown / set
+// close; a late fire that finds no id is a dead-id drop at drain (safe void
+// free -- the emb wrapper outliving a handler is safe by design, H15).
+struct GreenEmbRpcHandlerEntry {
+  Persistent<Function> fn_p;
+  Persistent<Context> ctx_p;  // the body's green ctx (deserialize + invoke)
+  v8::Isolate* iso = nullptr;
+  GreenEmbRpcBodyCtx affinity;  // stamped at registration (wake target)
+};
+
+static std::unordered_map<uint64_t, std::unique_ptr<GreenEmbRpcHandlerEntry>>&
+EmbRpcHandlerTable() {
+  static thread_local std::unordered_map<
+      uint64_t, std::unique_ptr<GreenEmbRpcHandlerEntry>> table;
+  return table;
+}
+
+// Instance method table: slot id -> {instance_id, method name}. The green
+// proxy's per-method FunctionTemplate carries the slot in an External; slots
+// are process-monotonic and entries are NEVER freed until worker teardown
+// (bounded leak, R4 -- hardening adds one-way release).
+struct GreenEmbRpcInstanceMethod {
+  uint64_t instance_id;
+  Persistent<String> name_p;  // green-heap string built from the descriptor
+};
+
+static std::unordered_map<uint64_t, std::unique_ptr<GreenEmbRpcInstanceMethod>>&
+EmbRpcInstanceMethodTable() {
+  static thread_local std::unordered_map<
+      uint64_t, std::unique_ptr<GreenEmbRpcInstanceMethod>> table;
+  return table;
+}
+
+// Instance cache: instance id -> the worker's green proxy (identity
+// res===res within one worker). Entries are never evicted (bounded by instance
+// count, R4); `inert` is set by an instance_closed/instance_error delivery --
+// subsequent calls on an inert proxy throw the honest "is closed" error.
+struct GreenEmbRpcInstanceCacheEntry {
+  Persistent<Object> proxy_p;
+  std::string ctor;
+  bool inert = false;
+};
+
+static std::unordered_map<uint64_t,
+                          std::unique_ptr<GreenEmbRpcInstanceCacheEntry>>&
+EmbRpcInstanceCache() {
+  static thread_local std::unordered_map<
+      uint64_t, std::unique_ptr<GreenEmbRpcInstanceCacheEntry>> cache;
+  return cache;
+}
+
+// --- emb wrapper payloads (heap structs; ids only, no green handles) --------
+
+// Handler wrapper payload: the handler id + the wake affinity stamped at
+// post-bind time (the body that PASSED the green fn). Heap-allocated and
+// NEVER freed: the emb wrapper can outlive everything (H15 -- dead-id drops
+// are safe by design), so freeing it at handler-table drop would UAF a late
+// fire. One small struct per handler registration -- bounded leak (H16).
+struct GreenEmbRpcHandlerBinding {
+  uint64_t handler_id;
+  GreenEmbRpcBodyCtx affinity;
+};
+
+// Handler wrapper cache (emb side): handler id -> the ONE emb wrapper Function
+// ever created for it. off('evt', h) re-binds the same green fn to the same
+// id, and EventEmitter removes listeners by FUNCTION IDENTITY -- a second
+// wrapper per id would make off() a silent no-op (the registered listener
+// stays, the post-off emit keeps firing it). First-bind affinity wins for a
+// shared function across bodies (v1: one handler function per owning body).
+// Guarded by a leaf mutex; taken only inside a service drain's post-bind
+// (under service_mtx -- one-way order), never across another lock. Entries
+// are never freed (H15/H16: the wrapper can outlive the handler; a late fire
+// is a dead-id drop).
+static std::mutex g_emb_rpc_wrapper_mtx;
+static std::unordered_map<uint64_t, v8::Global<v8::Function>>&
+EmbRpcHandlerWrapperCache() {
+  static std::unordered_map<uint64_t, v8::Global<v8::Function>> cache;
+  return cache;
+}
+
+// Auto close/error notify payload: the instance + the registration-context
+// affinity. Same never-free discipline as the handler binding.
+struct GreenEmbRpcNotifyBinding {
+  uint64_t instance_id;
+  std::string ctor;
+  bool is_error;  // true = 'error' listener, false = 'close'
+  GreenEmbRpcBodyCtx affinity;
+};
+
+// --- the green-calls queue (emb -> green event marshaling) ------------------
+
+struct GreenEmbRpcCallWork {
+  enum Kind : uint8_t {
+    kHandler,          // invoke the green handler with the wire payload
+    kSerializeError,   // emb-side serialization failed: deliver a synthetic
+                       // Error to the handler (never a silent drop, R8)
+    kInstanceClosed,   // mark the instance cache entry inert ('close' fired)
+    kInstanceError     // mark the instance cache entry inert ('error' fired)
+  };
+  Kind kind;
+  uint64_t handler_id = 0;   // kHandler / kSerializeError
+  uint64_t instance_id = 0;  // kInstanceClosed / kInstanceError
+  std::string ctor;          // instance notifications (inert error string)
+  std::string error;         // kSerializeError: honest message
+  std::string wire;          // kHandler: serialized event args
+  std::vector<std::shared_ptr<v8::BackingStore>> sabs;
+  GreenEmbRpcBodyCtx affinity;  // stamped at registration / post-bind
+};
+
+// LEAF lock (settled_mtx discipline): the wrapper pushes under it and
+// reactivates OUTSIDE it; the drainers pop into a local vector under it and
+// do all V8 work outside. It lives outside the service_mtx lock order (a
+// servicer never takes it while holding service_mtx).
+static std::mutex g_emb_green_calls_mtx;
+static std::deque<GreenEmbRpcCallWork*> g_emb_rpc_green_calls;
+static std::atomic<size_t> g_emb_green_calls_len{0};
+// Outstanding QUEUED persist-affinity work entries -- the lock-free proxy the
+// persistent worker's park predicate needs (the predicate runs under
+// react_mutex_ and may touch ONLY atomics). Incremented at push (persist
+// affinity only, under the leaf lock BEFORE the len release-store, so a
+// reader that sees len>0 also sees the counter); decremented EXACTLY ONCE per
+// entry's terminal event: delivery at the pass drain, dead-id free, or the
+// worker-loop reclaim sweep.
+static std::atomic<int> g_emb_rpc_persist_green_calls{0};
+
+// Common publish: stale-gate one-shot entries (the drive is gone -> free,
+// mirrors the settled-slot discipline), enqueue under the leaf lock, then wake
+// OUTSIDE it. Runs on an emb-owner thread; takes NO mutator lock and touches
+// NO green V8 handle (wire bytes only).
+static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
+  const bool is_persist = w->affinity.is_persist;
+  if (!is_persist &&
+      !g_async_drive_active.load(std::memory_order_acquire)) {
+    // Stale discipline: the one-shot drive already ended -- nothing will ever
+    // drain the queue. Free here (the firing thread is the last owner).
+    delete w;
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+    if (is_persist)
+      g_emb_rpc_persist_green_calls.fetch_add(1, std::memory_order_relaxed);
+    g_emb_rpc_green_calls.push_back(w);
+    g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
+  }
+  if (is_persist) {
+    // Persist wake: NEVER touch body-derived fields, take NO mutator lock --
+    // the process-lifetime wake descriptor + the lock-free flag (the settled-
+    // slot persist branch idiom). Null checks cover the process-teardown
+    // window.
+    g_persist_wake.store(true, std::memory_order_release);
+    if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
+      g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+    return;
+  }
+  // One-shot wake: the owning body's gt (stamped at handler registration /
+  // post-bind; valid under the g_async_drive_active contract -- same
+  // guarantee the settled-slot one-shot wake relies on). Outside the leaf.
+  if (w->affinity.sched != nullptr && w->affinity.gt != nullptr)
+    w->affinity.sched->ReactivateGreenThread(w->affinity.gt);
+}
+
+// Reclaim DEAD persist green-call entries -- queued entries whose handler
+// table entry is gone (settle-capture / set-close drops already removed it;
+// the handler will never be invoked). Instance notifications have no handler
+// id: they are dead when NO persistent set is live (no pass will ever run to
+// drain them). Runs on the persistent worker only (the handler table is
+// worker-local), mirroring EmbRpcReclaimDeadPersistSlots.
+static void EmbRpcReclaimDeadGreenCallSlots() {
+  std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+  auto& table = EmbRpcHandlerTable();
+  const bool no_live_sets =
+      g_emb_rpc_persist_set_count.load(std::memory_order_acquire) == 0;
+  for (auto it = g_emb_rpc_green_calls.begin();
+       it != g_emb_rpc_green_calls.end();) {
+    GreenEmbRpcCallWork* w = *it;
+    bool dead = false;
+    if (w->affinity.is_persist) {
+      if (w->kind == GreenEmbRpcCallWork::kHandler ||
+          w->kind == GreenEmbRpcCallWork::kSerializeError) {
+        dead = table.find(w->handler_id) == table.end();
+      } else {
+        dead = no_live_sets;
+      }
+    }
+    if (dead) {
+      it = g_emb_rpc_green_calls.erase(it);
+      g_emb_green_calls_len.fetch_sub(1, std::memory_order_release);
+      if (w->affinity.is_persist)
+        g_emb_rpc_persist_green_calls.fetch_sub(1, std::memory_order_release);
+      delete w;
+    } else {
+      ++it;
+    }
+  }
+}
+
+// --- worker-side RPC arg serialization (markers; conduit untouched) ---------
+
+// Register a green function as an RPC handler: worker-local table entry +
+// the calling body's affinity + the body's pending_green_calls counter and
+// settle-capture list. Runs on the owning drive worker (the trampoline's
+// thread) -- the green-heap Persistents are safe here (EmbRpcBridgeTable
+// discipline).
+static uint64_t EmbRpcRegisterHandler(v8::Isolate* green,
+                                      v8::Local<v8::Context> gctx,
+                                      v8::Local<v8::Function> fn) {
+  // Handler IDENTITY: the same green function must map to the SAME id across
+  // binds -- off('evt', h) re-classifies h, and the service-side off() can
+  // only remove the listener EventEmitter.on() installed if both binds
+  // resolve to one emb wrapper (the emb-side cache keys on the id). An
+  // identity hit reuses the entry: no re-registration, no counter move (the
+  // registration's terminal-event decrement stays exactly-once via the
+  // settle-capture list, which holds this id already).
+  {
+    auto& table = EmbRpcHandlerTable();
+    for (auto& kv : table) {
+      if (v8::Local<v8::Function>::New(green, kv.second->fn_p) == fn)
+        return kv.first;
+    }
+  }
+  const uint64_t id =
+      g_emb_rpc_next_handler_id.fetch_add(1, std::memory_order_relaxed);
+  auto e = std::make_unique<GreenEmbRpcHandlerEntry>();
+  e->fn_p.Reset(green, fn);
+  e->ctx_p.Reset(green, gctx);
+  e->iso = green;
+  e->affinity.gt = g_emb_rpc_body_ctx.gt;
+  e->affinity.sched = g_emb_rpc_body_ctx.sched;
+  e->affinity.is_persist = g_emb_rpc_body_ctx.is_persist;
+  e->affinity.set = g_emb_rpc_body_ctx.set;
+  EmbRpcHandlerTable().emplace(id, std::move(e));
+  if (g_green_driving_body != nullptr) {
+    g_green_driving_body->pending_green_calls.fetch_add(
+        1, std::memory_order_release);
+    g_green_driving_body->green_call_handler_ids.push_back(id);
+  }
+  return id;
+}
+
+// Classify ONE RPC arg on the green side: a green JSFunction -> {kind:
+// 'handler', id} marker (registered in the worker-local table); a green
+// instance proxy (internal-field re-validation like EndpointFrom: field[0]
+// External id must be in THIS worker's instance cache) -> {kind:'instance',
+// id} marker; anything else passes through unchanged (uncloneable non-
+// functions keep the honest "args not cloneable" throw -- H14).
+static v8::Local<v8::Value> EmbRpcClassifyArg(
+    v8::Isolate* green, v8::Local<v8::Context> gctx, v8::Local<v8::Value> arg) {
+  if (arg->IsFunction()) {
+    const uint64_t id =
+        EmbRpcRegisterHandler(green, gctx, arg.As<v8::Function>());
+    v8::Local<v8::Object> marker = v8::Object::New(green);
+    marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "kind"),
+                v8::String::NewFromUtf8Literal(green, "handler"));
+    marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "id"),
+                v8::Number::New(green, static_cast<double>(id)));
+    return marker;
+  }
+  if (arg->IsObject()) {
+    v8::Local<v8::Object> obj = arg.As<v8::Object>();
+    if (obj->InternalFieldCount() == 1) {
+      // EP "Stale backref" idiom: cast first, then the real type check.
+      v8::Local<v8::External> f0 =
+          v8::Local<v8::External>::Cast(obj->GetInternalField(0));
+      if (f0->IsExternal()) {
+        const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+            f0->Value()));
+        // Re-validate the raw id against the worker-local cache before
+        // trusting it (EndpointFrom "Stale backref" discipline).
+        if (EmbRpcInstanceCache().find(id) != EmbRpcInstanceCache().end()) {
+          v8::Local<v8::Object> marker = v8::Object::New(green);
+          marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "kind"),
+                      v8::String::NewFromUtf8Literal(green, "instance"));
+          marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "id"),
+                      v8::Number::New(green, static_cast<double>(id)));
+          return marker;
+        }
+      }
+    }
+  }
+  return arg;
+}
+
+// RPC-side arg serialization: classify every element (handler/instance
+// markers), then ship through TODAY's clone path (GreenSerializeValue -- the
+// conduit serializer stays untouched).
+static bool EmbRpcSerializeRpcArgs(v8::Isolate* green,
+                                   v8::Local<v8::Context> gctx,
+                                   v8::Local<v8::Array> raw_argv,
+                                   GreenQueuedMessage* qm, std::string* err) {
+  v8::Local<v8::Array> classified = v8::Array::New(green);
+  for (uint32_t i = 0; i < raw_argv->Length(); i++) {
+    v8::Local<v8::Value> a;
+    if (!raw_argv->Get(gctx, i).ToLocal(&a)) a = v8::Undefined(green);
+    classified->Set(gctx, i, EmbRpcClassifyArg(green, gctx, a));
+  }
+  return GreenSerializeValue(green, gctx, classified, qm, err);
+}
+
+// --- registration + service-side post-bind ---------------------------------
+
+// Find the registry id of an emb object by identity (registry walk under the
+// object mutex). Returns false when the object is not registered.
+static bool EmbRpcFindRegisteredId(v8::Isolate* emb, v8::Local<v8::Object> obj,
+                                   uint64_t* id_out) {
+  std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+  auto& reg = EmbRpcObjectRegistry();
+  for (auto& kv : reg) {
+    if (v8::Local<v8::Object>::New(emb, kv.second->obj) == obj) {
+      *id_out = kv.first;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Auto close/error notify wrapper (emb thread; fires when the instance emits
+// 'close'/'error'): queue the inert-ification work entry. The binding is
+// never freed (H15/H16 discipline).
+static void GreenEmbRpcInstanceNotifyCb(const FunctionCallbackInfo<Value>& args) {
+  // The binding is the template's External DATA -- args[] holds the event's
+  // own arguments, never the payload pointer (same idiom as the instance
+  // trampoline).
+  if (!args.Data()->IsExternal()) {
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  GreenEmbRpcNotifyBinding* b = static_cast<GreenEmbRpcNotifyBinding*>(
+      v8::Local<v8::External>::Cast(args.Data())->Value());
+  if (b == nullptr) {
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  auto* w = new GreenEmbRpcCallWork();
+  w->kind = b->is_error ? GreenEmbRpcCallWork::kInstanceError
+                        : GreenEmbRpcCallWork::kInstanceClosed;
+  w->instance_id = b->instance_id;
+  w->ctor = b->ctor;
+  w->affinity = b->affinity;
+  EmbRpcPublishGreenCall(w);
+  args.GetReturnValue().SetUndefined();
+}
+
+// Registration options: the auto-'error' listener is OPT-IN (Node semantics:
+// an EventEmitter with an 'error' listener does NOT throw on emit('error');
+// adding one changes unhandled-error behavior, so B5a ships it OFF everywhere
+// and documents the gate -- stream-shaped batches opt in per registration
+// site). The auto-'close' listener is always best-effort (objects without a
+// callable 'on' simply never fire).
+struct GreenEmbRpcRegisterOpts {
+  bool auto_error_listener = false;
+  GreenEmbRpcBodyCtx affinity;  // wake target for the notify entries
+};
+
+// Register-or-find an emb object in the instance registry. NEW registration:
+// capture the method surface (own + immediate prototype, capped), store the
+// emb-heap Global, best-effort subscribe the auto 'close' (and opt-in
+// 'error') notify wrapper. IDENTITY HIT: return the existing id (no
+// re-registration, no duplicate listeners -- proxy identity stays stable).
+// Runs on an emb-owner thread (service drain or handler wrapper); NEVER on a
+// green worker (hazard 5). *names_out/*ctor_out are filled only on a NEW
+// registration; *registered_new_out reports which path ran.
+static uint64_t EmbRpcRegisterObject(
+    v8::Isolate* emb, v8::Local<v8::Context> ctx, v8::Local<v8::Object> obj,
+    const GreenEmbRpcRegisterOpts& opts, std::vector<std::string>* names_out,
+    std::string* ctor_out, bool* registered_new_out) {
+  names_out->clear();
+  ctor_out->clear();
+  *registered_new_out = false;
+  uint64_t id = 0;
+  std::string ctor_s;
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+    auto& reg = EmbRpcObjectRegistry();
+    // Identity walk: the same emb object must never get two ids (construct +
+    // event-payload registration of one emitter would split its proxy).
+    for (auto& kv : reg) {
+      if (v8::Local<v8::Object>::New(emb, kv.second->obj) == obj)
+        return kv.first;
+    }
+    id = g_emb_rpc_next_object_id.fetch_add(1, std::memory_order_relaxed);
+    auto entry = std::make_unique<GreenEmbRpcObject>();
+    entry->obj.Reset(emb, obj);
+    v8::Local<v8::String> ctor_v = obj->GetConstructorName();
+    {
+      v8::String::Utf8Value u(emb, ctor_v);
+      if (*u != nullptr)
+        entry->ctor.assign(*u, static_cast<size_t>(u.length()));
+    }
+    EmbRpcCaptureMethodSurface(emb, ctx, obj, &entry->names);
+    *names_out = entry->names;
+    ctor_s = entry->ctor;
+    reg.emplace(id, std::move(entry));
+  }
+  *registered_new_out = true;
+  *ctor_out = ctor_s;
+
+  // Best-effort auto notify listeners -- OUTSIDE the mutex: the subscribe
+  // Call runs emb JS, and an exotic custom 'on' could re-enter registration
+  // (a self-deadlock under a non-recursive mutex). Only the thread that ran
+  // the NEW registration subscribes (identity hits returned above), so the
+  // listeners are added exactly once per object, race-free. Best-effort: a
+  // throwing 'on' skips the listener; the registration itself stands.
+  v8::Local<v8::Value> on_v;
+  if (obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "on"))
+          .ToLocal(&on_v) &&
+      on_v->IsFunction()) {
+    auto subscribe = [&](const char* event, bool is_error) {
+      auto* nb = new GreenEmbRpcNotifyBinding();
+      nb->instance_id = id;
+      nb->ctor = ctor_s;
+      nb->is_error = is_error;
+      nb->affinity = opts.affinity;
+      v8::Local<v8::External> ext =
+          v8::External::New(emb, reinterpret_cast<void*>(nb));
+      v8::Local<v8::Function> wrapper =
+          v8::Function::New(ctx, GreenEmbRpcInstanceNotifyCb, ext)
+              .ToLocalChecked();
+      v8::TryCatch tc(emb);
+      v8::Local<v8::Value> argv[2] = {
+          v8::String::NewFromUtf8(emb, event, v8::NewStringType::kNormal)
+              .ToLocalChecked(),
+          wrapper};
+      v8::Local<v8::Value> sub_ret;
+      on_v.As<v8::Function>()->Call(ctx, obj, 2, argv).ToLocal(&sub_ret);
+      // A failed subscribe (empty sub_ret / caught throw) leaves the binding
+      // queued-but-unreachable: the notify simply never fires (best-effort,
+      // documented). The scoped TryCatch keeps a throwing 'on' from leaking
+      // a pending exception into the registration path.
+    };
+    subscribe("close", false);
+    if (opts.auto_error_listener) subscribe("error", true);
+  }
+  return id;
+}
+
+// --- emb-side event serialization (the wrapper's RPC serializer) ------------
+
+// Classify ONE event payload value on emb: a duck-live object (callable 'on'
+// -- every live Node object is event-emitting or stream-shaped with .on;
+// plain data objects are not, H17) -> register-or-find + {kind:'instance'}
+// marker (NEW registration carries names+ctor; an identity hit carries the
+// id only -- the worker-local cache already has the proxy). Functions and
+// plain values pass through to the clone path (an emb function is NOT
+// cloneable -> the whole serialization fails -> serialize_error, R8).
+static v8::Local<v8::Value> EmbRpcEmbSideClassifyArg(
+    v8::Isolate* emb, v8::Local<v8::Context> ctx, v8::Local<v8::Value> arg,
+    const GreenEmbRpcBodyCtx& affinity) {
+  if (!arg->IsObject() || arg->IsFunction()) return arg;
+  v8::Local<v8::Object> obj = arg.As<v8::Object>();
+  v8::Local<v8::Value> on_v;
+  if (!obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "on"))
+           .ToLocal(&on_v) ||
+      !on_v->IsFunction())
+    return arg;
+  // Duck-live: register-or-find (identity-stable). The affinity rides the
+  // registration so the auto notify listeners wake the right body.
+  std::vector<std::string> names;
+  std::string ctor;
+  bool registered_new = false;
+  const uint64_t id = EmbRpcRegisterObject(
+      emb, ctx, obj,
+      GreenEmbRpcRegisterOpts{false, affinity}, &names, &ctor,
+      &registered_new);
+  v8::Local<v8::Object> marker = v8::Object::New(emb);
+  marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "instance"));
+  marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
+              v8::Number::New(emb, static_cast<double>(id)));
+  if (registered_new) {
+    marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "ctor"),
+                v8::String::NewFromUtf8(emb, ctor.c_str(),
+                                        v8::NewStringType::kNormal)
+                    .ToLocalChecked());
+    v8::Local<v8::Array> names_arr = v8::Array::New(emb);
+    for (size_t i = 0; i < names.size(); i++)
+      names_arr->Set(ctx, static_cast<uint32_t>(i),
+                     v8::String::NewFromUtf8(
+                         emb, names[i].c_str(), v8::NewStringType::kNormal)
+                         .ToLocalChecked());
+    marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "names"), names_arr);
+  }
+  return marker;
+}
+
+// The handler wrapper (emb thread -- main loop or pump, both emb owners by
+// construction; also fires re-entrantly inside a service drain when an emb
+// method emits synchronously). Serializes the event args with the emb-side
+// RPC serializer and queues the work entry; a serialization failure becomes a
+// {kind:'serialize_error'} entry -- the worker delivers a synthetic Error to
+// the handler (never a silent drop, R8). The wrapper NEVER throws into emb
+// JS and takes NO lock that a service drain could hold across this frame
+// (object_mtx is one-way-ordered; the green-calls mutex is a leaf).
+static void GreenEmbRpcHandlerCb(const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* emb = args.GetIsolate();
+  v8::HandleScope hs(emb);
+  // The binding is the template's External DATA -- args[] holds the event's
+  // own arguments, never the payload pointer (same idiom as the instance
+  // trampoline).
+  if (!args.Data()->IsExternal()) {
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  GreenEmbRpcHandlerBinding* b = static_cast<GreenEmbRpcHandlerBinding*>(
+      v8::Local<v8::External>::Cast(args.Data())->Value());
+  if (b == nullptr) {
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  auto* w = new GreenEmbRpcCallWork();
+  w->kind = GreenEmbRpcCallWork::kHandler;
+  w->handler_id = b->handler_id;
+  w->affinity = b->affinity;
+  v8::Local<v8::Context> ctx = emb->GetCurrentContext();
+  if (ctx.IsEmpty() && !g_green_emb_ctx_p.IsEmpty())
+    ctx = v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
+  if (ctx.IsEmpty()) {
+    w->kind = GreenEmbRpcCallWork::kSerializeError;
+    w->error = "green object RPC: handler fired without an embedding context";
+    EmbRpcPublishGreenCall(w);
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  v8::Local<v8::Array> classified = v8::Array::New(emb);
+  for (int i = 0; i < args.Length(); i++)
+    classified->Set(ctx, static_cast<uint32_t>(i),
+                    EmbRpcEmbSideClassifyArg(emb, ctx, args[i], b->affinity));
+  GreenQueuedMessage qm;
+  std::string serr;
+  if (GreenSerializeValue(emb, ctx, classified, &qm, &serr)) {
+    w->wire.assign(reinterpret_cast<const char*>(qm.data.data()),
+                   qm.data.size());
+    w->sabs = std::move(qm.shared_array_buffers);
+  } else {
+    w->kind = GreenEmbRpcCallWork::kSerializeError;
+    w->error = "green object RPC: event payload is not cloneable (" +
+               (serr.empty() ? std::string("DataCloneError") : serr) + ")";
+  }
+  EmbRpcPublishGreenCall(w);
+  args.GetReturnValue().SetUndefined();
+}
+
+// --- service-side post-bind (after ConduitDeserializeMsg on emb ctx) --------
+
+// Walk a deserialized argv on emb and bind the RPC markers to real values:
+// {kind:'handler', id} -> an emb wrapper Function carrying ONLY the handler
+// id + the calling body's wake affinity (the heap binding is never freed --
+// H15/H16); {kind:'instance', id} -> the registry lookup -> the REAL emb
+// object (unknown id -> honest throw); plain values unchanged. Returns false
+// with *err set on an unknown instance id.
+static bool EmbRpcPostBindArgs(v8::Isolate* emb, v8::Local<v8::Context> ctx,
+                               v8::Local<v8::Array> argv,
+                               const GreenEmbRpcBodyCtx& affinity,
+                               std::string* err) {
+  for (uint32_t i = 0; i < argv->Length(); i++) {
+    v8::Local<v8::Value> v;
+    if (!argv->Get(ctx, i).ToLocal(&v)) continue;
+    if (!v->IsObject()) continue;
+    v8::Local<v8::Object> obj = v.As<v8::Object>();
+    v8::Local<v8::Value> kind_v;
+    if (!obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "kind"))
+             .ToLocal(&kind_v) ||
+        !kind_v->IsString())
+      continue;
+    v8::String::Utf8Value kind(emb, kind_v);
+    const std::string kind_s(*kind, kind.length());
+    if (kind_s == "handler") {
+      v8::Local<v8::Value> id_v;
+      if (!obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "id"))
+               .ToLocal(&id_v))
+        continue;
+      const uint64_t hid =
+          static_cast<uint64_t>(id_v->IntegerValue(ctx).ToChecked());
+      v8::Local<v8::Function> wrapper;
+      {
+        std::lock_guard<std::mutex> lk(g_emb_rpc_wrapper_mtx);
+        auto& wcache = EmbRpcHandlerWrapperCache();
+        auto wit = wcache.find(hid);
+        if (wit != wcache.end()) {
+          wrapper = v8::Local<v8::Function>::New(emb, wit->second);
+        } else {
+          auto* binding = new GreenEmbRpcHandlerBinding();
+          binding->handler_id = hid;
+          binding->affinity = affinity;
+          v8::Local<v8::External> ext =
+              v8::External::New(emb, reinterpret_cast<void*>(binding));
+          wrapper =
+              v8::Function::New(ctx, GreenEmbRpcHandlerCb, ext)
+                  .ToLocalChecked();
+          wcache.emplace(hid, v8::Global<v8::Function>(emb, wrapper));
+        }
+      }
+      argv->Set(ctx, i, wrapper);
+    } else if (kind_s == "instance") {
+      v8::Local<v8::Value> id_v;
+      if (!obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "id"))
+               .ToLocal(&id_v))
+        continue;
+      const uint64_t iid =
+          static_cast<uint64_t>(id_v->IntegerValue(ctx).ToChecked());
+      v8::Local<v8::Object> real;
+      {
+        std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+        auto it = EmbRpcObjectRegistry().find(iid);
+        if (it == EmbRpcObjectRegistry().end() || it->second->obj.IsEmpty()) {
+          *err = "green object RPC: instance " + std::to_string(iid) +
+                 " not found";
+          return false;
+        }
+        real = v8::Local<v8::Object>::New(emb, it->second->obj);
+      }
+      argv->Set(ctx, i, real);
+    }
+  }
+  return true;
+}
+
 // Describe one export value as a wire descriptor:
 //   {kind:'fn',   id}            -- a function: registered, called via RPC
 //   {kind:'value', v}            -- a cloneable graph: shipped inline
@@ -1743,6 +2504,71 @@ static void EmbRpcServiceRequire(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   req->ok = true;
 }
 
+// Batch 4 P1/P2: promise-result bridge (one-shot AND persist/conduit drive
+// topologies). The reaction is attached on emb AT SERVICE TIME (the fork's
+// single idiom) and the request is marked done IMMEDIATELY with the
+// promise-pending marker + bridge id -- the worker's cv.wait returns WITHOUT
+// the settle; the green promise it awaits is resolved later from the settled
+// queue. Batch 5a: factored out of EmbRpcServiceCall verbatim so the
+// kInstanceCall path reuses the identical machinery.
+static void EmbRpcAttachPromiseBridge(v8::Isolate* emb,
+                                      v8::Local<v8::Context> ctx,
+                                      GreenEmbRpcRequest* req,
+                                      v8::Local<v8::Value> result) {
+  // Affinity gate (Batch 4 P2): the bridge needs the calling body's pinned
+  // context -- one-shot needs gt+sched (the owning worker's wake target,
+  // valid under the g_async_drive_active contract); persist needs the set
+  // back-reference (its reaction wakes through the process-lifetime
+  // g_persist_wake_gt and never touches body data). NO context at all -- or
+  // a persist body whose set pin is missing -- gets the honest error,
+  // thrown via the service-side error path (req->ok=false -> the trampoline
+  // throws on green; NEVER GetReturnValue().Set(Exception::...) here --
+  // that returns instead of throwing, the Batch 3 lesson).
+  if (req->gt == nullptr || req->sched == nullptr ||
+      (req->is_persist && req->set == nullptr)) {
+    req->ok = false;
+    req->error = "green promise RPC: promise bridging requires a pinned "
+                 "drive body context";
+    return;
+  }
+  auto* slot = new EmbRpcPromiseSlot();
+  slot->id =
+      g_emb_rpc_next_bridge_id.fetch_add(1, std::memory_order_relaxed);
+  slot->is_persist = req->is_persist;
+  slot->gt = req->gt;
+  slot->sched = req->sched;
+  slot->settled.store(false, std::memory_order_relaxed);
+  slot->ok = false;
+  v8::Local<Promise> emb_p = v8::Local<Promise>::Cast(result);
+  v8::Local<v8::External> es = v8::External::New(emb, slot);
+  v8::Local<v8::Function> fulfill_fn =
+      v8::Function::New(ctx, FnEmbRpcPromiseSettle, es).ToLocalChecked();
+  v8::Local<v8::Function> reject_fn =
+      v8::Function::New(ctx, FnEmbRpcPromiseReject, es).ToLocalChecked();
+  v8::Local<Promise> attached;
+  if (!emb_p->Then(ctx, fulfill_fn, reject_fn).ToLocal(&attached)) {
+    // Honest failure beats both extremes: ToLocalChecked would FATAL the
+    // process on an empty MaybeLocal, and ignoring the failure would hang
+    // the body forever (no reaction -> no settle -> no wake). Free the
+    // slot (it can never settle now) and let the trampoline throw this on
+    // the body's green side via the existing round-trip-fail path.
+    delete slot;
+    req->ok = false;
+    req->error =
+        "green promise RPC: failed to attach the settle reaction";
+    return;
+  }
+  req->ok = true;
+  req->promise_pending = true;
+  req->bridge_id = slot->id;
+}
+
+// The calling body's wake affinity (for handler-wrapper bindings + instance
+// registration notifications), copied off the request.
+static GreenEmbRpcBodyCtx EmbRpcRequestAffinity(const GreenEmbRpcRequest* req) {
+  return GreenEmbRpcBodyCtx{req->gt, req->sched, req->is_persist, req->set};
+}
+
 static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
                               GreenEmbRpcRequest* req) {
   auto& reg = EmbRpcMethodRegistry();
@@ -1763,6 +2589,17 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
     return;
   }
   v8::Local<v8::Array> argv_arr = v8::Local<v8::Array>::Cast(argv_v);
+  // Batch 5a: post-bind the RPC markers (handler/instance) onto real emb
+  // values BEFORE the call -- {kind:'handler',id} -> the emb wrapper Function
+  // (the green fn fires later through the green-calls queue), {kind:'
+  // instance',id} -> the registry's REAL emb object.
+  std::string bind_err;
+  if (!EmbRpcPostBindArgs(emb, ctx, argv_arr, EmbRpcRequestAffinity(req),
+                          &bind_err)) {
+    req->ok = false;
+    req->error = bind_err;
+    return;
+  }
   if (!EmbRpcEnsureHelpers(emb, ctx)) {
     req->ok = false;
     req->error = "green require RPC: helper compilation failed";
@@ -1770,6 +2607,73 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   }
   v8::Local<v8::Function> fn = v8::Local<v8::Function>::Cast(
       v8::Local<v8::Value>::New(emb, it->second->fn));
+  bool call_ok = false;
+  std::string call_err;
+  v8::Local<v8::Value> result;
+  if (req->is_construct) {
+    // Batch 5a: construct dispatch -- the compiled Reflect.construct helper
+    // (a constructor IS a registered function; no new registry). The result
+    // is ALWAYS a live object -> register it and return the instance
+    // descriptor (never a value snapshot, §2.1/§2.3).
+    v8::Local<v8::Function> helper =
+        v8::Local<v8::Function>::New(emb, g_emb_rpc_construct_fn);
+    v8::Local<v8::Value> hargv[2] = {fn, argv_arr};
+    v8::Local<v8::Value> env_v;
+    if (!helper->Call(ctx, ctx->Global(), 2, hargv).ToLocal(&env_v)) {
+      req->ok = false;
+      req->error = "green require RPC: construct helper failed";
+      return;
+    }
+    if (!EmbRpcUnwrapEnvelope(emb, ctx, env_v, &call_ok, &call_err, &result) ||
+        !call_ok) {
+      req->ok = false;
+      req->error = "green require RPC: construct threw" +
+                   (call_err.empty() ? std::string(": <no message>")
+                                     : ": " + call_err);
+      return;
+    }
+    if (!result->IsObject()) {
+      req->ok = false;
+      req->error = "green require RPC: construct result is not an object";
+      return;
+    }
+    std::vector<std::string> names;
+    std::string ctor;
+    bool registered_new = false;
+    const uint64_t id = EmbRpcRegisterObject(
+        emb, ctx, result.As<v8::Object>(),
+        GreenEmbRpcRegisterOpts{false, EmbRpcRequestAffinity(req)}, &names,
+        &ctor, &registered_new);
+    v8::Local<v8::Object> desc = v8::Object::New(emb);
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "instance"));
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
+              v8::Number::New(emb, static_cast<double>(id)));
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "ctor"),
+              v8::String::NewFromUtf8(emb, ctor.c_str(),
+                                      v8::NewStringType::kNormal)
+                  .ToLocalChecked());
+    v8::Local<v8::Array> names_arr = v8::Array::New(emb);
+    for (size_t i = 0; i < names.size(); i++)
+      names_arr->Set(ctx, static_cast<uint32_t>(i),
+                     v8::String::NewFromUtf8(
+                         emb, names[i].c_str(), v8::NewStringType::kNormal)
+                         .ToLocalChecked());
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "names"), names_arr);
+    GreenQueuedMessage rqm;
+    std::string serr;
+    if (!GreenSerializeValue(emb, ctx, desc, &rqm, &serr)) {
+      req->ok = false;
+      req->error =
+          "green require RPC: instance descriptor serialization failed (" +
+          serr + ")";
+      return;
+    }
+    req->result_wire = std::move(rqm.data);
+    req->result_sabs = std::move(rqm.shared_array_buffers);
+    req->ok = true;
+    return;
+  }
   v8::Local<v8::Value> recv = v8::Undefined(emb);
   if (!it->second->recv.IsEmpty())
     recv = v8::Local<v8::Value>::New(emb, it->second->recv);
@@ -1782,9 +2686,6 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
     req->error = "green require RPC: invoke helper failed";
     return;
   }
-  bool call_ok = false;
-  std::string call_err;
-  v8::Local<v8::Value> result;
   if (!EmbRpcUnwrapEnvelope(emb, ctx, env_v, &call_ok, &call_err, &result) ||
       !call_ok) {
     req->ok = false;
@@ -1793,60 +2694,8 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
                                    : ": " + call_err);
     return;
   }
-  // Batch 4 P1/P2: promise-result bridge (one-shot AND persist/conduit drive
-  // topologies). The reaction is attached on emb AT SERVICE TIME (the fork's
-  // single idiom) and the request is marked done IMMEDIATELY with the
-  // promise-pending marker + bridge id -- the worker's cv.wait returns
-  // WITHOUT the settle; the green promise it awaits is resolved later from the
-  // settled queue. The sync wire path below stays byte-identical (promise
-  // results never reach it).
   if (result->IsPromise()) {
-    // Affinity gate (Batch 4 P2): the bridge needs the calling body's pinned
-    // context -- one-shot needs gt+sched (the owning worker's wake target,
-    // valid under the g_async_drive_active contract); persist needs the set
-    // back-reference (its reaction wakes through the process-lifetime
-    // g_persist_wake_gt and never touches body data). NO context at all -- or
-    // a persist body whose set pin is missing -- gets the honest error,
-    // thrown via the service-side error path (req->ok=false -> the trampoline
-    // throws on green; NEVER GetReturnValue().Set(Exception::...) here --
-    // that returns instead of throwing, the Batch 3 lesson).
-    if (req->gt == nullptr || req->sched == nullptr ||
-        (req->is_persist && req->set == nullptr)) {
-      req->ok = false;
-      req->error = "green promise RPC: promise bridging requires a pinned "
-                   "drive body context";
-      return;
-    }
-    auto* slot = new EmbRpcPromiseSlot();
-    slot->id =
-        g_emb_rpc_next_bridge_id.fetch_add(1, std::memory_order_relaxed);
-    slot->is_persist = req->is_persist;
-    slot->gt = req->gt;
-    slot->sched = req->sched;
-    slot->settled.store(false, std::memory_order_relaxed);
-    slot->ok = false;
-    v8::Local<Promise> emb_p = v8::Local<Promise>::Cast(result);
-    v8::Local<v8::External> es = v8::External::New(emb, slot);
-    v8::Local<v8::Function> fulfill_fn =
-        v8::Function::New(ctx, FnEmbRpcPromiseSettle, es).ToLocalChecked();
-    v8::Local<v8::Function> reject_fn =
-        v8::Function::New(ctx, FnEmbRpcPromiseReject, es).ToLocalChecked();
-    v8::Local<Promise> attached;
-    if (!emb_p->Then(ctx, fulfill_fn, reject_fn).ToLocal(&attached)) {
-      // Honest failure beats both extremes: ToLocalChecked would FATAL the
-      // process on an empty MaybeLocal, and ignoring the failure would hang
-      // the body forever (no reaction -> no settle -> no wake). Free the
-      // slot (it can never settle now) and let the trampoline throw this on
-      // the body's green side via the existing round-trip-fail path.
-      delete slot;
-      req->ok = false;
-      req->error =
-          "green promise RPC: failed to attach the settle reaction";
-      return;
-    }
-    req->ok = true;
-    req->promise_pending = true;
-    req->bridge_id = slot->id;
+    EmbRpcAttachPromiseBridge(emb, ctx, req, result);
     return;
   }
   GreenQueuedMessage rqm;
@@ -1854,6 +2703,123 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   if (!GreenSerializeValue(emb, ctx, result, &rqm, &serr)) {
     req->ok = false;
     req->error = "green require RPC: result is not cloneable (" + serr + ")";
+    return;
+  }
+  req->result_wire = std::move(rqm.data);
+  req->result_sabs = std::move(rqm.shared_array_buffers);
+  req->ok = true;
+}
+
+// Batch 5a: kInstanceCall service -- a green proxy method call. Registry
+// lookup -> obj->Get(name) -> honest throw when absent/not callable ->
+// envelope invoke via Reflect.apply(fn, obj, argv) (the invoke-helper idiom,
+// post-bound argv). Result re-classification (§3 B5a item 4): promise -> the
+// Batch-4 promise-bridge machinery; registry-known object -> {kind:'instance',
+// id} marker (id only -- the worker-local cache preserves identity); else the
+// value wire (today's path -- B5a item 11: plain method results keep the
+// value classify; .on duck-typing for PLAIN results is B5b).
+static void EmbRpcServiceInstanceCall(v8::Isolate* emb,
+                                      v8::Local<v8::Context> ctx,
+                                      GreenEmbRpcRequest* req) {
+  v8::Local<v8::Object> obj;
+  std::string ctor;
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+    auto it = EmbRpcObjectRegistry().find(req->instance_id);
+    if (it == EmbRpcObjectRegistry().end() || it->second->obj.IsEmpty()) {
+      req->ok = false;
+      req->error = "green object RPC: instance " +
+                   std::to_string(req->instance_id) + " not found";
+      return;
+    }
+    obj = v8::Local<v8::Object>::New(emb, it->second->obj);
+    ctor = it->second->ctor;
+  }
+  v8::Local<v8::String> name = v8::String::NewFromUtf8(
+      emb, req->method_name.c_str(), v8::NewStringType::kNormal,
+      static_cast<int>(req->method_name.size())).ToLocalChecked();
+  v8::Local<v8::Value> method_v;
+  if (!obj->Get(ctx, name).ToLocal(&method_v) || !method_v->IsFunction()) {
+    req->ok = false;
+    req->error = "green object RPC: instance " +
+                 std::to_string(req->instance_id) + " (" + ctor +
+                 ") has no callable method '" + req->method_name + "'";
+    return;
+  }
+  GreenQueuedMessage aqm;
+  aqm.data = std::move(req->args_wire);
+  aqm.shared_array_buffers = std::move(req->args_sabs);
+  v8::Local<v8::Value> argv_v;
+  if (!ConduitDeserializeMsg(emb, ctx, aqm, &argv_v) || !argv_v->IsArray()) {
+    req->ok = false;
+    req->error = "green object RPC: argument deserialization failed";
+    return;
+  }
+  v8::Local<v8::Array> argv_arr = v8::Local<v8::Array>::Cast(argv_v);
+  std::string bind_err;
+  if (!EmbRpcPostBindArgs(emb, ctx, argv_arr, EmbRpcRequestAffinity(req),
+                          &bind_err)) {
+    req->ok = false;
+    req->error = bind_err;
+    return;
+  }
+  if (!EmbRpcEnsureHelpers(emb, ctx)) {
+    req->ok = false;
+    req->error = "green object RPC: helper compilation failed";
+    return;
+  }
+  v8::Local<v8::Function> helper =
+      v8::Local<v8::Function>::New(emb, g_emb_rpc_invoke_fn);
+  v8::Local<v8::Value> hargv[3] = {method_v.As<v8::Function>(), obj, argv_arr};
+  v8::Local<v8::Value> env_v;
+  if (!helper->Call(ctx, ctx->Global(), 3, hargv).ToLocal(&env_v)) {
+    req->ok = false;
+    req->error = "green object RPC: invoke helper failed";
+    return;
+  }
+  bool call_ok = false;
+  std::string call_err;
+  v8::Local<v8::Value> result;
+  if (!EmbRpcUnwrapEnvelope(emb, ctx, env_v, &call_ok, &call_err, &result) ||
+      !call_ok) {
+    req->ok = false;
+    req->error = "green object RPC: method '" + req->method_name + "' threw" +
+                 (call_err.empty() ? std::string(": <no message>")
+                                   : ": " + call_err);
+    return;
+  }
+  if (result->IsPromise()) {
+    EmbRpcAttachPromiseBridge(emb, ctx, req, result);
+    return;
+  }
+  uint64_t known_id = 0;
+  if (result->IsObject() &&
+      EmbRpcFindRegisteredId(emb, result.As<v8::Object>(), &known_id)) {
+    // Registry-known object -> instance marker (id only).
+    v8::Local<v8::Object> desc = v8::Object::New(emb);
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "instance"));
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
+              v8::Number::New(emb, static_cast<double>(known_id)));
+    GreenQueuedMessage rqm;
+    std::string serr;
+    if (!GreenSerializeValue(emb, ctx, desc, &rqm, &serr)) {
+      req->ok = false;
+      req->error = "green object RPC: instance marker serialization failed (" +
+                   serr + ")";
+      return;
+    }
+    req->result_wire = std::move(rqm.data);
+    req->result_sabs = std::move(rqm.shared_array_buffers);
+    req->ok = true;
+    return;
+  }
+  GreenQueuedMessage rqm;
+  std::string serr;
+  if (!GreenSerializeValue(emb, ctx, result, &rqm, &serr)) {
+    req->ok = false;
+    req->error =
+        "green object RPC: result is not cloneable (" + serr + ")";
     return;
   }
   req->result_wire = std::move(rqm.data);
@@ -1888,6 +2854,8 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
     v8::Context::Scope cs(ctx);
     if (req->kind == GreenEmbRpcRequest::kRequire)
       EmbRpcServiceRequire(emb, ctx, req);
+    else if (req->kind == GreenEmbRpcRequest::kInstanceCall)
+      EmbRpcServiceInstanceCall(emb, ctx, req);
     else
       EmbRpcServiceCall(emb, ctx, req);
     {
@@ -1958,6 +2926,382 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   std::unique_lock<std::mutex> lk(req->mtx);
   req->cv.wait(lk, [req] { return req->done; });
   return req->ok;
+}
+
+// ============================================================================
+// Batch 5a: green instance proxies + the instance-call trampoline + the
+// handler-delivery core (both drain steps share it).
+// ============================================================================
+
+static void GreenEmbRpcInstanceCallTrampoline(
+    const FunctionCallbackInfo<Value>& args);
+
+// Build the green proxy for an instance (worker side, BuildWrapper idiom):
+// ObjectTemplate + 1 internal field (field[0] = the instance id in an
+// External -- no emb handle crosses), per-method FunctionTemplates wired as
+// plain function properties (the slot in an External indexes the worker-local
+// instance method table). The proxy is cached for identity (res===res within
+// one worker). Slots are process-monotonic and entries never freed until
+// worker teardown (bounded leak, R4).
+static v8::Local<v8::Object> EmbRpcBuildInstanceProxy(
+    v8::Isolate* green, v8::Local<v8::Context> gctx, uint64_t instance_id,
+    const std::vector<std::string>& names, const std::string& ctor) {
+  v8::Local<v8::ObjectTemplate> tpl = v8::ObjectTemplate::New(green);
+  tpl->SetInternalFieldCount(1);
+  v8::Local<v8::Object> proxy;
+  if (!tpl->NewInstance(gctx).ToLocal(&proxy)) return v8::Local<v8::Object>();
+  proxy->SetInternalField(
+      0, v8::External::New(
+             green, reinterpret_cast<void*>(static_cast<uintptr_t>(instance_id))));
+  for (const std::string& name : names) {
+    const uint64_t slot =
+        g_emb_rpc_next_instance_slot.fetch_add(1, std::memory_order_relaxed);
+    auto m = std::make_unique<GreenEmbRpcInstanceMethod>();
+    m->instance_id = instance_id;
+    m->name_p.Reset(
+        green,
+        v8::String::NewFromUtf8(green, name.c_str(),
+                                v8::NewStringType::kNormal)
+            .ToLocalChecked());
+    EmbRpcInstanceMethodTable().emplace(slot, std::move(m));
+    v8::Local<v8::External> ext = v8::External::New(
+        green, reinterpret_cast<void*>(static_cast<uintptr_t>(slot)));
+    v8::Local<v8::Function> fn =
+        v8::FunctionTemplate::New(green, GreenEmbRpcInstanceCallTrampoline, ext)
+            ->GetFunction(gctx)
+            .ToLocalChecked();
+    proxy->Set(gctx,
+               v8::String::NewFromUtf8(green, name.c_str(),
+                                       v8::NewStringType::kNormal)
+                   .ToLocalChecked(),
+               fn);
+  }
+  auto entry = std::make_unique<GreenEmbRpcInstanceCacheEntry>();
+  entry->proxy_p.Reset(green, proxy);
+  entry->ctor = ctor;
+  EmbRpcInstanceCache().emplace(instance_id, std::move(entry));
+  return proxy;
+}
+
+// Resolve one deserialized RPC value on the green side: an {kind:'instance'}
+// marker becomes the worker-local cached proxy (identity preserved; the FIRST
+// delivery for an id carries names+ctor and builds the proxy, later id-only
+// markers hit the cache); an {kind:'handler'} marker is an honest error
+// (green fns inside event payloads are out of scope v1); any other value
+// passes through unchanged. EMPTY Local on an honest failure (*err carries
+// the message).
+static v8::Local<v8::Value> EmbRpcResolveInstanceMarker(
+    v8::Isolate* green, v8::Local<v8::Context> gctx, v8::Local<v8::Value> v,
+    std::string* err) {
+  if (v.IsEmpty() || !v->IsObject()) return v;
+  v8::Local<v8::Object> obj = v.As<v8::Object>();
+  v8::Local<v8::Value> kind_v;
+  if (!obj->Get(gctx, v8::String::NewFromUtf8Literal(green, "kind"))
+           .ToLocal(&kind_v) ||
+      !kind_v->IsString())
+    return v;
+  v8::String::Utf8Value kind(green, kind_v);
+  const std::string kind_s(*kind, kind.length());
+  if (kind_s == "instance") {
+    v8::Local<v8::Value> id_v;
+    if (!obj->Get(gctx, v8::String::NewFromUtf8Literal(green, "id"))
+             .ToLocal(&id_v)) {
+      *err = "green object RPC: instance marker without id";
+      return v8::Local<v8::Value>();
+    }
+    const uint64_t id =
+        static_cast<uint64_t>(id_v->IntegerValue(gctx).ToChecked());
+    auto& cache = EmbRpcInstanceCache();
+    auto it = cache.find(id);
+    if (it != cache.end())
+      return v8::Local<v8::Object>::New(green, it->second->proxy_p);
+    // First delivery for this id: the marker MUST carry the method surface
+    // (construct results + emb-side registrations always do). An id-only
+    // marker for an unseen id is a protocol violation (cross-worker identity
+    // is unsupported, R5) -> honest error, never a silent empty proxy.
+    v8::Local<v8::Value> names_v;
+    if (!obj->Get(gctx, v8::String::NewFromUtf8Literal(green, "names"))
+             .ToLocal(&names_v) ||
+        !names_v->IsArray()) {
+      *err = "green object RPC: instance " + std::to_string(id) +
+             " marker without a method surface (cross-worker proxy identity "
+             "is unsupported)";
+      return v8::Local<v8::Value>();
+    }
+    v8::Local<v8::Array> names_arr = v8::Local<v8::Array>::Cast(names_v);
+    std::vector<std::string> names;
+    names.reserve(names_arr->Length());
+    for (uint32_t i = 0; i < names_arr->Length(); i++) {
+      v8::Local<v8::Value> n;
+      if (!names_arr->Get(gctx, i).ToLocal(&n) || !n->IsString()) continue;
+      v8::String::Utf8Value u(green, n);
+      if (*u != nullptr)
+        names.emplace_back(*u, static_cast<size_t>(u.length()));
+    }
+    std::string ctor;
+    v8::Local<v8::Value> ctor_v;
+    if (obj->Get(gctx, v8::String::NewFromUtf8Literal(green, "ctor"))
+             .ToLocal(&ctor_v) &&
+        ctor_v->IsString()) {
+      v8::String::Utf8Value u(green, ctor_v);
+      if (*u != nullptr) ctor.assign(*u, static_cast<size_t>(u.length()));
+    }
+    return EmbRpcBuildInstanceProxy(green, gctx, id, names, ctor);
+  }
+  if (kind_s == "handler") {
+    *err = "green object RPC: green functions inside event payloads are not "
+           "supported (v1)";
+    return v8::Local<v8::Value>();
+  }
+  return v;
+}
+
+// Deserialize an RPC result wire on the green side and resolve a top-level
+// instance marker (construct results / registry-known instance results).
+// Returns EMPTY on a deserialization or marker-resolution failure.
+static v8::Local<v8::Value> EmbRpcDeserializeResult(
+    v8::Isolate* green, v8::Local<v8::Context> gctx,
+    std::vector<uint8_t>& wire,
+    std::vector<std::shared_ptr<v8::BackingStore>>& sabs, std::string* err) {
+  GreenQueuedMessage rqm;
+  rqm.data = std::move(wire);
+  rqm.shared_array_buffers = std::move(sabs);
+  v8::Local<v8::Value> result;
+  if (!ConduitDeserializeMsg(green, gctx, rqm, &result)) {
+    *err = "result deserialization failed";
+    return v8::Local<v8::Value>();
+  }
+  v8::Local<v8::Value> resolved =
+      EmbRpcResolveInstanceMarker(green, gctx, result, err);
+  return resolved;
+}
+
+// The instance-call trampoline (green proxy method call): decode the slot ->
+// inert check -> serialize args with the handler-aware RPC serializer ->
+// kInstanceCall round-trip -> promise-pending bridge machinery (the call
+// trampoline's Batch-4 branch, verbatim shape) -> deserialize + marker
+// resolution. The proxy's only heap payload is the slot integer in an
+// External -- no emb handle crosses the boundary.
+static void GreenEmbRpcInstanceCallTrampoline(
+    const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> gctx = green->GetCurrentContext();
+  // Same guards as the call trampoline (hazard-5 + prime).
+  if (!g_emb_rpc_service_active.load(std::memory_order_acquire) ||
+      g_green_no_rpc_servicer_thread) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green object RPC: no embedding service thread (instance proxy used "
+        "outside an async drive)",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  if (g_emb_rpc_on_main_thread) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green object RPC: instance call during prime -- body must await "
+        "first",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  // The slot payload is the template's External DATA -- argv holds the
+  // method's JS arguments (args[0] is NOT the payload). The call trampoline
+  // decodes Data the same way; the mtable lookup below is the dead-slot
+  // guard.
+  void* d = v8::External::Cast(*args.Data())->Value();
+  const uint64_t slot = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d));
+  auto& mtable = EmbRpcInstanceMethodTable();
+  auto mit = mtable.find(slot);
+  if (mit == mtable.end()) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "green object RPC: unknown instance method slot",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  const uint64_t instance_id = mit->second->instance_id;
+  // Inert-ification (item 10): a closed/errored instance rejects further
+  // calls with the honest "is closed" error (the "not bound to an endpoint"
+  // string class).
+  {
+    auto& cache = EmbRpcInstanceCache();
+    auto cit = cache.find(instance_id);
+    if (cit != cache.end() && cit->second->inert) {
+      std::string msg = "green proxy instance " + std::to_string(instance_id) +
+                        " (" + (cit->second->ctor.empty() ? "unknown"
+                                                          : cit->second->ctor) +
+                        ") is closed";
+      green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+          green, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+      args.GetReturnValue().SetUndefined();
+      return;
+    }
+  }
+  v8::Local<v8::String> name_s =
+      v8::Local<v8::String>::New(green, mit->second->name_p);
+  std::string method_name;
+  {
+    v8::String::Utf8Value u(green, name_s);
+    if (*u != nullptr) method_name.assign(*u, static_cast<size_t>(u.length()));
+  }
+
+  v8::Local<v8::Array> argv_arr = v8::Array::New(green);
+  for (int i = 0; i < args.Length(); i++)
+    argv_arr->Set(gctx, static_cast<uint32_t>(i),
+                  args[static_cast<size_t>(i)]);
+  auto* req = new GreenEmbRpcRequest();
+  req->kind = GreenEmbRpcRequest::kInstanceCall;
+  req->instance_id = instance_id;
+  req->method_name = method_name;
+  GreenQueuedMessage qm;
+  std::string serr;
+  if (!EmbRpcSerializeRpcArgs(green, gctx, argv_arr, &qm, &serr)) {
+    delete req;
+    std::string msg =
+        "green object RPC: arguments are not cloneable (" + serr + ")";
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  req->args_wire = std::move(qm.data);
+  req->args_sabs = std::move(qm.shared_array_buffers);
+  if (!EmbRpcRoundTrip(req)) {
+    std::string err = req->error;
+    delete req;
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  // Promise-pending round-trip: the call trampoline's Batch-4 branch,
+  // verbatim shape (green resolver on the body ctx + worker-local bridge
+  // table entry + pending_bridges / persist counters + settle-capture list).
+  if (req->promise_pending) {
+    const uint64_t bridge_id = req->bridge_id;
+    GreenResumeSet* owner_set = req->set;
+    delete req;
+    v8::Local<v8::Promise::Resolver> gp_res;
+    if (!v8::Promise::Resolver::New(gctx).ToLocal(&gp_res)) {
+      green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+          green, "green promise RPC: cannot create green promise resolver",
+          v8::NewStringType::kNormal).ToLocalChecked()));
+      args.GetReturnValue().SetUndefined();
+      return;
+    }
+    v8::Local<v8::Promise> gp = gp_res->GetPromise();
+    auto entry = std::make_unique<GreenEmbRpcBridgeEntry>();
+    entry->resolver_p.Reset(green, gp_res);
+    entry->ctx_p.Reset(green, gctx);
+    entry->iso = green;
+    entry->owner_set = owner_set;
+    EmbRpcBridgeTable().emplace(bridge_id, std::move(entry));
+    if (g_green_driving_body != nullptr)
+      g_green_driving_body->pending_bridges.fetch_add(
+          1, std::memory_order_release);
+    if (owner_set != nullptr) {
+      g_emb_rpc_persist_bridges.fetch_add(1, std::memory_order_release);
+      if (g_green_driving_body != nullptr)
+        g_green_driving_body->bridge_ids.push_back(bridge_id);
+    }
+    args.GetReturnValue().Set(gp);
+    return;
+  }
+  std::string derr;
+  v8::Local<v8::Value> result = EmbRpcDeserializeResult(
+      green, gctx, req->result_wire, req->result_sabs, &derr);
+  delete req;
+  if (result.IsEmpty()) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, ("green object RPC: " + derr).c_str(),
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  args.GetReturnValue().Set(result);
+}
+
+// Handler-delivery core (both green-calls drain steps): invoke the registered
+// green handler with a work entry's payload. kSerializeError (or a marker /
+// deserialization failure) delivers a synthetic Error to the handler (R8 --
+// never a silent drop). A throwing handler is reported on stderr and the
+// worker continues (fire-and-forget v1; a handler that must affect control
+// flow returns a Promise -- its reactions run at the drain's checkpoint).
+// Runs on the OWNING drive worker with the entry's body isolate reachable;
+// the extra-isolate-scope idiom covers a body on another green isolate.
+static void EmbRpcInvokeHandlerWork(GreenEmbRpcCallWork* w,
+                                    GreenEmbRpcHandlerEntry* entry) {
+  // Stamp the entry's wake affinity for the invocation window: a handler that
+  // issues its own RPC round-trip (the call trampoline inside the callback)
+  // must carry the OWNING body's identity, not the iterating body's. Restored
+  // at every exit.
+  const GreenEmbRpcBodyCtx prior_body_ctx = g_emb_rpc_body_ctx;
+  g_emb_rpc_body_ctx = w->affinity;
+  v8::Isolate* iso = entry->iso;
+  v8::Local<v8::Context> rctx = v8::Local<v8::Context>::New(iso, entry->ctx_p);
+  v8::Context::Scope cs(rctx);
+  v8::Local<v8::Function> fn = v8::Local<v8::Function>::New(iso, entry->fn_p);
+  auto make_error = [&](const std::string& msg) {
+    return v8::Exception::Error(
+        v8::String::NewFromUtf8(iso, msg.c_str(), v8::NewStringType::kNormal)
+            .ToLocalChecked());
+  };
+  std::vector<v8::Local<v8::Value>> argv;
+  if (w->kind == GreenEmbRpcCallWork::kSerializeError) {
+    argv.push_back(make_error(w->error.empty()
+                                  ? "green object RPC: event payload is not "
+                                    "cloneable"
+                                  : w->error));
+  } else {
+    GreenQueuedMessage qm;
+    qm.data.assign(w->wire.begin(), w->wire.end());
+    qm.shared_array_buffers = std::move(w->sabs);
+    v8::Local<v8::Value> argv_v;
+    if (!ConduitDeserializeMsg(iso, rctx, qm, &argv_v) || !argv_v->IsArray()) {
+      argv.push_back(make_error(
+          "green object RPC: handler args deserialization failed"));
+    } else {
+      v8::Local<v8::Array> arr = v8::Local<v8::Array>::Cast(argv_v);
+      bool bad = false;
+      for (uint32_t i = 0; i < arr->Length() && !bad; i++) {
+        v8::Local<v8::Value> a;
+        if (!arr->Get(rctx, i).ToLocal(&a)) a = v8::Undefined(iso);
+        std::string merr;
+        v8::Local<v8::Value> resolved =
+            EmbRpcResolveInstanceMarker(iso, rctx, a, &merr);
+        if (resolved.IsEmpty()) {
+          argv.push_back(make_error(merr));
+          bad = true;
+          break;
+        }
+        argv.push_back(resolved);
+      }
+      if (!bad) {
+        v8::TryCatch tc(iso);
+        fn->Call(rctx, rctx->Global(), static_cast<int>(argv.size()),
+                 argv.data());
+        if (tc.HasCaught()) {
+          v8::String::Utf8Value m(iso, tc.Exception());
+          fprintf(stderr, "green object RPC: handler threw: %s\n",
+                  (*m != nullptr) ? *m : "<no message>");
+        }
+        g_emb_rpc_body_ctx = prior_body_ctx;
+        return;
+      }
+    }
+  }
+  // Error-delivery path (serialize_error / marker failure).
+  v8::TryCatch tc(iso);
+  fn->Call(rctx, rctx->Global(), static_cast<int>(argv.size()), argv.data());
+  if (tc.HasCaught()) {
+    v8::String::Utf8Value m(iso, tc.Exception());
+    fprintf(stderr, "green object RPC: handler threw (error delivery): %s\n",
+            (*m != nullptr) ? *m : "<no message>");
+  }
+  g_emb_rpc_body_ctx = prior_body_ctx;
 }
 
 // ============================================================================
@@ -2116,14 +3460,11 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
     args.GetReturnValue().SetUndefined();
     return;
   }
-  if (args.IsConstructCall()) {
-    green->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(
-        green, "green require RPC (v1): `new` on a bridged export is not "
-               "supported",
-        v8::NewStringType::kNormal).ToLocalChecked()));
-    args.GetReturnValue().SetUndefined();
-    return;
-  }
+  // Batch 5a: `new` on a bridged export IS the construct dispatch -- a
+  // constructor is a registered function (kCall + is_construct); the service
+  // side runs the Reflect.construct helper and the result always registers
+  // as a live instance (§2.1). Non-class targets throw naturally inside the
+  // helper -> the honest error envelope ("... is not a constructor").
   void* d = v8::External::Cast(*args.Data())->Value();
   const uint32_t method_id =
       static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d));
@@ -2135,9 +3476,14 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   auto* req = new GreenEmbRpcRequest();
   req->kind = GreenEmbRpcRequest::kCall;
   req->method_id = method_id;
+  req->is_construct = args.IsConstructCall();
   GreenQueuedMessage qm;
   std::string serr;
-  if (!GreenSerializeValue(green, gctx, argv_arr, &qm, &serr)) {
+  // Batch 5a: the handler-aware RPC serializer -- green JSFunction args take
+  // the {kind:'handler'} marker path, green instance proxies the
+  // {kind:'instance'} marker path, everything else keeps today's clone path
+  // (uncloneable non-functions keep the honest throw -- H14).
+  if (!EmbRpcSerializeRpcArgs(green, gctx, argv_arr, &qm, &serr)) {
     delete req;
     std::string msg =
         "green require RPC: arguments are not cloneable (" + serr + ")";
@@ -2208,14 +3554,16 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
     args.GetReturnValue().Set(gp);
     return;
   }
-  GreenQueuedMessage rqm;
-  rqm.data = std::move(req->result_wire);
-  rqm.shared_array_buffers = std::move(req->result_sabs);
+  // Batch 5a: deserialize + resolve a top-level instance marker (construct
+  // results arrive as {kind:'instance', id, ctor, names}; plain results pass
+  // through unchanged).
+  std::string derr;
+  v8::Local<v8::Value> result = EmbRpcDeserializeResult(
+      green, gctx, req->result_wire, req->result_sabs, &derr);
   delete req;
-  v8::Local<v8::Value> result;
-  if (!ConduitDeserializeMsg(green, gctx, rqm, &result)) {
+  if (result.IsEmpty()) {
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
-        green, "green require RPC: result deserialization failed",
+        green, ("green require RPC: " + derr).c_str(),
         v8::NewStringType::kNormal).ToLocalChecked()));
     args.GetReturnValue().SetUndefined();
     return;
@@ -4270,6 +5618,89 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           }
         }
 
+        // Batch 5a: drain the green-calls queue (emb -> green event
+        // marshaling). The handler wrapper (an emb-owner thread -- the pump
+        // during a one-shot drive) serialized the event args on emb, queued
+        // the work entry under the leaf lock and Reactivated the owner gt.
+        // Same pop-into-local / deliver-outside-the-leaf discipline as the
+        // settled-bridge drain above. Delivery is worker-local: a persist
+        // entry is requeued for the persistent worker, and an entry whose
+        // owner gt is NOT one of MY bodies is requeued at the front for its
+        // owner (the wake targets ONE gt, but any worker of the partition may
+        // pop first -- bounded churn, the P1 requeue rule; the RunTasks-level
+        // drive-end drain frees whatever the drive ends with queued).
+        {
+          std::vector<GreenEmbRpcCallWork*> local;
+          {
+            std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+            while (!g_emb_rpc_green_calls.empty()) {
+              local.push_back(g_emb_rpc_green_calls.front());
+              g_emb_rpc_green_calls.pop_front();
+              g_emb_green_calls_len.fetch_sub(1, std::memory_order_release);
+            }
+          }
+          for (GreenEmbRpcCallWork* w : local) {
+            if (w->affinity.is_persist) {
+              std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+              g_emb_rpc_green_calls.push_front(w);
+              g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
+              continue;
+            }
+            GreenCallData* owner = nullptr;
+            for (GreenCallData* bd : bodies)
+              if (bd->gt == w->affinity.gt) {
+                owner = bd;
+                break;
+              }
+            if (owner == nullptr) {
+              std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+              g_emb_rpc_green_calls.push_front(w);
+              g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
+              continue;
+            }
+            if (w->kind == GreenEmbRpcCallWork::kHandler ||
+                w->kind == GreenEmbRpcCallWork::kSerializeError) {
+              auto& htable = EmbRpcHandlerTable();
+              auto hit = htable.find(w->handler_id);
+              if (hit == htable.end()) {
+                // Dead-id drop: the owner body settled and its settle drop
+                // already removed the entry AND decremented
+                // pending_green_calls -- no counter move here. Safe by design
+                // (H15): the emb wrapper outliving a handler is a void free.
+                delete w;
+                continue;
+              }
+              // Invoke in the handler's OWN body ctx (its promise reactions
+              // run at the PerformCheckpoint below). Pin g_green_driving_body
+              // to the OWNER body for the window: a handler that registers
+              // another handler or bridges a Promise attributes to the body
+              // that owns it, not the iterating one.
+              v8::Isolate* eiso = hit->second->iso;
+              auto deliver = [&]() {
+                GreenCallData* const prior_drv = g_green_driving_body;
+                g_green_driving_body = owner;
+                EmbRpcInvokeHandlerWork(w, hit->second.get());
+                g_green_driving_body = prior_drv;
+              };
+              if (eiso != iso) {
+                v8::Isolate::Scope extra_iso(eiso);
+                v8::HandleScope extra_hs(eiso);
+                deliver();
+              } else {
+                deliver();
+              }
+            } else {
+              // kInstanceClosed / kInstanceError: mark the worker-local cache
+              // entry inert (subsequent proxy method calls throw the honest
+              // "is closed" error). An unseen id is a no-op.
+              auto& cache = EmbRpcInstanceCache();
+              auto cit = cache.find(w->instance_id);
+              if (cit != cache.end()) cit->second->inert = true;
+            }
+            delete w;
+            progressed = true;
+          }
+        }
 
         // Resume continuations now enqueued in THIS body's own queue and run
         // them under the SAME lock. The microtask execution (PerformCheckpoint)
@@ -4297,8 +5728,32 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         if (!d->async_settled && !d->async_promise_p.IsEmpty()) {
           v8::Local<v8::Promise> p =
               v8::Local<v8::Promise>::New(iso, d->async_promise_p);
-          if (p->State() != v8::Promise::PromiseState::kPending)
+          if (p->State() != v8::Promise::PromiseState::kPending) {
             d->async_settled = true;
+            // Batch 5a settle drop: the body settled -- it can never observe a
+            // handler invocation. Drop its handler registrations NOW (the
+            // one-shot mirror of the persist settle-capture drop): a queued
+            // green-calls entry for a dropped id is a dead-id drop at the next
+            // drain (or the RunTasks-level drive-end free). Each drop is the
+            // handler's terminal event -> decrement pending_green_calls exactly
+            // once (the park predicate's lock-free proxy). Resetting the
+            // green Persistents needs no extra scope (the worker's isolate/
+            // handle scopes are still live here).
+            if (!d->green_call_handler_ids.empty()) {
+              auto& htable = EmbRpcHandlerTable();
+              for (uint64_t hid : d->green_call_handler_ids) {
+                auto it = htable.find(hid);
+                if (it != htable.end()) {
+                  it->second->fn_p.Reset();
+                  it->second->ctx_p.Reset();
+                  htable.erase(it);
+                  d->pending_green_calls.fetch_sub(
+                      1, std::memory_order_release);
+                }
+              }
+              d->green_call_handler_ids.clear();
+            }
+          }
         }
         if (d->async_settled) progressed = true;
       }
@@ -4323,9 +5778,12 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           // genuinely starved body keeps the idle counter spinning to the safety
           // bound instead of parking on a CV that never fires. A body with an
           // outstanding promise bridge CAN be reactivated (the settle reaction
-          // Reactivates its gt), so it joins the blockable set.
+          // Reactivates its gt), so it joins the blockable set. Batch 5a: a
+          // body with outstanding handler registrations can also be
+          // reactivated (the green-calls wake Reactivates the owner gt).
           if (d->pending_reads.empty() && d->pending_emb.empty() &&
-              d->pending_bridges.load(std::memory_order_acquire) == 0) {
+              d->pending_bridges.load(std::memory_order_acquire) == 0 &&
+              d->pending_green_calls.load(std::memory_order_acquire) == 0) {
             any_starved = true;
             continue;
           }
@@ -4364,6 +5822,18 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                 if (bd->pending_bridges.load(std::memory_order_acquire) > 0)
                   return true;
             }
+            // Batch 5a: a green-calls work entry may be queued for one of THIS
+            // worker's bodies (the handler wrapper Reactivated the owner gt,
+            // but the queued entry is the lock-free proxy: a body with
+            // outstanding handler registrations wakes on ANY queued entry,
+            // delivers its own, and requeues the rest for their owners --
+            // bounded churn, the P1 requeue rule). Atomics-only under
+            // react_mutex_, like every other clause here.
+            if (g_emb_green_calls_len.load(std::memory_order_acquire) > 0) {
+              for (GreenCallData* bd : bodies)
+                if (bd->pending_green_calls.load(std::memory_order_acquire) > 0)
+                  return true;
+            }
           }
           return false;
         };
@@ -4389,6 +5859,25 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         kv.second->ctx_p.Reset();
       }
       table.clear();
+      // Batch 5a: the same teardown for the B5a worker-local tables -- every
+      // green-heap Persistent they root dies HERE (on the owning worker, inside
+      // the still-live isolate/handle scopes). Queued one-shot green-call
+      // entries are freed by the RunTasks-level drive-end drain after
+      // g_async_drive_active flips false; handler ids and instance ids are DEAD
+      // after this teardown, so a late green-calls entry is a dead-id drop and
+      // a stale proxy method slot finds no entry (honest throw).
+      auto& htable = EmbRpcHandlerTable();
+      for (auto& kv : htable) {
+        kv.second->fn_p.Reset();
+        kv.second->ctx_p.Reset();
+      }
+      htable.clear();
+      auto& icache = EmbRpcInstanceCache();
+      for (auto& kv : icache) kv.second->proxy_p.Reset();
+      icache.clear();
+      auto& mtable = EmbRpcInstanceMethodTable();
+      for (auto& kv : mtable) kv.second->name_p.Reset();
+      mtable.clear();
     }
     return drive_ok;
   };
@@ -5314,6 +6803,28 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       g_emb_rpc_settled_len.store(
           g_emb_rpc_settled_queue.size(), std::memory_order_release);
     }
+    // Batch 5a: free every remaining ONE-SHOT green-calls entry (drive end:
+    // the worker-local handler tables are torn down, so every queued one-shot
+    // handler id is dead -- a late emit that raced the drive end queued itself
+    // just before the flag flip and is freed here; one-shot emissions from
+    // here on take EmbRpcPublishGreenCall's stale path and free themselves).
+    // PERSIST entries STAY -- the persistent worker owns them (its pass drain
+    // delivers live ids; its worker-loop reclaim sweep frees dead ones). The
+    // leaf lock is held only across plain deletes.
+    {
+      std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+      auto it = g_emb_rpc_green_calls.begin();
+      while (it != g_emb_rpc_green_calls.end()) {
+        if ((*it)->affinity.is_persist) {
+          ++it;
+          continue;
+        }
+        delete *it;
+        it = g_emb_rpc_green_calls.erase(it);
+      }
+      g_emb_green_calls_len.store(
+          g_emb_rpc_green_calls.size(), std::memory_order_release);
+    }
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
   }
 
@@ -6085,6 +7596,93 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         }
       }
 
+      // Batch 5a: drain the green-calls queue (the persist mirror of the
+      // one-shot drain step; §2.5 fixed order: reads -> inbound -> bridges ->
+      // in_msgs -> GREEN_CALLS -> outbound -> checkpoint). This ONE worker
+      // drives every persist body, so every live persist handler id is in
+      // THIS worker's table; a one-shot entry (!is_persist) is requeued for
+      // its owner, and a dead persist entry -- whose handler the settle-
+      // capture or set-close drop already removed -- is freed here. Every
+      // terminal event of a persist-affinity entry (delivery OR dead-id free)
+      // decrements g_emb_rpc_persist_green_calls exactly once -- the pass
+      // drain and the worker-loop reclaim sweep are the only two freeing
+      // sites for persist entries, and each deletes its entry exactly once.
+      // Leaf-lock pop, all V8 work outside it: the pass holds the mutator
+      // lock and nothing ever takes the mutator lock under the leaf (the
+      // mutator->green-calls order stays acyclic).
+      {
+        std::vector<GreenEmbRpcCallWork*> local;
+        {
+          std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+          while (!g_emb_rpc_green_calls.empty()) {
+            local.push_back(g_emb_rpc_green_calls.front());
+            g_emb_rpc_green_calls.pop_front();
+            g_emb_green_calls_len.fetch_sub(1, std::memory_order_release);
+          }
+        }
+        for (GreenEmbRpcCallWork* w : local) {
+          if (!w->affinity.is_persist) {
+            // One-shot entry: requeue at the front for its owner.
+            std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+            g_emb_rpc_green_calls.push_front(w);
+            g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
+            continue;
+          }
+          if (w->kind == GreenEmbRpcCallWork::kHandler ||
+              w->kind == GreenEmbRpcCallWork::kSerializeError) {
+            auto& htable = EmbRpcHandlerTable();
+            auto hit = htable.find(w->handler_id);
+            if (hit == htable.end()) {
+              // Dead persist handler (settle-capture / set-close drop already
+              // removed it): free. No body counter move -- pending_green_calls
+              // is the settle drop's to decrement.
+              g_emb_rpc_persist_green_calls.fetch_sub(
+                  1, std::memory_order_release);
+              delete w;
+              continue;
+            }
+            // Pin g_green_driving_body to the OWNER body for the invocation
+            // window (a handler that registers another handler or bridges a
+            // Promise attributes to the body that owns it). The owner is in
+            // rs->parked while its handler entry is live (the settle-capture
+            // drop removed the entry at settle); a missing owner still
+            // delivers -- the entry's own ctx rides the handler entry.
+            GreenCallData* owner = nullptr;
+            for (GreenCallData* bd : rs->parked)
+              if (bd->gt == w->affinity.gt) {
+                owner = bd;
+                break;
+              }
+            v8::Isolate* eiso = hit->second->iso;
+            auto deliver = [&]() {
+              GreenCallData* const prior_drv = g_green_driving_body;
+              if (owner != nullptr) g_green_driving_body = owner;
+              EmbRpcInvokeHandlerWork(w, hit->second.get());
+              g_green_driving_body = prior_drv;
+            };
+            if (eiso != iso) {
+              v8::Isolate::Scope extra_iso(eiso);
+              v8::HandleScope extra_hs(eiso);
+              deliver();
+            } else {
+              deliver();
+            }
+          } else {
+            // kInstanceClosed / kInstanceError: inert-ify the worker-local
+            // cache entry (subsequent proxy method calls throw the honest
+            // "is closed" error). An unseen id is a no-op.
+            auto& cache = EmbRpcInstanceCache();
+            auto cit = cache.find(w->instance_id);
+            if (cit != cache.end()) cit->second->inert = true;
+          }
+          // Terminal event of the queued entry: exactly-once counter down.
+          g_emb_rpc_persist_green_calls.fetch_sub(
+              1, std::memory_order_release);
+          delete w;
+          progressed = true;
+        }
+      }
+
       // Advance the body: run queued continuations. It may await again (-> parked)
       // or settle (its settle reaction captures settle_value_p here).
       // Phase 4 outbound backpressure: resolve the conn.write()s the driving body
@@ -6202,6 +7800,28 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
             }
           }
           d->bridge_ids.clear();
+        }
+        // Batch 5a: drop this body's undelivered handler registrations (the
+        // settle-capture mirror of bridge_ids above). A settled body can
+        // never observe a handler invocation; queued green-calls entries for
+        // the dropped ids are dead-id drops at the pass drain / worker-loop
+        // sweep (which free the work entry and move g_emb_rpc_persist_green_calls
+        // THERE -- that counter counts QUEUED entries, not registrations).
+        // Each drop is the handler's terminal event -> decrement the body's
+        // pending_green_calls exactly once.
+        if (!d->green_call_handler_ids.empty()) {
+          auto& htable = EmbRpcHandlerTable();
+          for (uint64_t hid : d->green_call_handler_ids) {
+            auto it = htable.find(hid);
+            if (it != htable.end()) {
+              it->second->fn_p.Reset();
+              it->second->ctx_p.Reset();
+              htable.erase(it);
+              d->pending_green_calls.fetch_sub(
+                  1, std::memory_order_release);
+            }
+          }
+          d->green_call_handler_ids.clear();
         }
         // Bridged emb-Promise reactions (pending_emb): v1 LEAKS them by design
         // (the same re.release() convention PersistFreeBody used). Draining one
@@ -6323,6 +7943,24 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         }
       }
     }
+    // Batch 5a set-close handler drop (belt-and-suspenders mirror of the
+    // bridge sweep above): the settle-capture drop already removed EVERY
+    // handler of every settled body of this set -- normally a no-op. It
+    // guarantees no handler table entry outlives its set on this worker: a
+    // late green-calls entry then finds no id and is a dead-id drop at the
+    // pass drain / worker-loop sweep.
+    {
+      auto& htable = EmbRpcHandlerTable();
+      for (auto it = htable.begin(); it != htable.end();) {
+        if (it->second->affinity.set == rs) {
+          it->second->fn_p.Reset();
+          it->second->ctx_p.Reset();
+          it = htable.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
     rs->all_done.store(true, std::memory_order_release);
     uv_async_send(&rs->settle);
   }
@@ -6438,6 +8076,11 @@ static void PersistentDriveWorkerMain() {
     // close). Runs even when no set is live, so a stranded slot can never
     // outlive the last set (no leak per settle).
     EmbRpcReclaimDeadPersistSlots();
+    // Batch 5a: reclaim dead persist green-call entries (queued entries whose
+    // handler the settle-capture / set-close drop already removed; instance
+    // notifications are dead when no persistent set is live). Same
+    // runs-even-when-no-set discipline as the bridge sweep above.
+    EmbRpcReclaimDeadGreenCallSlots();
     // A wake that arrived during the passes (flag set after the consume) keeps
     // the worker looping without parking.
     if (progressed || g_persist_wake.load(std::memory_order_acquire)) continue;
@@ -6462,6 +8105,15 @@ static void PersistentDriveWorkerMain() {
                // counters up until the pass drain delivers or frees it).
                (g_emb_rpc_settled_len.load(std::memory_order_acquire) > 0 &&
                 g_emb_rpc_persist_bridges.load(std::memory_order_acquire) >
+                    0) ||
+               // Batch 5a: a queued green-calls entry with persist affinity
+               // may be waiting for a live set's body (the handler wrapper
+               // fired on an emb owner and woke through g_persist_wake_gt,
+               // but this clause is the steal-proof backstop -- the queued
+               // entry keeps both counters up until the pass drain delivers
+               // or frees it). Atomics-only, like every clause here.
+               (g_emb_green_calls_len.load(std::memory_order_acquire) > 0 &&
+                g_emb_rpc_persist_green_calls.load(std::memory_order_acquire) >
                     0);
       });
   }

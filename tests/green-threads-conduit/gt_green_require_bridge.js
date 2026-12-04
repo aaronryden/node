@@ -29,7 +29,9 @@
 //                         fs.promises.stat of a missing path rejects with the
 //                         real ENOENT message -- the RPC path served the call
 //                         and the settle crossed the settled queue.
-//   T7 construct guard    `new` on a bridged export -> v1 TypeError.
+//   T7 construct dispatch (Batch 5a)  `new` on a bridged export -> a live
+//                         instance proxy whose captured method surface
+//                         answers with exact Node semantics.
 //   T8 error marshaling   require() of a missing module marshals the loader's
 //                         MODULE_NOT_FOUND message back to the body as a
 //                         plain-string Error.
@@ -115,7 +117,7 @@ async function main() {
       // missing path now rejects with the real ENOENT message marshaled back
       // through the settled queue -- the RPC path handled the call (the v1
       // "not bridged yet" error is gone; the RPC-path proof is T7's construct
-      // guard, whose TypeError exists ONLY on the RPC path).
+      // dispatch, whose live instance only exists on the RPC path).
       try {
         await fs.promises.stat('/definitely/missing/xyz');
         out.promiseErr = '<resolved?!>';
@@ -123,14 +125,19 @@ async function main() {
         out.promiseErr = String((e && e.message) || e);
       }
 
-      // T7: construct guard. Node's `events` module exports the EventEmitter
-      // constructor AS the module itself (module.exports = EventEmitter), and
-      // v1 function-module descriptors carry no properties -- so construct the
-      // export directly.
+      // T7: construct dispatch (Batch 5a). Node's `events` module exports the
+      // EventEmitter constructor AS the module itself (module.exports =
+      // EventEmitter), and v1 function-module descriptors carry no properties
+      // -- so construct the export directly. The old v1 TypeError guard is
+      // now a real construct dispatch: the result is a live green proxy whose
+      // captured method surface answers with exact Node semantics.
       try {
         const EE = require('events');
         const inst = new EE();
-        out.ctorErr = '<constructed?!>';
+        out.ctorType = typeof inst;
+        out.ctorLc0 = inst.listenerCount('t7-no-such-listener');
+        inst.on('t7evt', () => {});
+        out.ctorLc1 = inst.listenerCount('t7evt');
       } catch (e) {
         out.ctorErr = String((e && e.message) || e);
       }
@@ -170,8 +177,9 @@ async function main() {
     r && /ENOENT/.test(r.promiseErr)
   );
   check(
-    'T7 `new` on a bridged export -> v1 TypeError',
-    r && /green require RPC \(v1\)/.test(r.ctorErr) && /new/.test(r.ctorErr)
+    'T7 `new` on a bridged export -> live instance proxy (Batch 5a construct ' +
+      'dispatch; exact listenerCount semantics)',
+    r && r.ctorType === 'object' && r.ctorLc0 === 0 && r.ctorLc1 === 1
   );
   check(
     'T8 missing module error marshaled back',

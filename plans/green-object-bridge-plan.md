@@ -389,6 +389,44 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
   late emit → dead-id drop, clean exit (no crash/UAF); T7 instance method
   with args + return value classification (boolean write-shape); T8 proxy
   identity (on returns proxy; chained calls).
+- **B5a — SHIPPED + verified (coordinator)**: the spine exactly as specced
+  above, plus two root-cause bug fixes found while debugging (three
+  subagent runs: #1 died on shallow compile errors, #2 left a clean build
+  but a wedged gate, #3 root-caused and fixed both bugs):
+  - Bug A (the wedge): GreenEmbRpcHandlerCb and GreenEmbRpcInstanceNotifyCb
+    read their heap binding from args[0] (the first event payload arg)
+    instead of the FunctionTemplate DATA (args.Data()). Missing/garbage
+    binding -> green-calls publish silently dropped -> park-predicate
+    clauses never true -> deterministic wedge on the FIRST one-shot spawn
+    (4/4 rc=124; unref'd watchdog never fired — main blocked in
+    workers.join()). Fix: both callbacks cast args.Data() with IsExternal +
+    null-binding guards.
+  - Bug B (handler identity): off('evt', h) re-classified the green fn ->
+    minted a NEW handler id -> post-bind created a SECOND emb wrapper ->
+    EventEmitter.off removes by FUNCTION IDENTITY -> silent no-op ->
+    post-off emit kept firing. Fix: EmbRpcRegisterHandler identity-walks
+    the worker-local EmbRpcHandlerTable and reuses the id on a hit (no
+    counter move — settle-drop stays exactly-once); emb-side
+    EmbRpcHandlerWrapperCache holds ONE wrapper per handler id (leaf
+    g_emb_rpc_wrapper_mtx, one-way lock order service_mtx->wrapper_mtx;
+    entries never freed, late fires drop as dead-id per H15/H16).
+  - gt_green_require_bridge.js T7 contract flipped honestly: the v1
+    `new`-to-TypeError guard became a real construct-dispatch assertion
+    (typeof 'object' + exact listenerCount 0->1 through the proxy's
+    captured method surface) — stronger, not weakened.
+  - Gate T1-T8 as specced (gt_green_object_bridge.js, ~400 lines);
+    acceptance -> 15 harnesses (run_one object-bridge, token
+    GT_GREEN_OBJECT_BRIDGE_OK; hatch set in-process -> acceptance-safe).
+  - v1 limits (documented in code): handler-wrapper first-bind affinity
+    (one green fn shared across two bodies -> first body owns the wake);
+    no sync callback results; methods-only surface (no getters); .on
+    duck-type live detection = B5b.
+  - Verification (final binary, coordinator re-runs): gate 3/3
+    failures=0 (subagent 5/5); acceptance ALL_GREEN 15/15 rc=0; RPC gate
+    w/ hatch failures=0; p0 RESOLVED; MSG_CHANNEL_OK; MSG_CHANNEL_BODY_OK;
+    SAB_OK; SPAWN_CONDUIT_OK; FA_TRIVIAL_OK; 0 B5A3 trace residues;
+    ninja no-op; no zombie nodes. Logs /tmp/b5a4_coord_*.log.
+
 - **B5b — live returns + factories + callbacks-as-args**: duck-type live
   detection on method results; factory results (fs.createReadStream,
   zlib.gzip cb-shape); nested instances in event payloads; instance cache
@@ -463,6 +501,11 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - Batch 6: FULL suite with NO hatch anywhere (GT_FORCE_GREEN_REQUIRE unset
   and unread); proxy harness on green path = liveness acceptance.
 
+- B5a STATUS: SHIPPED — gate standalone 5/5 failures=0 (subagent) +
+  3/3 (coordinator re-run); acceptance 15/15 ALL_GREEN rc=0; regressions
+  all green (RPC gate w/ hatch, p0 RESOLVED, MSG x2, SAB, h_conduit_spawn,
+  fa_trivial, interference, worker-drive, conduit-require, promise).
+
 ## 7. Risks
 - R1 duck-type misclassification → documented; hardening class-registry.
 - R2 handler reentrancy (callback RPCs into the same body) → existing
@@ -481,7 +524,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - [x] P0 mapping report (ses_dbcd1e61bffeLmHh4ZJ6o75hPt, HEAD 81e438155ba)
       — anchors embedded in §1 above (the report is superseded by this doc).
 - [x] USER APPROVED — design accepted ('yes do it'); B5a delegated.
-- [ ] B5a shipped + verified + committed.
+- [x] B5a shipped + verified + committed (§3 as-built block; §6 STATUS).
 - [ ] B5b shipped + verified + committed.
 - [ ] B5c shipped + verified + committed (proxy harness on green path).
 - [ ] B5d (optional hardening).

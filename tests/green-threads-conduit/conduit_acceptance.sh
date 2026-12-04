@@ -105,6 +105,15 @@ run_one "conduit-require:detached-rpc" "$SUITE_DIR/gt_conduit_require.js" "GT_CO
 # itself (like the rpc gate above), so no suite-level hatch export is needed
 # and no skip guard applies -- suite grows to 14 harnesses.
 run_one "promise:green-bridge" "$SUITE_DIR/gt_green_promise_bridge.js" "GT_GREEN_PROMISE_BRIDGE_OK"
+# Batch 5a: green object bridge -- construct dispatch (new events.EventEmitter()
+# -> live instance registry + green proxy), kInstanceCall method dispatch,
+# handler markers (green fns as RPC args -> emb wrappers -> green-calls queue
+# -> handler delivery in BOTH drain loops), serialize_error honesty, dead-id
+# drops, proxy identity/chainability, and the persist/conduit pass-drain shape.
+# The harness sets GT_FORCE_GREEN_REQUIRE itself (like the promise gate above),
+# so no suite-level hatch export is needed and no skip guard applies -- suite
+# grows to 15 harnesses.
+run_one "object-bridge:construct+proxies+events" "$SUITE_DIR/gt_green_object_bridge.js" "GT_GREEN_OBJECT_BRIDGE_OK"
 
 echo
 echo "--- per-harness results ---"
