@@ -90,6 +90,14 @@ run_one "interference:conduit-oneshot-wedge" "$SUITE_DIR/gt_conduit_interference
 # arm-cb -> worker wake, close/abort cancellation of parked reads (lock-free
 # atomics), concurrent sets, spawnDrive multi-body, depth probe.
 run_one "worker:drive-off-main" "$SUITE_DIR/gt_conduit_worker_drive.js" "GT_CONDUIT_WORKER_DRIVE_OK"
+# Batch 3: require() inside conduit bodies -- detached-mode RPC service on the
+# main loop (no pump exists for __drive_persist bodies), stream round-trips
+# through the endpoint, resume-time RPC, and the pump+main service
+# coexistence case (one-shot RPC while a conduit set is live). The gate sets
+# the lever-1 hatch via process.env for its ONE-SHOT body only (conduit bodies
+# need no hatch -- they bypass source detection); the suite itself stays
+# hatch-free (each harness process gets its own env).
+run_one "conduit-require:detached-rpc" "$SUITE_DIR/gt_conduit_require.js" "GT_CONDUIT_REQUIRE_OK"
 
 echo
 echo "--- per-harness results ---"

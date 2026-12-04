@@ -183,7 +183,7 @@ per event batch; worker re-checks state under its own locks).
    set-done → arm closed/freed → worker parks (no live sets). Endpoint close rejects
    parked bodies via existing aborted paths (worker dequeues reject/abort).
 
-### Batch 3 — RPC service in detached mode + conduit require
+### Batch 3 — RPC service in detached mode + conduit require — **SHIPPED**
 1. `g_emb_rpc_service_active` semantics: true while (one-shot pump running) OR
    (≥1 persist set live). `GreenEmbRpcAsyncCb` (emloop) services on MAIN in detached
    mode — already valid: main owns emb under Node loop; service = loop callback, not
@@ -209,6 +209,49 @@ per event batch; worker re-checks state under its own locks).
    once Batch 3 lands. GT_FORCE_GREEN_REQUIRE hatch unchanged for one-shot.
 4. Legacy bridge (`GreenBridgeRequireLegacy`): still required for SYNC pool bodies
    (no scheduler/worker). Deletion stays a later phase (sync-pool routing or service).
+
+**As-built (Batch 3 + handle-scope window handshake):**
+1. Detached service: `g_emb_rpc_detached_async` — UNREF'd uv_async on uv_default_loop
+   (never closed; lazily armed once in PersistDrive; .data=emb) +
+   `GreenEmbRpcDetachedCb` (service_active+queue_len gates; Isolate::Scope;
+   EmbRpcServiceQueue). Service-active UNION: `g_emb_rpc_pump_running`
+   (DriveGreenAsyncBodiesParallel arm/disarm) OR `g_emb_rpc_persist_set_count`
+   (PersistDrive registration / PersistReleaseSet) via `EmbRpcRefreshServiceActive()`;
+   `EmbRpcRoundTrip` sends the detached handle when armed.
+2. §4.3.1 DECISION landed: `g_emb_rpc_service_mtx` + documented lock order
+   (service_mtx -> queue_mtx pop-only -> req->mtx); service contexts never take
+   `g_green_mutator_lock`.
+3. §4.3.2 prime guard landed: thread_local `g_emb_rpc_on_main_thread` (set in
+   DriveGreenAsyncBodiesParallel + PersistDrive); both RPC entry points throw
+   'require during prime -- body must await first'.
+4. Conduit+require needs NO hatch (conduit bodies bypass source detection) — the gate
+   proves it; GT_FORCE_GREEN_REQUIRE only routes the gate's ONE-SHOT body.
+5. HANDLE-SCOPE WINDOW HANDSHAKE (the race fix — see §7 risk 1 for root cause):
+   `g_green_handle_window_open` + `g_green_window_mtx`/`_cv` +
+   `g_green_persistent_pass_count`; `GreenHandleWindowOpen(emb)` called on main from
+   RunTasks AND M2Probe BEFORE `SetIsolateHandleScopePerWorker(true)`: marks the
+   window, then drains registered passes while MAIN re-entrantly services their
+   blocked RPCs (main is the only emb owner inside the blocked native call; the pump
+   is not armed yet; the detached cb cannot fire on a blocked main) — never taking
+   the mutator lock, so every registered pass unblocks (full deadlock analysis in the
+   code comment block above GreenHandleWindowOpen). `GreenWindowPassGuard` at
+   PersistentDriveSetPass entry registers + defers on the cv WITHOUT mutator lock
+   (holding it would stall drive-worker joins forever); dtor deregisters + wakes the
+   drain. `GreenHandleWindowClosePasses()` runs at the END of RunTasks (after the
+   result copy-back + teardown, which allocate single-threadedly on the green heap
+   with the CAS bump pointer disarmed at the flag-OFF point — a pass must not resume
+   mid-copy-back) and at M2Probe end. Registration vs. open is race-free by
+   construction: flag-set + count-read on the open side and flag-check +
+   count-increment on the pass side share ONE `g_green_window_mtx` critical section.
+6. HAZARD-5 GUARD (introduced by the union semantics): thread_local
+   `g_green_no_rpc_servicer_thread` set on GreenThreadPool/M2Probe one-shot workers
+   (no pump; the detached cb needs the loop) — while a service context is armed
+   (e.g. a live persist set), their require()/bridged calls throw the honest 'no
+   embedding service thread' error instead of an RPC nobody can service (cv hang) or
+   legacy emb entry (GetRootForNonJSReceiver FATAL from a green-armed worker —
+   pre-existing class). Pre-Batch-3 routing is preserved where it worked
+   (service_active false -> legacy for sync pools with no live sets).
+7. Legacy bridge untouched (still serves sync-pool bodies with no live sets).
 
 ### §4.4 Conduit dequeue thread-safety (part of Batch 2)
 `ConduitTryDequeueInbound`/`ConduitTryDequeueInMsg`/`ConduitEndpointAborted`/
@@ -249,16 +292,30 @@ only" because `ep->aborted/closed` are read WITHOUT the conduit lock. Migration:
   cyclic, rpc-skip, interference, NEW gt_conduit_worker_drive.js) + RPC gate w/
   hatch failures=0 + p0 RESOLVED + message-channel gates + SAB + SPAWN_CONDUIT_OK
   + FA_TRIVIAL_OK; spawnConduit/spawnDrive handles unchanged.
-- Batch 3: NEW gt_conduit_require.js (conduit body requires fs/os, streams through
-  endpoint, RPC round-trips while parked/resumed) + gt_green_require_bridge.js
-  (one-shot RPC, with hatch) + full regression.
+- Batch 3: SHIPPED — acceptance 13/13 (NEW gt_conduit_require.js, 10 checks: detached
+  fs/os RPC, duplex stream, resume-time service, truly-concurrent conduit-resume-
+  across-drive (drained or deferred, never mid-window; delivery exact), sync-body-
+  require-while-set-live honest-error via __m2_probe) + gate run 5x failures=0 +
+  RPC gate w/ hatch failures=0 + p0 RESOLVED + MSG_CHANNEL x2 + SAB + SPAWN_CONDUIT_OK
+  + FA_TRIVIAL_OK + interference + worker-drive; no zombies.
 - All runs: GT_SHARED_HEAP=1, repo binary, tee logs, zombie check after.
 
 ## 7. Risks / open questions
 
 1. Service-thread election when one-shot pump AND persist sets are live simultaneously
-   (interference scenario): mitigated by service mutex (§4.3.1); validate under
-   concurrent one-shot + conduit gate.
+   (interference scenario): mitigated by service mutex (§4.3.1). VALIDATED — and the
+   validation exposed a REAL race, FIXED in Batch 3 (window handshake, §4 as-built 5):
+   RunTasks/M2Probe flip the isolate-global per-worker handle-scope flag around
+   one-shot drives while the Batch-2 persistent worker (never armed) runs green JS on
+   the shared green isolate -> its handle creation routes to an unprepared per-worker
+   implementer -> HandleScope::Extend FATAL ('Cannot create a handle without a
+   HandleScope'; observed crash = conduit first-pass resume -> require RPC ->
+   ConduitDeserializeMsg under flag ON, deterministic 4/4 pre-fix). The race was BORN
+   IN BATCH 2 (persistent worker = second green-JS actor; pre-Batch-2 conduit resumed
+   on main, which blocks during RunTasks -> no overlap) and became routinely reachable
+   from Batch 3 (ANY conduit green JS during a drive window aborts the process). The
+   gate's original tick() ordering "avoidance" was not a hard barrier. Truly-
+   concurrent gate case (feed during a one-shot drive) now passes 5/5.
 2. `PersistRelease`'s `g_worker_isolate_count = 0` (:4921) — per-drive isolate cache
    reset; with a global persistent worker across sets, isolate lifetime must follow
    the SETS, not any single drive. Review EnsureWorkerIsolates/Dispose interaction.

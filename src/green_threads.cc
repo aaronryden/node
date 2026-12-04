@@ -1039,18 +1039,21 @@ static void GreenBridgeRequireLegacy(const FunctionCallbackInfo<Value>& args) {
 // lands on the green heap, so the legacy method_p GC-FATAL class is
 // structurally gone on this path.
 //
-// Wake: two unref'd uv_async handles (one on uv_default_loop, one on
-// GreenIOLoop) -- whichever loop the pump is inside wakes immediately; the
-// per-iteration defensive drain in the pump loop is the backstop (and covers a
-// failed async init). The service flag gates both enqueue (the trampoline and
-// the require dispatcher fall back to legacy outside the drive window) and
-// service (a stale async fire outside the window is a no-op -- emb is never
-// entered off-pump).
+// Wake (Batch 1/3 shape): the one-shot pump parks on g_emb_rpc_pump_cv
+// between iterations (no uv_async handles -- a blocking uv_run(emloop) wedges
+// once a live conduit arm keeps the loop busy), woken by the enqueue notify;
+// detached mode (persistent sets live, no pump) wakes the main-thread service
+// cb through an UNREF'd uv_async on uv_default_loop (GreenEmbRpcDetachedCb).
+// The service flag gates both enqueue (the trampoline and the require
+// dispatcher fall back to legacy outside the service window) and service (a
+// stale fire outside the window is a no-op -- emb is never entered off a
+// service thread).
 //
 // Deadlock-freedom: a blocked worker holds g_green_mutator_lock for its whole
-// iteration, so the OTHER workers stall on the lock -- but the pump takes no
-// mutator lock, and the pump only stops after every worker joined, so a
-// blocked RPC can never be orphaned.
+// iteration, so the OTHER workers stall on the lock -- but neither service
+// context (pump, main detached cb) ever takes the mutator lock, and the pump
+// only stops after every drive worker joined, so a blocked RPC can never be
+// orphaned.
 //
 // v1 limits (documented; later phases): synchronous surface only -- a Promise
 // result is an honest error, not a bridged await; no transfer lists (ArrayBuffers
@@ -1091,10 +1094,87 @@ static std::condition_variable g_emb_rpc_pump_cv;
 static std::atomic<size_t> g_emb_rpc_queue_len{0};
 static std::atomic<uint32_t> g_emb_rpc_next_method_id{1};
 
-// Pump-thread-only registry of bridged emb functions (+ their receiver), and
-// the per-module-name descriptor wire cache. Process lifetime, intentionally
-// never freed: method ids must stay valid for the whole process, and only the
-// pump thread touches these (no lock).
+// Batch 3 service-active inputs. g_emb_rpc_service_active is the UNION of the
+// two service contexts that can answer the global queue: the one-shot pump
+// (g_emb_rpc_pump_running) and detached mode -- at least one live persistent
+// set served by the main thread through g_emb_rpc_detached_async below
+// (g_emb_rpc_persist_set_count). Both counters move on the main thread only
+// (RunTasks arm/disarm; PersistDrive register; PersistReleaseSet unregister);
+// the pump and the workers read the derived flag.
+static std::atomic<int> g_emb_rpc_pump_running{0};
+static std::atomic<int> g_emb_rpc_persist_set_count{0};
+static void EmbRpcRefreshServiceActive() {
+  g_emb_rpc_service_active.store(
+      g_emb_rpc_pump_running.load(std::memory_order_acquire) > 0 ||
+          g_emb_rpc_persist_set_count.load(std::memory_order_acquire) > 0,
+      std::memory_order_release);
+}
+
+// Service-thread serialization (Batch 3 / plan §4 Batch 3 item 1): the
+// one-shot pump thread AND the main-thread detached cb can both be live for
+// the SAME global queue (interference scenario), so whichever fires first owns
+// the drain and the other waits here; the drain loop is idempotent under the
+// mutex (each pop takes g_emb_rpc_queue_mtx, so a serialized waiter simply
+// finds the queue empty). LOCK ORDER (never inverted):
+//   g_emb_rpc_service_mtx -> g_emb_rpc_queue_mtx (pop only, released before
+//   the emb JS runs) -> req->mtx (done flag, released before cv.notify).
+// Enqueuers (green workers / the persistent worker) take g_emb_rpc_queue_mtx
+// and req->mtx but NEVER g_emb_rpc_service_mtx, and neither service context
+// ever takes g_green_mutator_lock -- a blocked enqueuer holds the mutator
+// lock while waiting on req->cv, so a service path taking it would deadlock
+// (§5). The worker side never services -- enqueue only.
+static std::mutex g_emb_rpc_service_mtx;
+
+// Detached-mode service wake (Batch 3): a uv_async on uv_default_loop (the
+// Node loop) that runs EmbRpcServiceQueue ON THE MAIN THREAD while persistent
+// sets are live and no one-shot pump exists. Lazily armed once by PersistDrive
+// (main-thread only, so the arm needs no lock) and NEVER closed: it is
+// UNREF'd on purpose -- a ref'd handle would pin the process alive forever,
+// and the loop-alive anchors while an RPC can be pending are the per-set
+// ref'd arms (Risk 7) plus the one-shot pump's own drain, never this handle.
+// An unref'd handle left open at exit costs nothing (Node does not
+// uv_loop_close), and closing it would reintroduce an init-vs-closing race
+// against a later PersistDrive re-arm for zero benefit.
+static uv_async_t g_emb_rpc_detached_async = {};
+static std::atomic<bool> g_emb_rpc_detached_armed{false};
+
+// Defensive prime check (Batch 3 / plan §4 Batch 3 item 2): true on the
+// thread that starts a drive round -- structurally the Node main-loop thread
+// (DriveGreenAsyncBodiesParallel and PersistDrive both run there, before any
+// body primes; drive workers, the pump thread, and the persistent worker
+// never do). Reaching the RPC enqueue path ON this thread would block on
+// req->cv with main as both caller and -- in detached mode -- the only
+// servicer: an unrecoverable deadlock. The leading-await contract
+// (greenBody / greenConduitBody inject the first await) makes it unreachable,
+// so the enqueue paths throw an honest error instead of wedging.
+static thread_local bool g_emb_rpc_on_main_thread = false;
+
+// Hazard-5 guard (Batch 3 fix): true on OS threads that run one-shot bodies
+// with NO RPC servicer reachable -- GreenThreadPool sync-pool workers and
+// M2Probe fan-out workers. Both run while main is blocked inside RunTasks /
+// M2Probe, so the detached cb cannot fire and the drive pump is not armed (it
+// only exists inside DriveGreenAsyncBodiesParallel, after pool.Run). Batch 3's
+// service-active UNION (g_emb_rpc_persist_set_count) makes service_active true
+// during those phases whenever a persistent set is live -- an enqueue from
+// such a thread would block on req->cv with nobody left to answer it (the
+// pre-Batch-3 pump-only flag was false there, so those bodies never reached
+// the RPC path). The legacy path is NOT a sound fallback for them either:
+// entering emb from a green-armed worker thread trips the shared emb
+// thread_local_top_ / x25 execution-state mismatch and FATALs in
+// GetRootForNonJSReceiver (pre-existing, reproduced with the service flag
+// false -- the same class that motivated the RPC bridge). So the RPC entry
+// points check this marker and fail honestly instead (the same "no embedding
+// service thread" error the no-service branch throws): no hang, no crash,
+// catchable in the body. Set for the worker's whole lifetime: a pool/probe
+// worker only ever runs one-shot bodies.
+static thread_local bool g_green_no_rpc_servicer_thread = false;
+
+// Service-thread-only registry of bridged emb functions (+ their receiver),
+// and the per-module-name descriptor wire cache. Process lifetime,
+// intentionally never freed: method ids must stay valid for the whole process.
+// Mutated only inside EmbRpcServiceQueue, serialized by g_emb_rpc_service_mtx
+// (Batch 3: the one-shot pump thread and the main-thread detached cb share
+// these -- never two threads at once without the mutex).
 struct GreenEmbRpcMethod {
   v8::Global<v8::Value> fn;
   v8::Global<v8::Value> recv;  // may be empty
@@ -1419,12 +1499,18 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   req->ok = true;
 }
 
-// Drain every queued RPC. Runs ONLY on the pump thread inside the drive's emb
-// Isolate::Scope (pump-loop iteration, woken by g_emb_rpc_pump_cv): the pump
-// is the sole legitimate emb owner here, so loader->Call / fn->Call are
-// single-threaded-with-emb by construction.
+// Drain every queued RPC. The two service contexts -- the one-shot pump thread
+// (pump-loop iteration, woken by g_emb_rpc_pump_cv) and the main-thread
+// detached cb (Batch 3, woken by g_emb_rpc_detached_async) -- each run this
+// inside an emb Isolate::Scope on the thread that legitimately owns emb, and
+// serialize the whole drain on g_emb_rpc_service_mtx so they can never enter
+// emb or mutate the registry/cache at the same time (interference scenario:
+// both contexts live for one process). The drain is idempotent under the
+// mutex: each pop takes g_emb_rpc_queue_mtx, so a serialized waiter simply
+// finds the queue empty.
 static void EmbRpcServiceQueue(v8::Isolate* emb) {
   if (g_green_emb_ctx_p.IsEmpty()) return;
+  std::lock_guard<std::mutex> svc(g_emb_rpc_service_mtx);
   while (true) {
     GreenEmbRpcRequest* req = nullptr;
     {
@@ -1450,11 +1536,32 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
   }
 }
 
-// Enqueue one RPC and block until the pump services it. Runs inside a green
+// Detached-mode RPC service callback (Batch 3): fires on the Node loop's
+// thread (uv_default_loop) when a persistent-drive-worker body blocks on an
+// RPC while persistent sets are live and no one-shot pump exists. Main
+// legitimately owns emb under the Node loop -- service here is a loop
+// callback, not nested in user JS -- and it NEVER takes g_green_mutator_lock,
+// so a worker blocked on req->cv while holding the mutator lock is answered
+// without a cycle (§5). The Isolate::Scope is defensive and same-thread-safe:
+// on the main path Node's loop machinery already entered emb (nesting is a
+// no-op), and the cb can also fire on the PUMP thread while a one-shot drive
+// coexists with live sets -- there the pump's own scope already covers it.
+static void GreenEmbRpcDetachedCb(uv_async_t* handle) {
+  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) return;
+  if (g_emb_rpc_queue_len.load(std::memory_order_acquire) == 0) return;
+  Isolate* emb = static_cast<Isolate*>(handle->data);
+  if (emb == nullptr) return;
+  v8::Isolate::Scope emb_scope(emb);
+  EmbRpcServiceQueue(emb);
+}
+
+// Enqueue one RPC and block until a service context answers it (the one-shot
+// pump, or -- detached mode -- the main-thread cb). Runs inside a green
 // native callback on a drive worker (see the deadlock-freedom note in the
 // block header). The pump never blocks in uv_run, so it is woken directly
-// through g_emb_rpc_pump_cv; its 1ms timed park bounds the wake latency even
-// if a notify races the park.
+// through g_emb_rpc_pump_cv (its 1ms timed park bounds the wake latency even
+// if a notify races the park); detached mode additionally uv_async_sends the
+// main-loop service handle.
 static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   {
     std::lock_guard<std::mutex> lk(g_emb_rpc_queue_mtx);
@@ -1468,10 +1575,132 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
     std::lock_guard<std::mutex> lk(g_emb_rpc_pump_mtx);
   }
   g_emb_rpc_pump_cv.notify_all();
+  // Detached mode (Batch 3): wake the main-thread service cb. The handle is
+  // armed once by the first PersistDrive and never closed, so the send is
+  // always legal while armed; the cb's flag+len checks make a stray fire a
+  // no-op. Ordering: the push + len increment above precede this send, so a
+  // cb that already ran its empty-check re-fires on this send (standard
+  // uv_async producer pattern) -- no lost wakeup against either servicer.
+  if (g_emb_rpc_detached_armed.load(std::memory_order_acquire))
+    uv_async_send(&g_emb_rpc_detached_async);
   std::unique_lock<std::mutex> lk(req->mtx);
   req->cv.wait(lk, [req] { return req->done; });
   return req->ok;
 }
+
+// ============================================================================
+// Handle-scope window / persistent-pass handshake (Batch 3 fix).
+//
+// SetIsolateHandleScopePerWorker is a per-ISOLATE flag, and in shared-heap
+// mode it lives on the SHARED green isolate that the process-lifetime
+// persistent-drive worker (Batch 2) also runs green JS on -- that worker never
+// arms per-worker routing of its own. While a RunTasks/M2Probe window holds
+// the flag ON, ANY thread creating a green-isolate handle is routed by
+// Isolate::handle_scope_data / WorkerHandleScopeImpl (isolate.cc) to its OWN
+// PTD HandleScopeImplementer -- which is sealed unless a HandleScope was
+// opened on that same routing. A persistent pass whose HandleScope was opened
+// while the flag was OFF (on the shared implementer), then flips mid-pass to
+// ON, creates its next handle on the worker's sealed per-thread implementer ->
+// HandleScope::Extend's ApiCheck (level == sealed_level, handles.cc) fires:
+// "Cannot create a handle without a HandleScope" FATAL (the deterministic
+// conduit-gate abort: PersistentDriveWorkerMain -> microtask resume ->
+// GreenBridgeRequire -> ConduitDeserializeMsg -> ReadValue -> Extend).
+//
+// The flag is only stable for threads spawned inside a window, so window and
+// persistent passes are made mutually exclusive instead:
+//   open  (RunTasks/M2Probe, main, BEFORE the flag flips ON): mark the window
+//         open, then drain registered passes. A pass blocked on an RPC is
+//         serviced HERE by main re-entrantly -- main is the only thread that
+//         can own emb during the drain (it is blocked inside the native call;
+//         the drive pump is not armed yet and the detached cb cannot fire on a
+//         blocked main).
+//   close: the caller flips the flag OFF at the worker-join point, then lifts
+//         pass deferral at the END of the call -- the result copy-back +
+//         teardown allocate on the green heap single-threadedly (the CAS bump
+//         pointer is disarmed at the flag-OFF point), so a pass must not
+//         resume mid-copy-back.
+//   pass  (GreenWindowPassGuard at PersistentDriveSetPass entry): register,
+//         then defer on the cv WITHOUT g_green_mutator_lock -- drive workers
+//         need that lock per body, so holding it while deferred would stall
+//         their joins forever.
+//
+// Deadlock-freedom of the open-side drain: a registered pass either finishes
+// on its own (the settle hand-off is an async uv_async_send; the pump_done
+// spin waits on the gloop daemon thread) or blocks on req->cv -- and main's
+// drain services the queue while NEVER taking g_green_mutator_lock (a blocked
+// pass holds it) or waiting on a pass, so every registered pass unblocks and
+// the count reaches 0. No second emb owner can exist during the drain: the
+// pump only lives inside DriveGreenAsyncBodiesParallel (which starts after
+// the window opens), and the detached cb fires on main only from the loop or
+// on the pump thread; EmbRpcServiceQueue serializes on g_emb_rpc_service_mtx
+// regardless. Registration is race-free against open because a pass checks
+// the flag and increments the count in ONE g_green_window_mtx critical
+// section, and the open side sets the flag and reads the count under the
+// same mutex: a pass that wakes to a re-opened window re-checks the flag
+// before registering, so it can never run green JS mid-window.
+// ============================================================================
+static std::atomic<bool> g_green_handle_window_open{false};
+static std::mutex g_green_window_mtx;
+static std::condition_variable g_green_window_cv;
+static std::atomic<uint32_t> g_green_persistent_pass_count{0};
+
+// Mark the window open and drain registered persistent passes (servicing any
+// RPC one blocks on). Call on the main thread from RunTasks/M2Probe BEFORE
+// SetIsolateHandleScopePerWorker(true). See the handshake block above.
+static void GreenHandleWindowOpen(Isolate* emb) {
+  std::unique_lock<std::mutex> lk(g_green_window_mtx);
+  g_green_handle_window_open.store(true, std::memory_order_release);
+  while (g_green_persistent_pass_count.load(std::memory_order_acquire) > 0) {
+    // A registered pass may be blocked on an RPC. Main owns emb here (it is
+    // inside the native call whose JS frame entered this isolate), so service
+    // re-entrantly -- the same EmbRpcServiceQueue the pump thread and the
+    // detached cb run, under the same service mutex. The Isolate::Scope is
+    // defensive and same-thread-safe (nesting is a no-op), mirroring
+    // GreenEmbRpcDetachedCb; it matters on the M2Probe path, where main also
+    // holds a green Isolate::Scope across the fan-out.
+    lk.unlock();
+    {
+      v8::Isolate::Scope emb_scope(emb);
+      EmbRpcServiceQueue(emb);
+    }
+    lk.lock();
+    g_green_window_cv.wait_for(lk, std::chrono::milliseconds(1), [&] {
+      return g_green_persistent_pass_count.load(std::memory_order_acquire) == 0;
+    });
+  }
+}
+
+// Lift pass deferral (the routing flag is already OFF by the caller). Call on
+// the main thread at the END of RunTasks/M2Probe, after the result copy-back
+// and teardown -- see the handshake block above.
+static void GreenHandleWindowClosePasses() {
+  {
+    std::lock_guard<std::mutex> lk(g_green_window_mtx);
+    g_green_handle_window_open.store(false, std::memory_order_release);
+  }
+  g_green_window_cv.notify_all();
+}
+
+// Persistent-pass side of the handshake: register, then defer while a window
+// is open. Constructed at PersistentDriveSetPass entry; the destructor
+// deregisters and wakes the open-side drain.
+struct GreenWindowPassGuard {
+  GreenWindowPassGuard() {
+    std::unique_lock<std::mutex> lk(g_green_window_mtx);
+    while (g_green_handle_window_open.load(std::memory_order_acquire))
+      g_green_window_cv.wait(lk);
+    ++g_green_persistent_pass_count;
+  }
+  ~GreenWindowPassGuard() {
+    {
+      std::lock_guard<std::mutex> lk(g_green_window_mtx);
+      --g_green_persistent_pass_count;
+    }
+    g_green_window_cv.notify_all();
+  }
+  GreenWindowPassGuard(const GreenWindowPassGuard&) = delete;
+  GreenWindowPassGuard& operator=(const GreenWindowPassGuard&) = delete;
+};
 
 static void GreenEmbRpcUnsupportedStub(const FunctionCallbackInfo<Value>& args) {
   args.GetIsolate()->ThrowException(v8::Exception::Error(
@@ -1490,11 +1719,27 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   v8::Isolate* green = args.GetIsolate();
   v8::HandleScope hs(green);
   v8::Local<v8::Context> gctx = green->GetCurrentContext();
-  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) {
+  // Hazard-5 guard: a no-servicer one-shot worker (sync pool / M2Probe
+  // fan-out) has no path to an answer while main is blocked in the drive --
+  // treat it exactly like the no-service case (the pre-Batch-3 routing, when
+  // the pump-only flag was false there). See g_green_no_rpc_servicer_thread.
+  if (!g_emb_rpc_service_active.load(std::memory_order_acquire) ||
+      g_green_no_rpc_servicer_thread) {
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
         green,
         "green require RPC: no embedding service thread (bridged proxy used "
         "outside an async drive)",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  // Defensive prime check (Batch 3 item 2): enqueueing from the main-loop
+  // thread would block on req->cv with no servicer -- unreachable under the
+  // leading-await contract, so fail honestly instead of deadlocking.
+  if (g_emb_rpc_on_main_thread) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green require RPC: require during prime -- body must await first",
         v8::NewStringType::kNormal).ToLocalChecked()));
     args.GetReturnValue().SetUndefined();
     return;
@@ -1655,6 +1900,17 @@ static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
     args.GetReturnValue().SetUndefined();
     return;
   }
+  // Defensive prime check (Batch 3 item 2): enqueueing from the main-loop
+  // thread would block on req->cv with no servicer -- unreachable under the
+  // leading-await contract, so fail honestly instead of deadlocking.
+  if (g_emb_rpc_on_main_thread) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green require RPC: require during prime -- body must await first",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
   v8::String::Utf8Value u(green, args[0]);
   auto* req = new GreenEmbRpcRequest();
   req->kind = GreenEmbRpcRequest::kRequire;
@@ -1691,13 +1947,35 @@ static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
   args.GetReturnValue().Set(exports);
 }
 
-// Green global `require(specifier)` -- dispatch: RPC bridge while the pump
-// services emb (the async-drive window), legacy direct-entry otherwise (sync
-// pool bodies and __drive_persist/conduit bodies -- paths with no pump; sound
-// only while emb access is exclusive to the calling thread, see the legacy
-// comment).
+// Green global `require(specifier)` -- dispatch: RPC bridge while a service
+// context is armed (one-shot pump OR a live persistent set -- Batch 3 adds
+// main-thread detached service, so conduit bodies ride the RPC path too),
+// legacy direct-entry otherwise (sound only on threads that are not green-armed
+// -- see the legacy comment). Hazard-5 guard: a no-servicer one-shot worker
+// (sync pool / M2Probe fan-out) that reaches here while service_active is true
+// (Batch 3's union made it true via g_emb_rpc_persist_set_count) fails
+// honestly: the RPC path would enqueue with nobody left to answer it (main is
+// blocked in pool.Run / M2Probe, the detached cb cannot fire, no pump exists)
+// and hang on req->cv, and the legacy path is NOT a sound fallback there --
+// entering emb from a green-armed worker thread trips the shared emb
+// thread_local_top_ / x25 execution-state mismatch and FATALs in
+// GetRootForNonJSReceiver (the pre-existing class that motivated the RPC
+// bridge; reproduced with service_active false, so it is independent of
+// Batch 3). Same honest error as the trampoline's no-service branch. See
+// g_green_no_rpc_servicer_thread.
 static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
   if (g_emb_rpc_service_active.load(std::memory_order_acquire)) {
+    if (g_green_no_rpc_servicer_thread) {
+      v8::Isolate* green = args.GetIsolate();
+      green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+          green,
+          "green require RPC: no embedding service thread for this body "
+          "(one-shot worker without a pump; require is unavailable while a "
+          "service context is armed)",
+          v8::NewStringType::kNormal).ToLocalChecked()));
+      args.GetReturnValue().SetUndefined();
+      return;
+    }
     GreenBridgeRequireRpc(args);
     return;
   }
@@ -3218,6 +3496,11 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                                            Isolate* emb,
                                            std::vector<GreenCallData*>& datas,
                                            bool per_worker_isolates) {
+  // Batch 3 defensive marker: this drive entry point runs on the Node
+  // main-loop thread (RunTasks blocks here until the drive completes) -- mark
+  // it so the RPC enqueue paths can reject a prime-time require honestly
+  // instead of deadlocking on req->cv.
+  g_emb_rpc_on_main_thread = true;
   // Halt incremental marking for the whole drive: parked async bodies keep their
   // JS stack inside their async closure (rooted by data->async_promise_p), every
   // gtRead resolver is a green Persistent, and the settle reaction captures a
@@ -3536,8 +3819,11 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   // The pump never blocks in uv_run (see its loop), so RPC wakes ride
   // g_emb_rpc_pump_cv (EmbRpcRoundTrip notifies after enqueue); no uv_async
   // handles are needed for the synchronous drive. The defensive per-iteration
-  // drain covers any enqueue that races the pump's park check.
-  g_emb_rpc_service_active.store(true, std::memory_order_release);
+  // drain covers any enqueue that races the pump's park check. Batch 3: the
+  // flag is the UNION of both service contexts, so this arm counts the pump
+  // instead of overwriting a live persistent set's detached-mode service.
+  g_emb_rpc_pump_running.fetch_add(1, std::memory_order_release);
+  EmbRpcRefreshServiceActive();
 
   std::atomic<bool> pump_stop{false};
   std::thread pump;
@@ -3632,11 +3918,12 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   g_emb_rpc_pump_cv.notify_all();
   if (pump.joinable()) pump.join();
 
-  // Service window closed. Every worker joined, so the RPC queue is empty and
-  // no green proxy can outlive the drive (proxies live on the bodies' green
-  // heaps, which die with it); a stray require() from here on takes the legacy
-  // fallback like any other non-drive caller.
-  g_emb_rpc_service_active.store(false, std::memory_order_release);
+  // Pump service window closed. Every drive worker joined, so no one-shot RPC
+  // can still be in flight; a live persistent set keeps the service flag armed
+  // for its own detached-mode service (Batch 3), otherwise a stray require()
+  // from here on takes the legacy fallback like any other non-drive caller.
+  g_emb_rpc_pump_running.fetch_sub(1, std::memory_order_release);
+  EmbRpcRefreshServiceActive();
 
   return true;
 }
@@ -3950,6 +4237,13 @@ class GreenThreadPool {
 };
 
 void GreenThreadPool::WorkerEntry(GreenThreadPool* self, int worker_id) {
+  // Hazard-5 guard: this worker only ever runs sync-pool bodies while main is
+  // blocked in pool.Run -- no RPC servicer exists (the detached cb needs the
+  // loop, the pump is not armed). Mark the thread so require()/bridged calls
+  // fail honestly even while a persistent set is live (the RPC path would
+  // hang; legacy emb entry from a green-armed worker FATALs); see
+  // g_green_no_rpc_servicer_thread.
+  g_green_no_rpc_servicer_thread = true;
   vi::GreenScheduler* sched = self->schedulers_[worker_id].get();
   // Serialized guards (CoW writer scope, one body at a time) never set
   // ParallelBodyDispatchActive, so no scope is held here and the shared-global
@@ -4056,6 +4350,32 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // also runs green here for parallelism. In serial mode there is no green
   // isolate, so an async body runs on the embedding isolate (SetupAndRunAsyncBody)
   // where Node's async bindings live.
+  //
+  // Handle-scope window handshake (Batch 3 fix) -- opened BEFORE any green-heap
+  // work below, not just before the routing flag. Two hazards share one fix:
+  //   1. SetIsolateHandleScopePerWorker is a per-ISOLATE flag, but the
+  //      process-lifetime persistent-drive worker also runs green JS on this
+  //      same shared green isolate (Batch 2). A pass -- or a microtask it
+  //      resumes, e.g. an RPC-result deserialization -- creating a handle
+  //      while a window holds the flag ON gets routed to that worker's OWN PTD
+  //      HandleScopeImplementer, which is sealed unless a HandleScope was
+  //      opened on that same routing -> the "Cannot create a handle without a
+  //      HandleScope" ApiCheck FATAL (the deterministic conduit-gate abort).
+  //   2. The setup below (CoW clones, body setup, warm primes) and the result
+  //      copy-back write the green heap with no mutator lock of their own -- a
+  //      concurrent persistent pass would race those writes (torn-state SEGV).
+  //      PersistDrive already serializes its setup against passes with the
+  //      mutator lock; the window deferral gives RunTasks/M2Probe the same
+  //      exclusivity.
+  // So: mark the window open and drain registered persistent passes (servicing
+  // any RPC one blocks on -- main is the only thread that can own emb here)
+  // BEFORE setup, flip the flag ON only around the concurrent fan-out, and keep
+  // passes deferred until the end of this call (the copy-back + teardown
+  // allocate on the green heap single-threadedly -- the CAS bump pointer is
+  // disarmed at the flag-OFF point). No early return exists between here and
+  // the close at the end of the function. See GreenHandleWindowOpen for the
+  // full deadlock analysis.
+  GreenHandleWindowOpen(isolate);
   std::vector<GreenCallData*> datas(n);
   const bool shared_heap = GreenHeapEnabled();
   // Whether any task is a sync body. The green isolate and the always-allocation
@@ -4282,7 +4602,10 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // concurrently on the green heap, so opt into per-worker handle-state routing
   // here (and only here). Set before the workers spawn (thread create is a
   // happens-before) and cleared after the join (happens-after), so it is stable
-  // true for every body and false throughout setup/teardown.
+  // true for every body and false throughout setup/teardown. The window
+  // handshake above (opened at Phase 2 entry, closed at the end of this
+  // function) guarantees no persistent pass runs green JS while this flag is
+  // ON -- see GreenHandleWindowOpen.
   vi::SetIsolateHandleScopePerWorker(reinterpret_cast<vi::Isolate*>(working_isolate), true);
 
   {
@@ -4648,6 +4971,13 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     if (wiso == nullptr) continue;
     node::GreenLeaveAlwaysAllocation(wiso);
   }
+  // Window close (deferral half): the routing flag is already OFF (at the
+  // worker join, above), so green handle creation is back on the shared
+  // implementer. Keep persistent passes deferred until HERE -- the result
+  // copy-back and the teardown above allocate on the green heap
+  // single-threadedly (the CAS bump pointer was disarmed at the flag-OFF
+  // point), so a pass resuming mid-copy-back would race the bump pointer.
+  GreenHandleWindowClosePasses();
   g_worker_isolate_count = 0;
   g_worker_isolates.clear();
   return scope.Escape(results);
@@ -4832,6 +5162,13 @@ static std::atomic<int> g_green_drive_max_depth{0};
 // no wake flag set.
 static bool PersistentDriveSetPass(GreenResumeSet* rs) {
   if (rs->parked.empty() && rs->handed.empty()) return false;
+  // Handle-scope window defer (Batch 3 fix): a pass must never run green JS
+  // while a RunTasks/M2Probe window may hold the per-worker handle-scope flag
+  // ON -- see GreenHandleWindowOpen. The guard waits WITHOUT
+  // g_green_mutator_lock (drive workers need that lock per body; holding it
+  // while deferred would stall their joins forever) and registers the pass so
+  // an open window drains it instead.
+  GreenWindowPassGuard window_guard;
   // Reentrancy probe: the worker runs passes sequentially, so depth must stay
   // exactly 1; >1 would mean a nested drive (structurally impossible now).
   {
@@ -5233,6 +5570,12 @@ static void PersistReleaseSet(GreenResumeSet* rs) {
     g_persistent_drive_count.fetch_sub(1, std::memory_order_release);
   for (auto it = g_persist_sets.begin(); it != g_persist_sets.end(); ++it)
     if (*it == rs) { g_persist_sets.erase(it); break; }
+  // Batch 3: this set no longer needs RPC service. Set-done means every body
+  // settled and was freed by the worker BEFORE it signalled, so no RPC from
+  // this set can still be in flight; the detached async handle stays armed
+  // but inert (unref'd, never closed -- see its declaration).
+  g_emb_rpc_persist_set_count.fetch_sub(1, std::memory_order_release);
+  EmbRpcRefreshServiceActive();
   uv_close(reinterpret_cast<uv_handle_t*>(&rs->arm), GreenPersistSetCloseCb);
   uv_close(reinterpret_cast<uv_handle_t*>(&rs->settle), GreenPersistSetCloseCb);
 }
@@ -5360,6 +5703,9 @@ static void StopPersistentDriveWorkerOnExit(void* /*arg*/) {
 // pass shortly after this call -- there is no first pass on the main loop.
 static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   Isolate* isolate = args.GetIsolate();
+  // Batch 3 defensive marker: this entry point runs on the Node main-loop
+  // thread (the prime below executes here) -- see g_emb_rpc_on_main_thread.
+  g_emb_rpc_on_main_thread = true;
   HandleScope scope(isolate);
   Local<Context> ctx = isolate->GetCurrentContext();
   if (!args[0]->IsArray()) {
@@ -5406,6 +5752,24 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   // prime: every body's drive_sched binding targets this scheduler, and read
   // completions must find it live to wake the worker.
   EnsurePersistentDriveWorker(green);
+  // Batch 3 detached-mode RPC service: arm the main-thread service async once
+  // (PersistDrive is main-thread only, so the lazy arm needs no lock). It is
+  // UNREF'd -- the per-set ref'd arms created below stay the loop-alive
+  // anchors while a body can be blocked on an RPC (Risk 7); see the handle's
+  // declaration for why it is never closed.
+  if (!g_emb_rpc_detached_armed.load(std::memory_order_acquire)) {
+    if (uv_async_init(uv_default_loop(), &g_emb_rpc_detached_async,
+                      GreenEmbRpcDetachedCb) != 0) {
+      g_persistent_drive_count.fetch_sub(1, std::memory_order_release);
+      ThrowTypeError(isolate,
+                     "green_threads.__drive_persist: uv_async_init failed "
+                     "(RPC service handle)");
+      return;
+    }
+    g_emb_rpc_detached_async.data = isolate;
+    uv_unref(reinterpret_cast<uv_handle_t*>(&g_emb_rpc_detached_async));
+    g_emb_rpc_detached_armed.store(true, std::memory_order_release);
+  }
   node::GreenEnterAlwaysAllocation(green);
   EnsureGreenContext(isolate, ctx);
   const bool per_worker = AsyncWorkerIsolatesEnabled();
@@ -5510,6 +5874,14 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
     g_persist_arms.push_back(&rs->arm);
   }
   g_persist_sets.push_back(rs.get());
+  // Batch 3: the set is live -> RPC service must be armed so a resumed body's
+  // require()/bridged call enqueues AND gets answered (main-thread detached
+  // service; a one-shot pump may also be live -- both serialize on
+  // g_emb_rpc_service_mtx). Increment BEFORE publishing to the worker: the
+  // worker's first pass can resume a body into its first require() the
+  // instant it wakes.
+  g_emb_rpc_persist_set_count.fetch_add(1, std::memory_order_release);
+  EmbRpcRefreshServiceActive();
   // Publish to the worker (mirror list), then wake it: the worker's first pass
   // checkpoints the freshly primed bodies (settling any that need no I/O) and
   // drives reads already finished during setup -- there is NO first pass on the
@@ -5838,6 +6210,14 @@ void M2Probe(const FunctionCallbackInfo<Value>& args) {
     return;
   }
 
+  // Handle-scope window handshake -- same protocol as RunTasks (see
+  // GreenHandleWindowOpen): drain registered persistent passes (servicing
+  // their RPCs on this thread) and defer them for the WHOLE call -- the setup
+  // below (RelocateFunction / CoW registration / warmup) writes the green
+  // heap with no mutator lock of its own, exactly like RunTasks' Phase 2, and
+  // the routing flag below must not go ON while any pass runs green JS.
+  GreenHandleWindowOpen(isolate);
+
   // 1. Shared green isolate + context. Relocate + register every body on the
   //    embedding thread (single writer, so g_gt_registry has no concurrent
   //    writes); only after all setup do workers run.
@@ -6017,10 +6397,19 @@ void M2Probe(const FunctionCallbackInfo<Value>& args) {
     // per-worker handle-state routing on the green isolate (and only here). Set
     // before the workers spawn (thread create is a happens-before) and cleared
     // after the join, so the single-threaded M2Probe setup sequence that ran
-    // above keeps the shared IsolateData handle cursor unchanged.
+    // above keeps the shared IsolateData handle cursor unchanged. The window
+    // handshake above guarantees no persistent pass runs green JS while this
+    // flag is ON -- see GreenHandleWindowOpen.
     vi::SetIsolateHandleScopePerWorker(reinterpret_cast<vi::Isolate*>(green), true);
     for (int i = 0; i < n; ++i) {
       workers.emplace_back([&]() {
+        // Hazard-5 guard: an M2Probe fan-out worker is a one-shot body runner
+        // with no RPC servicer (main is blocked in the probe; the pump only
+        // exists inside the async drive) -- require()/bridged calls fail
+        // honestly even while a persistent set is live (the RPC path would
+        // hang; legacy emb entry from a green-armed worker FATALs). See
+        // g_green_no_rpc_servicer_thread.
+        g_green_no_rpc_servicer_thread = true;
         Work w;
         // Claim exactly one body; a worker exits without running only if the
         // queue is already drained (never happens here -- n bodies for n
@@ -6185,6 +6574,11 @@ void M2Probe(const FunctionCallbackInfo<Value>& args) {
     delete w.gt;
   }
 
+  // Window close (deferral half): the routing flag is already OFF at the
+  // worker join (above); keep persistent passes deferred through the result
+  // copy-back and the teardown, which allocate on the green heap
+  // single-threadedly. See RunTasks' close for the full rationale.
+  GreenHandleWindowClosePasses();
 
   Local<Object> report = Object::New(isolate);
   report->Set(ctx, String::NewFromUtf8(isolate, "results").ToLocalChecked(), results).Check();
