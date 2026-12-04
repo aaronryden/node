@@ -602,6 +602,17 @@ along with the stale DriveResumePass comments (§8).
   (§4 P2 as-built deltas) — the P1 claim 'later settles take the stale path'
   no longer holds for persist slots (they enqueue unconditionally; the
   teardown drain skips them).
+- **P3 STATUS (shipped, coordinator-verified)**: flake sweep on the
+  committed P2 binary (adff059be59) — promise gate standalone 3/3 on top of
+  the P2-verification 5/5, acceptance ALL_GREEN 14/14 re-run, worker-drive
+  failures=0, no zombie nodes. Full §6 matrix green on the final binary.
+  **Batch 4 complete.** Batch 5 (default routing) carries a scoping
+  decision: the RPC surface is value-copy — construct calls and live
+  emb-object returns (e.g. the proxy harness's `res`) are not bridged — so
+  a FULL default flip would regress live-semantics bodies; the recommended
+  shape is an opt-in green marker for require-ing async bodies (capability
+  exposed as a supported API, default semantics unchanged), with the full
+  flip deferred to a later live-object-bridging phase.
 
 ## 7. Risks
 
@@ -668,6 +679,9 @@ along with the stale DriveResumePass comments (§8).
 - [x] P2 SHIPPED + independently verified — see §4 P2 as-built deltas and
       §6 P2 STATUS (acceptance 14/14 incl. `promise:green-bridge`; set-close
       refined to settle-capture drops; coordinator teardown-drain fix).
-      Next: P3 (hardening + full-matrix regression + docs), then Batch 5
-      (default routing flip — hatch removal; the suite re-runs with NO hatch
-      as the shipping configuration).
+- [x] P3 SHIPPED — flake sweep on the committed P2 binary (adff059be59):
+      promise gate 3/3 (on top of the P2-verification 5/5), acceptance
+      ALL_GREEN 14/14 re-run, worker-drive failures=0, no zombies; full §6
+      matrix green on the final binary. **Batch 4 complete.** Next: Batch 5
+      (default routing) — scoping decision pending (full default flip vs
+      opt-in green marker; see §6 P3 STATUS).
