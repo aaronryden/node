@@ -17,8 +17,11 @@
 //   fs/os RPC    conduit body requires fs + os with NO hatch (detached-mode
 //                main-thread service; no pump exists for persist bodies),
 //                plus the realm proof (typeof process === 'undefined') and
-//                the RPC-path proof (a Promise-returning method yields the
-//                v1 honest error -- that message exists ONLY on the RPC path)
+//                the RPC-path proof (a Promise-returning method on a
+//                persistent body yields the honest P1 error -- persist-body
+//                promise bridging lands in P2; that message exists ONLY on
+//                the RPC path, while a ONE-SHOT body's promise call is
+//                BRIDGED and does not throw)
 //   stream       body conn.write -> bound PassThrough res; main channel.feed
 //                -> parked conn.read resolves on the worker (full duplex
 //                round-trip through the endpoint)
@@ -121,11 +124,14 @@ async function main() {
       out.roundTrip = fs.readFileSync(path, 'utf8');
       out.host = os.hostname();
       out.platform = os.platform();
-      // RPC-path proof: a Promise-returning method yields the v1 honest error
-      // ONLY on the RPC path (the legacy bridge promises instead). The target
-      // EXISTS on purpose: the orphaned emb-side Promise the bridge discards
-      // then FULFILLS -- a rejecting orphan would trip Node's unhandled-
-      // rejection crash (a probe artifact, not a bridge behavior).
+      // RPC-path proof: a Promise-returning method on a PERSISTENT body gets
+      // the honest P1 error ONLY on the RPC path ("promise bridging for
+      // persist bodies lands in P2" -- Batch 4 P1 bridges one-shot drives
+      // only; the legacy bridge never runs under the hatch). The target
+      // EXISTS on purpose: the invoke's emb-side Promise is orphaned when the
+      // P1 error is thrown, and it FULFILLS (the target exists) -- a
+      // rejecting orphan would trip Node's unhandled-rejection crash (probe
+      // artifact, not bridge behavior).
       try { fs.promises.stat(path); }
       catch (e) { out.promiseErr = String((e && e.message) || e); }
       return out;
@@ -138,8 +144,9 @@ async function main() {
     check('os-values-match-embedding-side',
       r && r.host === os.hostname() && r.platform === process.platform,
       JSON.stringify(r && { host: r.host, platform: r.platform }));
-    check('promise-result-v1-honest-error-rpc-proof',
-      r && /green require RPC \(v1\)/.test(r.promiseErr),
+    check('promise-result-persist-honest-error-rpc-proof',
+      r && /green promise RPC \(P1\)/.test(r.promiseErr) &&
+        /persist bodies lands in P2/.test(r.promiseErr),
       JSON.stringify(r && r.promiseErr));
     h.channel.close();
   }
@@ -227,9 +234,9 @@ async function main() {
       const host1 = os.hostname();       // first-pass RPC -- races the window
       const chunk = await conn.read();    // parks ACROSS the one-shot drive
       const host2 = os.hostname();        // resume RPC -- serviced post-window
-      // RPC-path proof via an EXISTING target (os.tmpdir()): the orphaned
-      // emb-side Promise fulfills; a rejecting orphan would trip Node's
-      // unhandled-rejection crash (probe artifact, not bridge behavior).
+      // PERSISTENT body + Promise result -> the honest P1 error (Batch 4 P1
+      // bridges one-shot drives only; persist bodies land in P2). Thrown
+      // synchronously by the service side -- no orphaned emb Promise.
       let promiseErr = '';
       try { require('fs').promises.stat(os.tmpdir()); }
       catch (e) { promiseErr = String((e && e.message) || e); }
@@ -245,7 +252,12 @@ async function main() {
     // conduit mode -- lib/green_threads.js:117-119).
     const oneShot = await g.spawn(async function oneshotRequireBody(tag) {
       const os = require('os');
-      // RPC-path proof via an EXISTING target -- see the note in fsOsBody.
+      // ONE-SHOT body + Promise result -> BRIDGED (Batch 4 P1): the service
+      // attaches the settle reaction and the trampoline hands back a green
+      // promise -- the call does NOT throw, so promiseErr stays '' (the
+      // unawaited emb stat fulfills; the late settle is freed or dropped --
+      // gt_green_promise_bridge.js T6 covers that shape). An honest error
+      // here would mean the bridge regressed to the v1 path.
       let promiseErr = '';
       try { require('fs').promises.stat(os.tmpdir()); }
       catch (e) { promiseErr = String((e && e.message) || e); }
@@ -253,7 +265,7 @@ async function main() {
     }, 'tail');
     check('oneshot-rpc-via-pump',
       oneShot && oneShot.host === os.hostname() && oneShot.tag === 'tail' &&
-      /green require RPC \(v1\)/.test(oneShot.promiseErr),
+      oneShot.promiseErr === '',
       JSON.stringify(oneShot));
     // The conduit resume completes once the window closes (drained or
     // deferred -- never mid-window); delivery must be exact.
@@ -261,7 +273,7 @@ async function main() {
     check('conduit-resume-rpc-truly-concurrent',
       cr && cr.host1 === os.hostname() && cr.host2 === os.hostname() &&
       cr.chunk === 'race-feed' &&
-      /green require RPC \(v1\)/.test(cr.promiseErr),
+      /green promise RPC \(P1\)/.test(cr.promiseErr),
       JSON.stringify(cr));
     h.channel.close();
   }

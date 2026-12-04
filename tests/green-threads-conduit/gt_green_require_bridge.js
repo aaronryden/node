@@ -25,10 +25,10 @@
 //   T5 GC pressure        50k allocations with the proxies reachable, then
 //                         another RPC call -- proxies are plain data, so the
 //                         legacy method_p GC-FATAL class cannot occur here.
-//   T6 RPC-path proof     a Promise-returning method yields the v1 honest
-//                         error ("green require RPC (v1) ... Promise") -- that
-//                         message exists ONLY on the RPC path (legacy bridges
-//                         promises instead), proving the bridge was used.
+//   T6 promise bridge      a Promise-returning method is BRIDGED (Batch 4 P1):
+//                         fs.promises.stat of a missing path rejects with the
+//                         real ENOENT message -- the RPC path served the call
+//                         and the settle crossed the settled queue.
 //   T7 construct guard    `new` on a bridged export -> v1 TypeError.
 //   T8 error marshaling   require() of a missing module marshals the loader's
 //                         MODULE_NOT_FOUND message back to the body as a
@@ -111,7 +111,11 @@ async function main() {
       })();
       out.keep = keep !== null;
 
-      // T6: Promise result -> the v1 honest RPC error (RPC-path proof).
+      // T6: Promise result -> BRIDGED (Batch 4 P1 promise bridge): stat of a
+      // missing path now rejects with the real ENOENT message marshaled back
+      // through the settled queue -- the RPC path handled the call (the v1
+      // "not bridged yet" error is gone; the RPC-path proof is T7's construct
+      // guard, whose TypeError exists ONLY on the RPC path).
       try {
         await fs.promises.stat('/definitely/missing/xyz');
         out.promiseErr = '<resolved?!>';
@@ -162,8 +166,8 @@ async function main() {
     r && r.postGcRound === 'gc-pressure' && r.keep === true
   );
   check(
-    'T6 Promise result -> v1 honest RPC error (RPC-path proof)',
-    r && /green require RPC \(v1\)/.test(r.promiseErr) && /Promise/.test(r.promiseErr)
+    'T6 Promise result bridged -> rejection marshals ENOENT (Batch 4 P1)',
+    r && /ENOENT/.test(r.promiseErr)
   );
   check(
     'T7 `new` on a bridged export -> v1 TypeError',

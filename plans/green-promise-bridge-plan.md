@@ -1,8 +1,10 @@
 # Green Promise-Result Bridge — Design & Plan (Batch 4)
 
-Status: **P0 DESIGN — READY FOR APPROVAL**. Surface map (§2) filled from the
-explore subagent report (session ses_dbd015fb2ffeZHwGS2qlkEtyfL, HEAD
-68c362ab9eb). No code changes in P0. Baseline: acceptance ALL_GREEN 13/13,
+Status: **P0 APPROVED — P1 SHIPPED (one-shot drive bridging)**. Surface map (§2)
+from the explore subagent report (session ses_dbd015fb2ffeZHwGS2qlkEtyfL, HEAD
+68c362ab9eb). P1 implemented by subagent ses_dbcf9ec0cffeS4EX9zrjvdad4t and
+independently re-verified by the coordinator (gate 5x, acceptance 13/13, full
+regression green; two review fixes folded into the verification build — §4 P1). Baseline: acceptance ALL_GREEN 13/13,
 all standalone gates green. `GT` = src/green_threads.cc below.
 
 ## 0. Goal & requirement link
@@ -408,15 +410,58 @@ along with the stale DriveResumePass comments (§8).
 
 ## 4. Batches
 
-- **P1 — one-shot drive** (src/green_threads.cc): slot struct + settle
+- **P1 — one-shot drive** (src/green_threads.cc): **SHIPPED** — slot struct + settle
   reaction callbacks (FnEmbRpcPromiseSettle/Reject attached per bridge via
   `Function::New(emb_ctx, cb, External::New(emb, slot))`, GT:843-847 idiom)
   + settled queue +
   affinity thread-local (drive loop sets; trampoline reads) + trampoline
   promise branch + worker-local resolver table + one-shot drain step +
   Reactivate wake + late-settle discipline mirroring GT:592-598/4915-4943.
-  Gate: `tests/green-threads-conduit/gt_green_promise_bridge.js` T1/T2/T6/
-  T7/T8 (one-shot shapes, hatch on).
+  Gate: `tests/green-threads-conduit/gt_green_promise_bridge.js` — shipped
+  with checks T1 (readFile round-trip), T2 (ENOENT marshaling), T3 (late
+  settle / multi-await sequence = doc T6), T4 (Promise.all), T5 (GC
+  pressure), T6 (fire-and-forget = doc T8), T7 (sync regressions); one-shot
+  shapes, hatch on, standalone 5x green (the acceptance line lands with P2).
+
+  **As-built deltas (P1, coordinator-verified)**:
+  - Promise-pending marker = additive fields on the request completion
+    (`promise_pending` + `bridge_id`), written by the servicer under req->mtx
+    before done=true (existing mutex happens-before edge); sync wire path
+    byte-identical.
+  - `GreenCallData::pending_bridges` atomic + park/starve extension:
+    bridge-awaiting bodies join the blockable set and the steal-proof park
+    predicate wakes them on `g_emb_rpc_settled_len > 0` (atomic-only under
+    react_mutex_). Without it a bridging body busy-spins to max_idle and the
+    settle strands — this EXTENDS the existing block/park machinery (no new
+    mechanism; deviation from the brief's letter, same spirit).
+  - Non-owner requeue at drain: the settled queue is global but delivery is
+    worker-local; a woken non-owner requeues foreign entries at the front for
+    their owners. Owners are Reactivated SPECIFICALLY by the settle reaction,
+    so delivery never depends on broadcast; churn is bounded (every queued
+    slot's body carries pending_bridges > 0).
+  - Affinity thread-local `g_emb_rpc_body_ctx{gt, sched, is_persist}` pinned
+    by run_partition around each body iteration (with g_green_driving_body),
+    restored after PerformCheckpoint; EmbRpcRoundTrip copies it into the
+    request (queue mutex = hand-off edge).
+  - Teardown: worker table dropped at run_partition end on ALL exit paths
+    (max_idle breaks to teardown instead of returning mid-body); RunTasks
+    drains the settled queue after g_async_drive_active=false and after the
+    worker joins (main is the only emb-owner thread there — no concurrent
+    pushes; later settles take the reaction's stale-free path).
+  - REVIEW FIX (coordinator, in the verification build): the `Then` attach
+    changed from `(void)….ToLocalChecked()` (FATAL on empty MaybeLocal; a
+    silent attach failure would hang the body forever) to an honest `ToLocal`
+    check → free the slot → req->ok=false → the trampoline throws on the
+    green side. Also corrected a gt_conduit_require.js comment that
+    misclaimed 'no orphaned emb-side Promise' on the persist-error path (the
+    invoke's Promise IS orphaned; it FULFILLS — rejecting orphans are the
+    crash class).
+  - Gate expectation updates forced by the replaced v1 error:
+    gt_green_require_bridge.js T6 now asserts the bridged ENOENT rejection
+    (RPC-path proof moves to T7's construct-guard TypeError, still
+    RPC-path-only); gt_conduit_require.js persist-body checks assert the
+    honest P1 error, the one-shot check asserts the call is BRIDGED
+    (promiseErr === ''), the concurrent check asserts the P1 persist error.
 - **P2 — persist/conduit** (src/green_threads.cc; green_conduit_endpoint.*
   only if the drain ordering needs a touch): PersistentDriveSetPass drain
   step + park-predicate extension (g_emb_rpc_settled_len) + set-close drop
@@ -470,6 +515,12 @@ along with the stale DriveResumePass comments (§8).
 - Full regression: acceptance 14/14 (P2 on) + RPC gate w/ hatch failures=0 +
   p0 RESOLVED + MSG×2 + SAB + SPAWN_CONDUIT + FA_TRIVIAL + interference +
   worker-drive + conduit-require; 5x new-gate runs; no zombie nodes.
+- **P1 STATUS (shipped, coordinator-verified)**: gate standalone 5x green
+  (`GT_GREEN_PROMISE_BRIDGE_OK failures=0`, exit 0 every run); acceptance
+  stays 13/13 ALL_GREEN (the acceptance line lands with P2 → 14 harnesses);
+  RPC gate w/ hatch failures=0; p0 RESOLVED; MSG×2 / SAB / SPAWN_CONDUIT /
+  FA_TRIVIAL green; no zombie nodes. The verification build includes the two
+  review fixes (§4 P1 as-built deltas).
 
 ## 7. Risks
 
@@ -529,5 +580,9 @@ along with the stale DriveResumePass comments (§8).
       slot via External + leaf-lock settled queue.
 - [x] §5 close-chain drain point identified: PersistentDriveSetPass drain
       step + PersistReleaseSet GT:5563-5581 (P2 work item).
-- [ ] User approval of this design before P1 code.
-- [ ] Doc committed: docs(green-threads): promise-bridge P0 design.
+- [x] User approval of this design before P1 code. (Approved; P0 doc
+      committed 3fe8d2722a5.)
+- [x] P1 SHIPPED + independently verified — see §4 P1 as-built deltas and
+      §6 P1 STATUS. Next: P2 (persist/conduit drain + park-predicate
+      extension + set-close drop semantics + ordering documentation +
+      acceptance line → 14 harnesses; gates T3/T3b/T4/T5 on persist bodies).
