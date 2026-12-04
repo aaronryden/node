@@ -1,0 +1,490 @@
+# Green Object-Bridge Design (Batch 5) — live emb-object semantics over the RPC spine
+
+Status: DRAFT — awaiting user approval. Prerequisite for the Batch-6 default
+routing flip (user decision 81e438155ba: NO opt-in marker, one unified path,
+full access). Worktree /Users/aryden/dev/node-v26, branch feature/green-threads,
+HEAD 81e438155ba. All anchors below verified against this HEAD by the P0
+mapping subagent (ses_dbcd1e61bffeLmHh4ZJ6o75hPt); locate code by SYMBOL —
+line numbers in older plan docs are stale.
+
+GT = src/green_threads.cc · EP = src/green_conduit_endpoint.cc ·
+EPH = src/green_conduit_endpoint.h · GC = green_threads_gc.cc ·
+SCHED = deps/v8/src/execution/green-thread-scheduler.{h,cc}
+
+## 1. Surface map (authoritative, from the P0 mapping report)
+
+### 1.1 RPC bridge current state (GT)
+- `GreenEmbRpcRequest` :1085-1129 — Kind{kRequire,kCall}; module_name;
+  method_id; args_wire/args_sabs; completion mtx/cv/done/ok/error/
+  result_wire/result_sabs; Batch-4 affinity gt/sched/is_persist/set (filled
+  by `EmbRpcRoundTrip` :1927-1961 from thread-local `g_emb_rpc_body_ctx`
+  :1233-1245); `promise_pending`+`bridge_id` :1127-1128 (servicer writes
+  under req->mtx before done=true).
+- Queue/service: `g_emb_rpc_queue`/`_mtx` :1131; `g_emb_rpc_service_active`
+  :1133; pump wake cv `g_emb_rpc_pump_mtx/cv` :1139-1140 (condvar, NOT
+  uv_async — pump never blocks in uv_run :1134-1138); `g_emb_rpc_queue_len`
+  :1141; id counters :1142/:1147.
+- Service-active union: `g_emb_rpc_pump_running` :1156 +
+  `g_emb_rpc_persist_set_count` :1157 → `EmbRpcRefreshServiceActive`
+  :1158-1163; both counters move on MAIN thread only (RunTasks arm/disarm
+  :4416/:4516; PersistDrive/PersistReleaseSet).
+- Registries (leaking function-local statics, process lifetime,
+  service-thread-only under `g_emb_rpc_service_mtx`): `EmbRpcMethodRegistry`
+  :1258-1263 (uint32 id → `GreenEmbRpcMethod{Global<Value> fn, recv}`
+  :1253-1256 — EMB-heap Globals); `EmbRpcModuleCache` :1265-1269 (wire
+  bytes only); register `EmbRpcRegisterFunction` :1348-1358.
+- Envelope helpers `g_emb_rpc_invoke_fn`/`g_emb_rpc_require_fn` :1281-1282;
+  `kEmbRpcInvokeSrc` (Reflect.apply in try/catch → {ok,v}/{ok:false,e})
+  :1284-1288; `kEmbRpcRequireSrc` :1290-1294; compiled `EmbRpcCompileHelper`
+  :1296, `EmbRpcEnsureHelpers` :1310, `EmbRpcUnwrapEnvelope` :1324 (C++
+  TryCatch unreliable across pump/main emb-ownership alternation :1271-1280).
+- `EmbRpcDescribe` :1612-1670 — kinds fn/value/object/unsupported; depth cap
+  3 :1610; clone-first via GreenSerializeValue :1626; throwing getters
+  skipped :1657. A JS class is IsFunction()==true → registers as plain `fn`
+  today (:1618-1624).
+- Service: `EmbRpcServiceRequire` :1672-1744; `EmbRpcServiceCall`
+  :1746-1862 (argv deserialize :1756-1764; Reflect.apply :1776-1784;
+  promise branch :1803-1851 attaches Promise::Then with
+  `FnEmbRpcPromiseSettle` :1488/`FnEmbRpcPromiseReject` :~1518 +
+  External(slot), marks done immediately with promise_pending+bridge_id,
+  affinity gate :1813-1818; sync result → GreenSerializeValue :1852-1861).
+  `EmbRpcServiceQueue` :1873-1899 (service_mtx drain, one pop per queue_mtx
+  critical section, done under req->mtx, notify after release).
+- Trampoline `GreenEmbRpcCallTrampoline` :2090-2224 — no-service + hazard-5
+  honest throw :2098-2107; prime guard :2111; **IsConstructCall → v1
+  TypeError :2119-2126**; External method_id decode :2127-2129; argv
+  serialize :2131-2150; `EmbRpcRoundTrip` :2151; promise-pending branch
+  :2167-2210 (green Promise::Resolver on body ctx; `GreenEmbRpcBridgeEntry`
+  in worker-local table :2183-2188; pending_bridges++ :2194-2196; persist:
+  g_emb_rpc_persist_bridges++ + d->bridge_ids.push_back :2204-2206); sync
+  result → ConduitDeserializeMsg in body ctx :2211-2223.
+- `EmbRpcMakeProxy` :2228-2235 — proxy payload = method_id in External
+  (FunctionTemplate::New(green, trampoline, ext)); no emb handle crosses.
+  `EmbRpcBuildGreen` :2242-2308; unsupported stub :2077-2085.
+- Dispatch `GreenBridgeRequireRpc` :2316-2372; `GreenBridgeRequire` :2390-2407
+  (RPC when service active else legacy; hazard-5 honest error :2392-2402).
+- Worker-side bridge table `EmbRpcBridgeTable` :1567-1573 (thread_local,
+  worker-local green-heap Persistents :1550-1555); entries :1556-1565;
+  `EmbRpcReclaimDeadPersistSlots` :1584-1598.
+- Service contexts: pump arm/disarm :4416/:4516; pump loop uv_run(NOWAIT)
+  :4459 + emb checkpoint :4466-4472 + defensive service :4477 + 1ms park
+  :4482-4491; detached cb `GreenEmbRpcDetachedCb` :1911-1918 (uv_async on
+  uv_default_loop, unref'd :1180-1190, armed once by PersistDrive); window
+  handshake `GreenHandleWindowOpen` :2022-2043 (main services blocked passes
+  re-entrantly), `GreenHandleWindowClosePasses` :2048-2054,
+  `GreenWindowPassGuard` :2059-2075 (constructed at PersistentDriveSetPass
+  entry :5791, waits WITHOUT mutator lock), state :2014-2017.
+
+### 1.2 Green-side object idioms
+- `InstallGreenAsyncGlobals` :3669-3699 (FunctionTemplate::New +
+  Global()->Set; no interceptors/SetNativeDataProperty in green code).
+- **Template + internal-field wrap idiom**: `BuildWrapper` EP:359-393 —
+  ObjectTemplate::New + SetInternalFieldCount(2) + NewInstance; fields =
+  External(id) + External(endpoint*); methods as plain function properties
+  :375-392. `EndpointFrom` EP:312-354 re-validates raw backref against
+  g_tbl before trusting (:317-343 "Stale backref"). THE model for green
+  proxy objects.
+- GREEN-heap Persistents (safe on owning worker): GreenCallData :274-461
+  (context_p, args_p, result_p, exc_p, settle_value_p, async_promise_p,
+  caller_resolver_p/caller_ctx_p emb :395-398); GreenEmbReact :205-227;
+  GreenInbound/Outbound/InMsgWork :237-269; bridge table entries :1556-1565.
+- EMB-heap: method registry :1253-1269; envelope helpers :1281;
+  g_green_emb_loader_p/ctx_p/isolate :562-568 (GreenCaptureEmbLoader
+  :576-609); ep drain_fn/msg_deliver_fn (main-loop only, EP:269-273);
+  legacy GreenBridgeMethod.method_p/receiver_p :717-720 — THE FATAL CLASS.
+- CRITICAL CLASS (verified comments): emb handles touched from green-armed
+  workers, or emb Persistents resolved on green heap → x25/thread_local_top_
+  mismatch → GetRootForNonJSReceiver FATAL (GT:1213-1221, :2383-2389;
+  GC:282-297 null-native-context-root). SAFE: plain data/integer ids in
+  External; green-heap Persistents on owning worker; emb Persistents on
+  emb-owner threads only (main/pump/detached/window).
+
+### 1.3 Delivery surfaces (emb→green)
+- Settled queue: `EmbRpcPromiseSlot` :1397-1414 (wire bytes + affinity, no
+  V8 handles); `EmbRpcPublishSettledSlot` :1441-1483 (release-store
+  settled; stale-free one-shot when !g_async_drive_active :1448-1458; push
+  under LEAF `g_emb_rpc_settled_mtx` :1459-1463; wake OUTSIDE leaf: persist
+  → g_persist_wake + ReactivateGreenThread(g_persist_wake_gt) :1474-1477;
+  one-shot → sched->ReactivateGreenThread(gt) :1482).
+- Drain order one-shot run_partition :3972+: (1) pending_reads :4054-4115
+  (pump_done spin handoff :4110); (2) legacy pending_emb :4117-4158
+  (CopyValueAcross); (3) settled bridges :4161-4271 (persist requeue
+  :4189-4194; foreign-id/gt requeue :4204-4209; own-gt dead-id freed
+  :4211-4216; delivery deserialize+resolve :4226-4260); (4) checkpoint
+  :4283-4285. NO conduit inbound step in one-shot (single call site
+  :5881).
+- Drain order PersistentDriveSetPass :5783+ (documented :5926-5928 "finished
+  reads → inbound → BRIDGES → in_msgs → outbound → checkpoint"): reads
+  :5835-5865; inbound :5875-5923; bridges :5943-6031 (extra isolate scope
+  :5973-6022; persist_bridges-- :6027); in_msgs :6041-6086; outbound
+  :6100-6120; checkpoint :6122; settle-capture drops :6181-6202.
+- Conduit inbound: pending_in_msgs behind msgs_mtx (EP:256-265);
+  `ConduitTryDequeueInMsg` EP:1338-1370 (atomic closed/aborted checked
+  lock-free first); producer `__conduit_post_to_body` (main only) EP:1461+.
+- Wakes: ReactivateGreenThread any-thread, lock-free react_queue_
+  (SCHED:103-120, .cc:502 WaitForReactivationWithPred); g_persist_wake/
+  g_persist_wake_gt :636-646; g_async_drive_active :611-617; persistent
+  worker park predicate :6422-6467 — ATOMICS-ONLY under react_mutex_
+  (:6446-6465); one-shot predicate :4344-4371. GreenPersistArmCallback
+  :6400-6413 (main-loop relay; never runs a pass on main). GreenPersistArmAll
+  :7824; per-set arm init :6660.
+
+### 1.4 Lifetime/close/inert idioms
+- NO SetFinalizer in this fork (zero matches in deps/v8/include + src —
+  verified). Available: `Persistent::SetWeak` (v8-persistent-handle.h
+  :152-161/:484-500; used src/async_wrap.cc:268) + JS WeakRef/
+  FinalizationRegistry. Shared-heap build: emb+green share IsolateGroup →
+  weak-callback firing thread is wherever GC ran → marshal through queues,
+  never touch emb directly from a weak callback.
+- Close idiom: `FnConduitClose` EP:692-725 (idempotent closed.store under
+  out_mtx; uv_close(arm, FnConduitArmCloseCb); GreenPersistArmAll to reject
+  parked reads); `FnConduitArmCloseCb` :670-690 (erase from g_tbl while
+  holding shared_ptr keep). abort_msg WRITE-ONCE protocol EP:216-226
+  (written once under out_mtx before aborted.store(release); acquire readers
+  may read lock-free) — the reusable "emb object died" pattern.
+- Inert-ification: EndpointFrom re-validation → "conduit endpoint wrapper is
+  not bound to an endpoint" (EP:1020/:1153/:1409); late close on freed
+  endpoint = safe no-op (:697-703); unknown id → DEAD wrapper (:868).
+
+### 1.5 Backpressure model (EP)
+- Fields :207-283: budget=65536 :228; BpMode{kBudgetDepth,kResWrite} :229;
+  downserver_paused :230; out_bytes/overflow_bytes/delivered :231-233;
+  out_mtx + out_pipe/out_overflow :239-241; in_mtx + in_pipe/in_eof
+  :249-251; arm uv_async :236.
+- `FnConduitWrite` park predicate :584-633 (over_depth = out_bytes+len >
+  budget; authority kBudgetDepth ? over_depth : (downserver_paused ||
+  over_depth) :597-599; overflow chunk + GreenStartOutboundWrite park
+  :604-625); `__conduit_drain` :514-556 (main-loop only, repopulates up to
+  budget); FnConduitSetBudget :727-748; FnConduitSetPaused :750-774;
+  __conduit_query :776+. NOTE: conduit-capacity-predicate-park-plan.md
+  header says "Not implemented" — STALE, kResWrite shipped.
+
+### 1.6 Liveness acceptance criteria (gt_parallel_proxy.js)
+- 4 concurrent green bodies via g.spawn(srcBody, res, idx, srcURL,
+  numbered, handleStart) (:266 — `res` non-trailing → Persistent emb arg
+  today). Body semantics: require('http') :88; http.get with
+  res.setEncoding + **res.on('data'/'end'/'error')** :47-56; res.write with
+  **write()===false → await new Promise(d => res.once('drain', d))**
+  :96-111; server-side res.end() :274; slow client driving real socket
+  backpressure via **res.pause()/resume()** :144-148; many ticks (3000-line
+  upstream). Tokens GT_PARALLEL_PROXY_OK/FAIL/HANG/CRASH (:231/:300/:303);
+  acceptance line conduit_acceptance.sh:76.
+- Header :14-24 states bodies are EMB-ROUTED today (BodyUsesBridgedModule
+  GC:312 via DetectEmbeddingRealm GC:399-436 → SetupAndRunAsyncBody
+  GT:4528); hatch read GT:4618; GT:4607-4615 documents the force-flag
+  watchdog by design (live res cannot cross; green fn args throw "args not
+  cloneable").
+- Batch-6 non-regression criteria ON THE GREEN PATH: (a) res.write +
+  write()===false + res.once('drain') with LIVE emb res proxy; (b) http.get
+  response 'data'/'end'/'error' marshaling across ticks; (c) 4-body
+  parallelism + integrity + backpressure (start-delta <150ms, fetch-span
+  <2×single, writeFalse>0, per-body line order); (d) req.setTimeout/destroy
+  error paths reject green awaits faithfully; (e) res.end lifetime; (f) no
+  leak/UAF when bodies settle before emb sockets close (inert proxies).
+
+### 1.7 Construct-call V8 surface
+- Emb constructors are JS classes in lib/ (events.js EventEmitter,
+  streams.js Duplex/Readable/Writable/Transform, internal/http_server
+  Server) → require('events').EventEmitter is an emb JS function →
+  registers as {kind:'fn'} today; `new` hits trampoline TypeError
+  :2119-2126.
+- API available: FunctionTemplate::HasInstance (v8-template.h:629),
+  Function::NewInstance (:872/:1017); Node HasInstance idioms
+  (node_blob.cc:168, node_sockaddr.cc:687/:742, node_messaging.cc:95/:181/
+  :338); JS Reflect.construct works on emb (invoke helper already uses
+  Reflect.apply :1286).
+
+## 2. Design
+
+### 2.1 Construct dispatch
+- `GreenEmbRpcRequest` gains `bool is_construct` (kCall reused — a
+  constructor IS a registered function; no new registry).
+- New compiled helper `kEmbRpcConstructSrc` beside kEmbRpcInvokeSrc:
+  `try { return {ok:true, v: Reflect.construct(fn, args, fn)} } catch (e)
+  { return {ok:false, e: String(e && e.message || e)} }`. Non-class
+  targets throw naturally → honest error envelope. No descriptor change
+  (classes are already {kind:'fn'}).
+- Trampoline: replace the IsConstructCall TypeError branch :2119-2126 with
+  the normal serialize→round-trip flow stamping is_construct.
+- Construct results are ALWAYS live objects → instance path (§2.3), never
+  value-snAPSHOT.
+
+### 2.2 RPC-side value classification (new serializer/deserializer rules)
+The conduit serializer stays strict (GreenSerializeValue unchanged — conduit
+postMessage semantics preserved). A NEW RPC-side pair adds two markers:
+- **Serialize (worker side, trampoline args + event payloads)**:
+  - green JSFunction → `{kind:'handler', id}` marker; worker-local
+    `EmbRpcHandlerTable` (thread_local, mirrors EmbRpcBridgeTable :1567):
+    entry {Persistent<Function> fn, body green ctx, affinity gt/sched/
+    is_persist, id}; ids from g_emb_rpc_next_handler_id.
+  - green proxy object (internal-field re-validation like EndpointFrom) →
+    `{kind:'instance', id}` marker.
+  - everything else → today's clone path; uncloneable non-function →
+    existing honest "args not cloneable" error.
+- **Deserialize + post-bind (service side, after ConduitDeserializeMsg on
+  emb ctx)**: walk deserialized argv; `{kind:'handler',id}` → emb wrapper
+  `Function::New(emb, GreenEmbRpcHandlerCb, External::New(emb, id))`;
+  `{kind:'instance',id}` → EmbRpcObjectRegistry lookup → the REAL emb
+  object (unknown id → honest "instance not found" throw); plain values
+  unchanged. Same post-bind for event/result payloads on the emb side.
+- **Deserialize (worker side, results + event args)**: `{kind:'instance',
+  id, names?}` → proxy build (§2.4) with worker-local
+  `EmbRpcInstanceCache` (id → Persistent<JSObject> green proxy; identity
+  res===res within one worker); first delivery for an id carries the
+  method-name list, later markers carry id only. `{kind:'handler'}` in a
+  payload → unsupported marker → honest error (green fns inside event
+  payloads are out of scope v1).
+
+### 2.3 Emb object-instance registry + live-object detection
+- `EmbRpcObjectRegistry()` — leaking function-local static (method-registry
+  idiom :1258-1263): unordered_map<uint64, EmbRpcObjectEntry{Global<Object>
+  obj}>; ids from g_emb_rpc_next_object_id; MUTATED/READ ONLY on service
+  threads under g_emb_rpc_service_mtx (never a green worker — hazard 5).
+- `EmbRpcRegisterObject(emb_obj)` called on the service thread whenever a
+  result/payload/construct value classifies as LIVE:
+  - construct results: always;
+  - method results / event payloads: **duck-type rule v1** — object with a
+    callable `on` property → live (all live Node objects are
+    event-emitting or stream-shaped with .on; plain data objects are not).
+    Clone-first probe only for objects WITHOUT .on (today's behavior for
+    plain graphs preserved). Heuristic limits documented (R1).
+- Registration captures the method surface ONCE (service thread, emb):
+  function-valued keys over own + immediate prototype chain (cap
+  kEmbRpcDescribeDepth-like bound; getters/values out of scope v1 — R6) →
+  descriptor {kind:'instance', id, ctor_name?, names[]}.
+- Result classification order in EmbRpcServiceCall (and event serialization):
+  construct? → instance. .on-duck? → instance. else clone-first → value;
+  clone failure → unsupported (today's behavior).
+- Instance METHODS dispatch via a new request Kind `kInstanceCall`
+  {instance_id, name, args_wire...} — no per-method registry entries:
+  service does registry lookup → Get(name) → Reflect.apply(fn, obj, args)
+  through the envelope idiom; promise results reuse the Batch-4 promise
+  branch; results re-classify (instance marker / value / promise-pending).
+  Proxy methods are therefore dynamic without enumeration churn.
+
+### 2.4 Green proxy objects
+- Build shape = BuildWrapper idiom (EP:359-393): ObjectTemplate::New(green
+  ctx) + SetInternalFieldCount(1) + NewInstance; field[0] = SmallInteger/
+  External(instance_id). Per-method FunctionTemplate::New(green,
+  GreenEmbRpcInstanceCallTrampoline, External(method_slot)) where slot
+  indexes a worker-local `EmbRpcInstanceMethodTable`
+  (thread_local; entry {uint64 instance_id; Global<String> name} — name is
+  a GREEN-heap String built from the descriptor wire; slots process-
+  monotonic, entries never freed until worker teardown — bounded leak, R4;
+  settle-capture records slots for best-effort drop in hardening).
+- Trampoline (instance call): decode slot → serialize args (§2.2 rules) →
+  kInstanceCall round-trip → result classify/deserialize (§2.2 worker
+  side); promise-pending reuses the bridge-entry machinery.
+- Chainability: `on`/`once`/`write` etc. return whatever emb returns —
+  instance result → cached proxy (identity preserved); boolean/value →
+  value (write()===false works — harness criterion (a)).
+- Proxy inert-ification: worker-local cache entry gains atomic-style state
+  via a per-entry flag; set when an `instance_closed`/`instance_error`
+  notification arrives (§2.7) → subsequent method calls throw honest
+  "green proxy instance <id> (<ctor>) is closed" (mirrors the
+  "not bound to an endpoint" string class).
+
+### 2.5 Event marshaling (emb → green handlers)
+- Subscription: `proxy.on('data', greenFn)` → instance-call trampoline →
+  kInstanceCall RPC → service post-binds greenFn to the emb wrapper →
+  calls instance.on('data', wrapper) on emb. The wrapper carries ONLY the
+  handler id (External integer — no green handle on emb).
+- Wrapper fires (emb thread — main or pump; both are emb owners by
+  construction): `GreenEmbRpcHandlerCb(info)` serializes info args via the
+  RPC serializer (§2.2 — live objects in payloads become instance markers,
+  registered at serialization time) → pushes `GreenCallWork{kind,
+  handler_id|instance_id, wire, sabs, affinity}` onto the NEW
+  `g_emb_rpc_green_calls` queue (leaf mutex g_emb_green_calls_mtx +
+  atomic len g_emb_green_calls_len) → wakes the OWNER: one-shot affinity →
+  sched->ReactivateGreenThread(gt) (stale gate !g_async_drive_active →
+  free, mirrors slot stale discipline :1448-1458); persist → g_persist_wake
+  + ReactivateGreenThread(g_persist_wake_gt) (never body data/mutator
+  lock — hazard 7 discipline).
+- Serialization failure on the emb side (uncloneable payload): push
+  `{kind:'serialize_error'}` work entry → worker delivers a synthetic
+  Error to the handler (honest, R8) — never a silent drop.
+- Worker drain step (NEW) in BOTH loops, fixed order:
+  - one-shot: reads → pending_emb → bridges → **GREEN_CALLS** → checkpoint;
+  - persist: reads → inbound → bridges → in_msgs → **GREEN_CALLS** →
+    outbound → checkpoint. (conduit data keeps precedence; per-queue FIFO.)
+- Delivery: pop → handler table lookup → DEAD ID → free entry (no crash,
+  no UAF — the emb wrapper outliving a handler is safe by design; emb
+  listener leak until close is documented, R4) → deserialize args in body
+  ctx → build/cache instance proxies → invoke green fn in body ctx →
+  PerformCheckpoint runs its promise reactions (existing machinery).
+  Handler-internal RPCs (trampoline blocking round-trips inside the
+  callback) ride the EXISTING service contexts + window guard — same
+  guarantee as today's sync calls from body code.
+- Park/starve predicates (atomics-only, hazard 6): persist predicate adds
+  `|| (g_emb_green_calls_len > 0 && g_emb_rpc_persist_green_calls > 0)`;
+  one-shot predicate adds the per-body pending-green count × finished-reads
+  pattern already at :4344-4371. Every wake source stores its flag BEFORE
+  Reactivate.
+- Settle-capture extension: GreenCallData gains green_call/handler id
+  lists + owner back-refs (mirrors bridge_ids :6181-6202) — undelivered
+  entries for a settling body are dropped at capture; late settles become
+  dead-id drops.
+
+### 2.6 Argument marshaling (green → emb, beyond values)
+- Green function passed as an arg (http.get(url, cb) shape): handler
+  marker (§2.2) → emb wrapper → fires later on emb thread → green-call
+  queue → worker invokes cb(proxy...) — the body's continuation runs
+  inside the worker's drain, NOT inside a blocked RoundTrip (the original
+  call already returned; http.get itself returned its request instance).
+- Return values of green handlers are DISCARDED v1 (fire-and-forget event
+  semantics). A SYNCHRONOUS callback-result requirement (emb blocks on
+  green return) is IMPOSSIBLE across threads without deadlocking the
+  worker — documented hard limit; bodies use await instead.
+- Green proxies passed as args → instance markers → emb real objects
+  (cross-thread identity via registry ids; the green proxy OBJECT itself
+  never crosses isolates — cross-worker proxy identity unsupported, R5).
+
+### 2.7 Lifetime, close, inert-ification
+- Registration side-effect (service thread, emb): every registered instance
+  gets built-in `close`+`error` listeners (streams/sockets/responses emit
+  these; EventEmitter-style objects without them simply never fire) →
+  wrapper marshals `{kind:'instance_closed'|'instance_error', id}` through
+  the green-calls queue → worker marks the cache entry inert + rejects any
+  parked await bound to it faithfully (harness criteria (d)/(f)).
+- Body settles before emb object closes: settle-capture drops worker-side
+  entries (§2.5); emb listeners fire into the void → dead-id drops (safe);
+  emb object lifetime is its own (closed by the emb side or process exit).
+  Leak until close documented (R4).
+- Explicit close: proxy.destroy()/proxy.end() = normal instance calls →
+  emb method ✓ (harness criterion (e)).
+- Hardening (NOT v1): JS FinalizationRegistry best-effort close hook on
+  green side (callback posts a ONE-WAY RPC — needs a fire-and-forget
+  enqueue variant of EmbRpcRoundTrip that never blocks: EmbRpcPostOneWay);
+  one-way unsubscribe-all at settle-capture; Persistent::SetWeak on emb
+  instances with queue-marshaled notification (firing thread unknown →
+  marshal-only discipline).
+- Teardown: registry is process-lifetime (leaking static) — emb objects die
+  with the isolates at V8::Dispose; AtExit LIFO order (StopGloopDaemon
+  :3457 → StopPersistentDriveWorker :6494 → DisposeWorkerIsolates :2733 →
+  DisposeGreenIsolate :2704) means nothing touches the registry after
+  isolate disposal ✓ — no new AtExit hook required (documented).
+
+### 2.8 Backpressure (v1 = explicit, harness-driven)
+- v1: NO auto-pause. Event queues are bounded by production rate; the
+  harness drives real backpressure explicitly (res.pause()/resume() +
+  write()===false + 'drain' — all ordinary instance calls/events ✓).
+- Hardening (R3): high-water mark on g_emb_rpc_green_calls → one-way
+  pause RPC to stream-shaped instances (read/pause duck), resume on
+  drain-low; mirrors the conduit depth-floor + tighten-gate split
+  (§1.5 model).
+
+## 3. Batch split
+
+- **B5a — construct + instances + proxies + events (core spine)**:
+  is_construct flag + kEmbRpcConstructSrc helper; EmbRpcObjectRegistry +
+  register/describe; RPC serializer/deserializer markers + post-bind;
+  kInstanceCall + instance trampoline + method table; handler table +
+  GreenEmbRpcHandlerCb + green-calls queue + both drain steps + predicates
+  + settle-capture extension; close/error auto-listeners + inert-ification.
+  GATE gt_green_object_bridge.js: T1 new events.EventEmitter() →
+  on('x', h)/emit('x', {value}) round-trip (handler invoked with value);
+  T2 off() stops delivery; T3 multiple handlers both fire; T4 construct a
+  non-class → honest TypeError; T5 emit with uncloneable-in-emb payload →
+  serialize_error delivered as Error (no silent drop); T6 body settles,
+  late emit → dead-id drop, clean exit (no crash/UAF); T7 instance method
+  with args + return value classification (boolean write-shape); T8 proxy
+  identity (on returns proxy; chained calls).
+- **B5b — live returns + factories + callbacks-as-args**: duck-type live
+  detection on method results; factory results (fs.createReadStream,
+  zlib.gzip cb-shape); nested instances in event payloads; instance cache
+  identity across deliveries. GATE gt_green_live_objects.js: T1
+  zlib.gzip(buf, cb) — green cb as arg, err+result delivered (cb-marshaling
+  proof without network); T2 fs.createReadStream → 'data' events assemble
+  file content byte-exact + 'end'; T3 createReadStream(missing) → 'error'
+  event → green catch (faithful rejection); T4 two factories → distinct
+  instances; same instance twice → identical proxy; T5 stream pause/resume
+  explicit backpressure (highWaterMark small; count data events across a
+  pause window).
+- **B5c — proxy harness on the green path (Batch-6 readiness)**: port
+  gt_parallel_proxy.js OFF emb routing (delete its emb-realm assumptions;
+  it runs WITHOUT the hatch); all §1.6 criteria (a)-(f) verified; existing
+  tokens preserved; 5x flake. This gate IS the flip's acceptance test.
+- **B5d — hardening (optional, last)**: FinalizationRegistry close hook +
+  EmbRpcPostOneWay; settle-capture one-way unsubscribes; getters
+  (statusCode-class); high-water auto-pause; docs.
+- **Batch 6 — the flip**: remove hatch (BodyNeedsEmbeddingRealm :4599-4620
+  → false for async bodies); suite re-runs with NO hatch anywhere;
+  SetupAndRunAsyncBody + emb-realm routing become dead for async bodies →
+  deletion candidate with the §8 endgame (legacy bridge serves sync-pool
+  until the sync-pool service lands).
+- **§8 endgame (later)**: sync-pool service/routing decision → delete
+  GreenBridgeRequireLegacy + the sync pool.Run emb-entry window → the
+  single require path is complete (user's "everything unified").
+
+## 4. Deadlock & ordering analysis
+- Wrapper fires on main or pump (emb owners by construction): during a
+  one-shot drive main is blocked in join → emb JS runs on pump only →
+  wrapper fires on pump ✓; during persist, main runs emloop ✓; inside a
+  RunTasks/M2Probe window main is inside a native call — emb JS cannot run
+  there (microtasks deferred to checkpoints) — window service is the only
+  main-side emb execution and it drains queues, it does not fire wrappers
+  mid-service (a wrapper firing DURING window service would re-enter — the
+  green-calls push is queue+atomics only, never emb JS → safe).
+- Worker blocks inside a handler-invoked callback doing an RPC round-trip:
+  service contexts are alive (pump running / detached armed / window
+  re-entrant); GreenWindowPassGuard defers persist pass entry WITHOUT the
+  mutator lock (Batch-3 machinery unchanged).
+- Lock order additions: g_emb_green_calls_mtx is a LEAF (settled_mtx
+  discipline :1416-1422 — never across a V8 call, uv_async_send, or another
+  lock). Service_mtx chain unchanged. Green-calls push never takes
+  mutator lock (hazard 3).
+- Handler/instance tables are worker-local thread_local (hazard 4); cross
+  worker access never happens (ids cross, objects don't).
+- Settle-capture ordering: capture-drop runs BEFORE the microtask queue
+  dies (same window as bridge drops :6181-6202) — no delivery into a dead
+  queue (UAF class avoided by construction).
+
+## 5. Hazards (inherited 1-13 from the mapping report govern; new ones:)
+- H14: green function args are uncloneable — they now take the handler
+  marker path; ALL other uncloneables keep the honest throw.
+- H15: emb listeners outlive handlers by design (dead-id drops are safe;
+  leak-until-close documented; hardening unsubscribes).
+- H16: instance registry + method-slot tables are process/worker-lifetime
+  leaks — bounded by instance count; hardening adds one-way release.
+- H17: duck-type .on heuristic can misclassify (R1) — plain data objects
+  without .on keep clone semantics; documented escape: hardening
+  class-registry detection.
+- H18: getters/values on instances unsupported v1 (R6) — method surface
+  only; proxy.statusCode-class reads return undefined until hardening.
+- H19: synchronous callback-result requirement is a hard impossibility
+  across threads (§2.6) — documented; await is the supported shape.
+
+## 6. Gates & verification matrix (per batch)
+- Each batch: ONE build (ninja -j20, tee /tmp/build_b5x.log, verify LINK
+  node); new gate standalone 5x; acceptance suite (14 harnesses; B5c ports
+  the proxy harness → it must pass WITHOUT hatch); RPC gate w/ hatch
+  failures=0; p0 RESOLVED; MSG_CHANNEL x2; SAB; h_conduit_spawn;
+  fa_trivial; interference; worker-drive; conduit-require; promise gate.
+- Batch 6: FULL suite with NO hatch anywhere (GT_FORCE_GREEN_REQUIRE unset
+  and unread); proxy harness on green path = liveness acceptance.
+
+## 7. Risks
+- R1 duck-type misclassification → documented; hardening class-registry.
+- R2 handler reentrancy (callback RPCs into the same body) → existing
+  service contexts + window guard cover; T6-style tests exercise it.
+- R3 event-storm memory (no auto-pause v1) → bounded by production rate;
+  harness drives explicit pause/resume; hardening high-water.
+- R4 registry/slot leaks → bounded; hardening one-way release +
+  FinalizationRegistry.
+- R5 cross-worker proxy identity confusion → unsupported; documented.
+- R6 getter surface gaps → v1 methods only; hardening phase.
+- R7 flip regression on non-harness live bodies → B5c criteria + no-hatch
+  suite are the gate; §8 endgame removes the emb path entirely.
+- R8 serialize_error honesty → synthetic Error delivery, never silent drop.
+
+## 8. Status checklist
+- [x] P0 mapping report (ses_dbcd1e61bffeLmHh4ZJ6o75hPt, HEAD 81e438155ba)
+      — anchors embedded in §1 above (the report is superseded by this doc).
+- [x] USER APPROVED — design accepted ('yes do it'); B5a delegated.
+- [ ] B5a shipped + verified + committed.
+- [ ] B5b shipped + verified + committed.
+- [ ] B5c shipped + verified + committed (proxy harness on green path).
+- [ ] B5d (optional hardening).
+- [ ] Batch 6 flip: hatch removed; no-hatch suite green; committed.
+- [ ] §8 endgame: sync-pool service → legacy bridge deletion (single
+      require path complete).
