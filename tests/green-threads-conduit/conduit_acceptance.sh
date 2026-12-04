@@ -73,6 +73,7 @@ run_one "phase3:inbound-fifo"   "$SUITE_DIR/ph3_inbound.js"        "PHASE3_OK"
 run_one "phase4a:bidirectional" "$SUITE_DIR/ph4_bidir.js"          "PH4_BIDIR_OK"
 run_one "phase4b:lifecycle"     "$SUITE_DIR/ph4_lifecycle.js"      "PH4_LIFECYCLE_OK"
 run_one "phase4c:conduit-relay-backpressure" "$SUITE_DIR/ph4_conduit_backpressure.js" "PH4_CONDUIT_BP_OK"
+run_one "proxy:4-embodies-parallel-backpressure" "$SUITE_DIR/gt_parallel_proxy.js" "GT_PARALLEL_PROXY_OK"
 
 echo
 echo "--- per-harness results ---"
