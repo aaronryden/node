@@ -606,13 +606,18 @@ along with the stale DriveResumePass comments (§8).
   committed P2 binary (adff059be59) — promise gate standalone 3/3 on top of
   the P2-verification 5/5, acceptance ALL_GREEN 14/14 re-run, worker-drive
   failures=0, no zombie nodes. Full §6 matrix green on the final binary.
-  **Batch 4 complete.** Batch 5 (default routing) carries a scoping
-  decision: the RPC surface is value-copy — construct calls and live
-  emb-object returns (e.g. the proxy harness's `res`) are not bridged — so
-  a FULL default flip would regress live-semantics bodies; the recommended
-  shape is an opt-in green marker for require-ing async bodies (capability
-  exposed as a supported API, default semantics unchanged), with the full
-  flip deferred to a later live-object-bridging phase.
+  **Batch 4 complete.** Batch 5 scoping — USER DECISION: NO opt-in marker.
+  One unified path, full access: every require-ing async body goes
+  green+RPC. Because the RPC surface is value-copy today (construct calls
+  throw; live emb-object returns like the proxy harness's `res` become dead
+  snapshots), the full default flip is gated on a live-object bridging
+  phase: Batch 5 = object bridge (construct dispatch, green-side proxies,
+  event marshaling over the existing wake/drain surfaces, lifetime/GC
+  integration, stream backpressure); Batch 6 = default routing flip
+  (GT_FORCE_GREEN_REQUIRE hatch removed; BodyNeedsEmbeddingRealm false for
+  require-ing async bodies; gt_parallel_proxy becomes the liveness
+  acceptance gate ON the green path). Endgame per §8 of the unification
+  plan: sync-pool legacy-bridge deletion completes the single require path.
 
 ## 7. Risks
 
@@ -682,6 +687,9 @@ along with the stale DriveResumePass comments (§8).
 - [x] P3 SHIPPED — flake sweep on the committed P2 binary (adff059be59):
       promise gate 3/3 (on top of the P2-verification 5/5), acceptance
       ALL_GREEN 14/14 re-run, worker-drive failures=0, no zombies; full §6
-      matrix green on the final binary. **Batch 4 complete.** Next: Batch 5
-      (default routing) — scoping decision pending (full default flip vs
-      opt-in green marker; see §6 P3 STATUS).
+      matrix green on the final binary. **Batch 4 complete.** Batch 5
+      decision (user): NO marker — unified single path, full access.
+      Sequence: Batch 5 = live-object bridging (P0 design doc
+      plans/green-object-bridge-plan.md to be written), Batch 6 = default
+      routing flip (hatch removal; proxy harness = liveness gate). See §6
+      P3 STATUS.
