@@ -997,10 +997,14 @@ struct GreenEmbRpcRequest {
 static std::deque<GreenEmbRpcRequest*> g_emb_rpc_queue;
 static std::mutex g_emb_rpc_queue_mtx;
 static std::atomic<bool> g_emb_rpc_service_active{false};
-static uv_async_t g_emb_rpc_async_em = {};
-static uv_async_t g_emb_rpc_async_g = {};
-static bool g_emb_rpc_async_em_inited = false;
-static bool g_emb_rpc_async_g_inited = false;
+// Pump wake channel: the one-shot pump NEVER blocks inside uv_run (see its
+// loop -- a blocking uv_run(emloop) wedges forever once a live conduit
+// endpoint keeps a ref'd arm on uv_default_loop), so RPC requests wake it
+// through this condvar instead of uv_async handles. The pump parks on it
+// between iterations (1ms bound); an enqueue notify makes servicing immediate.
+static std::mutex g_emb_rpc_pump_mtx;
+static std::condition_variable g_emb_rpc_pump_cv;
+static std::atomic<size_t> g_emb_rpc_queue_len{0};
 static std::atomic<uint32_t> g_emb_rpc_next_method_id{1};
 
 // Pump-thread-only registry of bridged emb functions (+ their receiver), and
@@ -1332,9 +1336,9 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
 }
 
 // Drain every queued RPC. Runs ONLY on the pump thread inside the drive's emb
-// Isolate::Scope (uv_async callback under uv_run, or the defensive
-// per-iteration check): the pump is the sole legitimate emb owner here, so
-// loader->Call / fn->Call are single-threaded-with-emb by construction.
+// Isolate::Scope (pump-loop iteration, woken by g_emb_rpc_pump_cv): the pump
+// is the sole legitimate emb owner here, so loader->Call / fn->Call are
+// single-threaded-with-emb by construction.
 static void EmbRpcServiceQueue(v8::Isolate* emb) {
   if (g_green_emb_ctx_p.IsEmpty()) return;
   while (true) {
@@ -1344,6 +1348,7 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
       if (g_emb_rpc_queue.empty()) break;
       req = g_emb_rpc_queue.front();
       g_emb_rpc_queue.pop_front();
+      g_emb_rpc_queue_len.fetch_sub(1, std::memory_order_release);
     }
     v8::HandleScope hs(emb);
     v8::Local<v8::Context> ctx =
@@ -1361,29 +1366,24 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
   }
 }
 
-static void GreenEmbRpcAsyncCb(uv_async_t* h) {
-  // Fires inside the pump's uv_run (emb Isolate::Scope active) -- or, for a
-  // stale pending send outside a drive window, on whatever thread pumps the
-  // loop (the main thread's Node loop pumps uv_default_loop between drives).
-  // The service flag is the gate: only the pump window services RPCs, so a
-  // stray fire is a no-op and emb is never entered off-pump.
-  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) return;
-  v8::Isolate* emb = static_cast<v8::Isolate*>(h->data);
-  if (emb == nullptr) return;
-  EmbRpcServiceQueue(emb);
-}
-
 // Enqueue one RPC and block until the pump services it. Runs inside a green
 // native callback on a drive worker (see the deadlock-freedom note in the
-// block header). A failed uv_async init degrades to pump-cycle latency via
-// the defensive per-iteration drain -- the send is simply skipped.
+// block header). The pump never blocks in uv_run, so it is woken directly
+// through g_emb_rpc_pump_cv; its 1ms timed park bounds the wake latency even
+// if a notify races the park.
 static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   {
     std::lock_guard<std::mutex> lk(g_emb_rpc_queue_mtx);
     g_emb_rpc_queue.push_back(req);
   }
-  if (g_emb_rpc_async_em_inited) uv_async_send(&g_emb_rpc_async_em);
-  if (g_emb_rpc_async_g_inited) uv_async_send(&g_emb_rpc_async_g);
+  g_emb_rpc_queue_len.fetch_add(1, std::memory_order_release);
+  {
+    // Handshake with the pump's park: taking pump_mtx here means the pump is
+    // either not yet between its predicate check and its wait (it will then
+    // see len>0 and not park), or already waiting (notify_all wakes it).
+    std::lock_guard<std::mutex> lk(g_emb_rpc_pump_mtx);
+  }
+  g_emb_rpc_pump_cv.notify_all();
   std::unique_lock<std::mutex> lk(req->mtx);
   req->cv.wait(lk, [req] { return req->done; });
   return req->ok;
@@ -2603,7 +2603,10 @@ static void GreenAsyncResolveRejected(const FunctionCallbackInfo<Value>& args) {
 // ====================================================================
 
 // Dedicated libuv loop for the green I/O bridge. Created lazily on first use
-// (always the drive thread in this path), so no lock is needed.
+// -- always inside EnsureGloopDaemon's call_once below, so creation is
+// race-free -- and pumped EXCLUSIVELY by the gloop daemon thread (see
+// GloopDaemonRun): libuv's one-caller-per-loop rule. No other thread may
+// uv_run it.
 uv_loop_t* GreenIOLoop() {
   static uv_loop_t* loop = nullptr;
   if (loop == nullptr) {
@@ -2611,6 +2614,70 @@ uv_loop_t* GreenIOLoop() {
     uv_loop_init(loop);
   }
   return loop;
+}
+
+// --- gloop daemon pump: the single uv_run caller of GreenIOLoop --------------
+// libuv's one-caller-per-loop rule: GreenIOLoop must have EXACTLY ONE thread
+// running uv_run for the whole process life. Before this daemon two callers
+// could run concurrently -- the one-shot drive's pump thread (uv_run
+// UV_RUN_DEFAULT) and the persistent conduit drive's main-thread pass (uv_run
+// UV_RUN_NOWAIT inside DriveResumePass) -- whenever a one-shot spawn overlapped
+// parked conduit sets in one process. That overlap is the prime suspect for the
+// conduit->one-shot interference hang (plans/conduit-pump-worker-unification-
+// plan.md section 1). The daemon is now the SOLE caller in every mode: the
+// one-shot pump and DriveResumePass no longer uv_run gloop at all.
+//
+// Lifecycle: created lazily on the first gtRead submission (EnsureGloopDaemon,
+// call_once -- race-free start). The REF'd stop handle keeps uv_run blocked on
+// an idle loop (an unref'd handle would return immediately and spin the
+// daemon); the handle lives on gloop, NOT uv_default_loop, so it cannot keep
+// the Node process alive. Stopped from the env AtExit hook
+// (StopGloopDaemonOnExit): flag + uv_async_send (thread-safe) -> the daemon
+// services the stop on its own thread (the loop's thread, where uv_close is
+// legal) -> uv_run returns -> the loop sees the flag -> join.
+static std::once_flag g_gloop_daemon_once;
+static std::thread g_gloop_daemon;
+static uv_async_t g_gloop_daemon_stop = {};
+static std::atomic<bool> g_gloop_daemon_started{false};
+static std::atomic<bool> g_gloop_daemon_stop_requested{false};
+
+static void GloopDaemonStopCb(uv_async_t* handle) {
+  // Runs on the daemon thread (gloop's own thread): closing the ref'd stop
+  // handle drops the active-handle count once libuv finalizes it, so the
+  // in-flight uv_run(UV_RUN_DEFAULT) returns and GloopDaemonRun exits.
+  uv_close(reinterpret_cast<uv_handle_t*>(handle), nullptr);
+}
+
+static void EnsureGloopDaemon() {
+  std::call_once(g_gloop_daemon_once, [] {
+    uv_loop_t* gloop = GreenIOLoop();
+    if (uv_async_init(gloop, &g_gloop_daemon_stop, GloopDaemonStopCb) != 0) {
+      // Effectively impossible (OOM-level). Without the stop handle the daemon
+      // could not be woken to exit; proceed undaemonized rather than fail the
+      // submission -- gtRead completions would then go undrained and the
+      // pump_done handoff wait would surface the failure as a hang.
+      return;
+    }
+    g_gloop_daemon_started.store(true, std::memory_order_release);
+    g_gloop_daemon = std::thread([] {
+      uv_loop_t* gloop = GreenIOLoop();
+      while (!g_gloop_daemon_stop_requested.load(std::memory_order_acquire)) {
+        uv_run(gloop, UV_RUN_DEFAULT);
+      }
+    });
+  });
+}
+
+static void StopGloopDaemonOnExit(void* /*arg*/) {
+  // env->AtExit hook, registered last -> runs FIRST of the green AtExit hooks
+  // (LIFO), before DisposeWorkerIsolatesOnExit / DisposeGreenIsolate. The daemon
+  // touches no V8 state (its callbacks only flip atomics), so the order is not
+  // load-bearing -- joining here just guarantees no green thread is inside
+  // uv_run when the process tears down statics.
+  if (!g_gloop_daemon_started.load(std::memory_order_acquire)) return;
+  g_gloop_daemon_stop_requested.store(true, std::memory_order_release);
+  uv_async_send(&g_gloop_daemon_stop);
+  if (g_gloop_daemon.joinable()) g_gloop_daemon.join();
 }
 
 // Outstanding green I/O requests, so the drive loop knows when external work is
@@ -2778,6 +2845,10 @@ static void GreenGtRead(const FunctionCallbackInfo<Value>& args) {
     w->owner_gt = g_green_driving_body->gt;
     w->owner_sched = g_async_drive_scheduler;
   }
+  // First submission starts the gloop daemon (call_once): the process-lifetime
+  // sole uv_run caller of GreenIOLoop, draining gtRead completion callbacks
+  // (GreenIoComplete records pump_done for the owning driver's handoff wait).
+  EnsureGloopDaemon();
   uv_queue_work(GreenIOLoop(), &w->req, GreenIoExecute, GreenIoComplete);
   if (g_green_driving_body != nullptr) {
     // Hand the read to the body's OWN drive worker: it owns both the resolution
@@ -3346,60 +3417,39 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     }
   };
 
-  // P1: dedicated libuv pump thread. The single shared GreenIOLoop must be pumped
-  // by exactly one caller (libuv rule), but that caller must NOT be each drive
-  // worker serialized on g_green_mutator_lock (that was the async ceiling). One
-  // pump thread owns uv_run(GreenIOLoop()) for the whole drive and drains every
-  // completion callback -- GreenIoComplete no longer frees owned reads here: it
-  // only records pump_done (release), so it stays safe on the pump concurrently
-  // with the workers' green JS (it touches nothing but the flag, no green-isolate
-  // state). The owning drive worker is now the sole owner of the free: after it
-  // Resolves the read it waits on pump_done for the pump to hand off, then frees
-  // buf + GreenIoWork exactly once. Workers keep uv_queue_work (thread-safe) to
-  // submit reads, then park until Reactivate. UV_RUN_DEFAULT makes it block idle
-  // instead of spinning.
+  // P1: dedicated libuv pump thread -- emloop ONLY. GreenIOLoop is no longer
+  // pumped here: the process-lifetime gloop daemon (EnsureGloopDaemon /
+  // GloopDaemonRun) is its single uv_run caller in every mode, which is what
+  // keeps a one-shot drive from racing a parked conduit set's main-thread pass
+  // over gloop (libuv one-caller-per-loop; the old dual-caller overlap was the
+  // prime suspect for the conduit->one-shot interference hang). GreenIoComplete
+  // still only records pump_done (release) on the daemon thread -- it touches
+  // nothing but the flag, no green-isolate state -- so it stays safe concurrent
+  // with the workers' green JS. The owning drive worker is the sole owner of the
+  // free: after it Resolves the read it waits on pump_done for the daemon's
+  // handoff, then frees buf + GreenIoWork exactly once. Workers keep
+  // uv_queue_work (thread-safe) to submit reads, then park until Reactivate.
   // Green require RPC bridge service window: arm BEFORE any worker starts so
   // the first require()/bridged call from a green body finds the service live.
-  // Two unref'd uv_async handles -- one per loop the pump runs -- wake
-  // whichever uv_run is currently blocked; unref'd so neither handle can keep
-  // UV_RUN_DEFAULT "active" (a ref'd handle here would wedge the pump's
-  // uv_run(gloop), and on uv_default_loop would keep the Node process alive).
-  // A failed init degrades to pump-cycle latency via the defensive per-
-  // iteration drain (EmbRpcRoundTrip skips the send then).
-  if (!g_emb_rpc_async_em_inited) {
-    if (uv_async_init(uv_default_loop(), &g_emb_rpc_async_em,
-                      GreenEmbRpcAsyncCb) == 0) {
-      uv_unref(reinterpret_cast<uv_handle_t*>(&g_emb_rpc_async_em));
-      g_emb_rpc_async_em_inited = true;
-    }
-  }
-  if (!g_emb_rpc_async_g_inited) {
-    if (uv_async_init(GreenIOLoop(), &g_emb_rpc_async_g,
-                      GreenEmbRpcAsyncCb) == 0) {
-      uv_unref(reinterpret_cast<uv_handle_t*>(&g_emb_rpc_async_g));
-      g_emb_rpc_async_g_inited = true;
-    }
-  }
-  g_emb_rpc_async_em.data = emb;
-  g_emb_rpc_async_g.data = emb;
+  // The pump never blocks in uv_run (see its loop), so RPC wakes ride
+  // g_emb_rpc_pump_cv (EmbRpcRoundTrip notifies after enqueue); no uv_async
+  // handles are needed for the synchronous drive. The defensive per-iteration
+  // drain covers any enqueue that races the pump's park check.
   g_emb_rpc_service_active.store(true, std::memory_order_release);
 
   std::atomic<bool> pump_stop{false};
   std::thread pump;
   {
-    // The green I/O loop (gtRead) AND the embedding main loop must both be
-    // pumped by this ONE thread. Bridged emb async I/O (e.g. `await fs.writeFile`)
-    // submits to the embedding loop (uv_default_loop / Node's main env loop --
-    // the same loop the green isolates are registered on, src:AllocateWorkerGreen
-    // Isolate/GetGreenIsolate RegisterIsolate(isolate, uv_default_loop())); so its
-    // completion + emb-Promise reactions only fire when that loop is drained. If we
-    // pumped only GreenIOLoop, a bridged async emb op never completed -> the body
-    // parked and hit the idle timeout. Drive workers never call uv_run (they only
-    // uv_queue_work, which is thread-safe), so the pump thread is the sole owner of
-    // each loop -- respecting libuv's one-caller-per-loop rule.
-    uv_loop_t* gloop = GreenIOLoop();
+    // This pump owns ONLY the embedding main loop. Bridged emb async I/O (e.g.
+    // `await fs.writeFile`) submits to uv_default_loop (the same loop the green
+    // isolates are registered on, src:AllocateWorkerGreenIsolate/GetGreenIsolate
+    // RegisterIsolate(isolate, uv_default_loop())), so its completion +
+    // emb-Promise reactions only fire when that loop is drained. gloop (gtRead
+    // completions) is drained by the process-lifetime gloop daemon instead --
+    // this drive must not be a second uv_run caller (libuv one-caller-per-loop).
+    // Drive workers never call uv_run (they only uv_queue_work, thread-safe).
     uv_loop_t* emloop = uv_default_loop();
-    pump = std::thread([gloop, emloop, emb, &pump_stop]() {
+    pump = std::thread([emloop, emb, &pump_stop]() {
       while (!pump_stop.load(std::memory_order_acquire)) {
         // The embedding main loop (uv_default_loop) hosts Node's main Environment,
         // whose immediate-check callback (Environment::CheckImmediate, env.cc) is
@@ -3410,13 +3460,24 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         // unless we scope the embedding isolate here. Without it the check callback
         // dereferences a null isolate (Isolate::thread_local_top(this=NULL)) and
         // SIGSEGVs -- the deterministic crash on pure-compute async bodies under
-        // GT_ASYNC_WORKER_ISOLATES (micro_ok.js). Hold the scope around both uv_run
-        // calls so the pump is the sole, correctly-attributed owner of the embedding
-        // loop it drains; the gloop pump and the emb PerformCheckpoint below are
-        // therefore also attribution-safe.
+        // GT_ASYNC_WORKER_ISOLATES (micro_ok.js). Hold the scope around the uv_run
+        // call so the pump is the sole, correctly-attributed owner of the embedding
+        // loop it drains; the emb PerformCheckpoint below is therefore also
+        // attribution-safe.
         v8::Isolate::Scope emb_scope(emb);
-        uv_run(emloop, UV_RUN_DEFAULT);   // emb async I/O + emb-Promise reactions
-        uv_run(gloop,  UV_RUN_DEFAULT);   // gtRead completions
+        // UV_RUN_NOWAIT, NEVER UV_RUN_DEFAULT: a blocking uv_run(emloop) only
+        // returns once the loop's active-handle count drains to zero -- and a
+        // live conduit endpoint keeps a REF'd uv_async arm on uv_default_loop
+        // for its whole (potentially unbounded) lifetime by design. The first
+        // one-shot drive after any open conduit endpoint would then wedge in
+        // this uv_run forever: main blocks on pump.join(), the caller promise
+        // never settles (the conduit->one-shot interference hang, root-caused
+        // 2026-12 via plans/conduit-pump-worker-unification-plan.md). NOWAIT
+        // drains pending emb events without blocking; the timed park at the
+        // bottom of the iteration bounds idle CPU instead. Bridged emb-I/O
+        // completion latency becomes <= the park bound (1ms) -- immaterial
+        // next to the I/O itself.
+        uv_run(emloop, UV_RUN_NOWAIT);   // emb async I/O + emb-Promise reactions
         // Drain emb microtasks queued by the loop tick above so a bridged emb
         // Promise reaction (GreenEmbPromiseReaction) fires immediately (it
         // Reactivates the owning drive worker). The emb isolate scope above already
@@ -3430,12 +3491,25 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           v8::Context::Scope ecs(emb_ctx);
           emb_ctx->GetMicrotaskQueue()->PerformCheckpoint(emb);
         }
-        // Defensive RPC drain: backs up the uv_async wakes (covers an enqueue
-        // that raced the pump between loops, and a failed async init). The
-        // queue is mutex-protected, so a concurrent async-callback drain and
-        // this one cannot double-service a request.
+        // RPC drain: covers any enqueue that raced the pump's park check below
+        // (and keeps latency at one iteration while the queue stays non-empty,
+        // since the park predicate skips waiting on len>0). The queue is
+        // mutex-protected, so service calls cannot double-process a request.
         if (g_emb_rpc_service_active.load(std::memory_order_acquire))
           EmbRpcServiceQueue(emb);
+        // Timed park: wake immediately on a new RPC (EmbRpcRoundTrip's
+        // notify) or on pump_stop; otherwise re-tick after 1ms. Never blocks
+        // on the loops themselves -- that is the whole point of this pump.
+        {
+          std::unique_lock<std::mutex> lk(g_emb_rpc_pump_mtx);
+          if (!pump_stop.load(std::memory_order_acquire) &&
+              g_emb_rpc_queue_len.load(std::memory_order_acquire) == 0) {
+            g_emb_rpc_pump_cv.wait_for(lk, std::chrono::milliseconds(1), [&] {
+              return pump_stop.load(std::memory_order_acquire) ||
+                     g_emb_rpc_queue_len.load(std::memory_order_acquire) > 0;
+            });
+          }
+        }
       }
     });
   }
@@ -3444,12 +3518,16 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     workers.emplace_back(run_partition, std::move(partitions[i]));
   for (std::thread& w : workers) w.join();
 
-  // Release the pump cleanly: its final UV_RUN_DEFAULT drains + frees every
-  // completion callback already queued (all reads are consumed once the workers
-  // joined), then it sees pump_stop and exits. Only ever one uv_run at a time --
-  // no main-thread pump, no uv_stop (which would discard a pending free instead of
-  // running it).
+  // Release the pump cleanly: it stops between iterations (never inside a
+  // blocking uv_run -- see the NOWAIT comment above), so the stop flag + cv
+  // notify retire it promptly. gloop completion handoff belongs to the daemon
+  // (sole uv_run caller) and needs no drive-scoped teardown. No uv_stop
+  // anywhere (it would discard a pending free instead of running it).
   pump_stop.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_pump_mtx);
+  }
+  g_emb_rpc_pump_cv.notify_all();
   if (pump.joinable()) pump.join();
 
   // Service window closed. Every worker joined, so the RPC queue is empty and
@@ -4671,10 +4749,9 @@ static void DriveResumePass(GreenResumeSet* rs) {
       HandleScope handle_scope(iso);
       Local<Context> bctx = Local<Context>::New(iso, d->context_p);
       Context::Scope ctx_scope(bctx);
-      // Run completed reads' after-callbacks (they set pump_done) before freeing
-      // their GreenIoWork -- the persistent driver pumps this loop itself.
-      uv_run(GreenIOLoop(), UV_RUN_NOWAIT);
-
+      // gloop is pumped by the process-lifetime daemon (the sole uv_run caller
+      // in every mode) -- this pass never uv_runs it. Finished reads hand off
+      // via the pump_done wait below.
       v8::TryCatch tc(iso);
       GreenCallData* const prior = g_green_driving_body;
       g_green_driving_body = d;
@@ -4701,8 +4778,11 @@ static void DriveResumePass(GreenResumeSet* rs) {
         }
         rd->green_resolver_p.Reset();
         rd->consumed.store(true, std::memory_order_release);
+        // Handoff wait: the gloop daemon runs GreenIoComplete (flag-only, no
+        // green-isolate state) which records pump_done; spin until it hands off,
+        // then free exactly once (the one-shot driver's identical pattern).
         while (!rd->pump_done.load(std::memory_order_acquire))
-          uv_run(GreenIOLoop(), UV_RUN_NOWAIT);
+          std::this_thread::yield();
         ::free(rd->buf);
         delete rd;
       }
@@ -6021,6 +6101,11 @@ void InitGreenThreads(Local<Object> exports,
     // DisposeWorkerIsolatesOnExit). Registered after DisposeGreenIsolate so it
     // runs first (AtExit hooks are LIFO).
     env->AtExit(DisposeWorkerIsolatesOnExit, nullptr);
+    // Stop + join the gloop daemon pump before any V8 disposal (registered last
+    // -> runs first, LIFO). The daemon touches no V8 state; joining here just
+    // guarantees no green thread is inside uv_run when the process tears down
+    // statics.
+    env->AtExit(StopGloopDaemonOnExit, nullptr);
   }
   node::SetMethod(context, exports, "spawn", Spawn);
   node::SetMethod(context, exports, "spawnAll", SpawnAll);

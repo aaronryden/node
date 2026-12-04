@@ -81,6 +81,10 @@ run_one "cyclic:cyclic-arg-snapshot" "$SUITE_DIR/gt_cyclic_arg.js" "GT_CYCLIC_AR
 # v1 cannot cross (value-copy RPC) and would hit its watchdog -- that combo is
 # an unsupported debug configuration, not an acceptance one.
 run_one "rpc:green-require-bridge" "$SUITE_DIR/gt_green_require_bridge.js" "GT_GREEN_REQUIRE_BRIDGE_(OK|SKIPPED)"
+# Conduit -> one-shot interference regression (Batch 1 wedge fix). Runs in the
+# shipping configuration; no hatch. A wedged pump hangs the drive and the gate's
+# watchdog exits 3 with the FAIL token, so run_one fails on regression.
+run_one "interference:conduit-oneshot-wedge" "$SUITE_DIR/gt_conduit_interference.js" "GT_CONDUIT_INTERFERENCE_OK"
 
 echo
 echo "--- per-harness results ---"
