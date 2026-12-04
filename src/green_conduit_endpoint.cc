@@ -7,10 +7,12 @@
 #include "green_conduit_endpoint.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "v8.h"
 #include "uv.h"
@@ -31,6 +33,8 @@ void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitFeed(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitFeedEof(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitBindMsgs(const v8::FunctionCallbackInfo<v8::Value>& args);
 
 // uv_close() completion callback for the endpoint's re-arm handle: erase the
 // endpoint from the process-global table (freeing its native state) and clear
@@ -66,6 +70,17 @@ void FnConduitArmCloseCb(uv_handle_t* h);
 //     re-checks against actual socket accept instead of a byte count. The depth
 //     floor is kept; the flag only tightens timing, never replaces the park.
 enum BpMode { kBudgetDepth = 0, kResWrite = 1 };
+
+// One queued green->main message (Phase A message channel). `data` is the
+// ValueSerializer wire format -- a NEUTRAL byte buffer, so no V8 handle ever
+// crosses the isolate boundary. `transfers` carries the out-of-band half of
+// any ArrayBuffer ownership transfers, indexed by transfer id (the source
+// buffer was detached on the posting side; the BackingStore moves here).
+struct GreenQueuedMessage {
+  std::vector<uint8_t> data;
+  std::vector<std::shared_ptr<v8::BackingStore>> transfers;
+};
+
 struct GreenConduitEndpoint {
   int64_t id = 0;
   bool closed = false;
@@ -103,12 +118,25 @@ struct GreenConduitEndpoint {
   std::deque<std::string> in_pipe;  // buffered inbound chunks, FIFO
   bool in_eof = false;               // pending EOF -> resolve the next read null
 
+  // Green->main message channel (Phase A): structured-cloned messages queued
+  // by postMessage on whichever isolate owns the wrapper, delivered ONLY by
+  // the main-loop arm callback (FnConduitArmCb -> DeliverPendingMessages).
+  // msgs_mtx serializes producer (postMessage) against consumer (main loop)
+  // and is never held across uv_async_send or any V8 call.
+  std::mutex msgs_mtx;
+  std::deque<GreenQueuedMessage> pending_msgs;
+  // Main-isolate message deliverer, persisted by __conduit_bind_msgs (main
+  // loop only, mirroring drain_fn). Invoked as deliver_fn(id, message) for
+  // every deserialized queued message.
+  v8::Persistent<v8::Function> msg_deliver_fn;
+
   // Main-isolate drain runner, set by the main loop (conduit_bind). The arm
   // callback invokes it on the MAIN LOOP thread only.
   v8::Persistent<v8::Function> drain_fn;
 
   ~GreenConduitEndpoint() {
     if (!drain_fn.IsEmpty()) drain_fn.Reset();
+    if (!msg_deliver_fn.IsEmpty()) msg_deliver_fn.Reset();
     // Terminate the arm if it is still live. uv_close is async and the endpoint
     // is erased from the table by FnConduitArmCloseCb BEFORE this dtor runs
     // (arm_ok guards re-entrancy), so h->data stays valid in the close cb.
@@ -221,6 +249,7 @@ v8::Local<v8::Object> BuildWrapper(v8::Isolate* iso, v8::Local<v8::Context> ctx,
   wire("drain", &FnConduitDrain);
   wire("read", &FnConduitRead);
   wire("close", &FnConduitClose);
+  wire("postMessage", &FnConduitPostMessage);
   return obj;
 }
 
@@ -237,17 +266,71 @@ v8::Local<v8::Object> BuildWrapper(v8::Isolate* iso, v8::Local<v8::Context> ctx,
 // uv_async re-arm mechanism and keeps the body from ever holding res.
 // ---------------------------------------------------------------------------
 
+// Main-loop delivery of queued green->main messages (Phase A channel). Pops
+// every pending serialized message under msgs_mtx, deserializes each on the
+// EMBEDDING isolate (full structured clone; transferred ArrayBuffers are
+// re-attached from their out-of-band BackingStore via
+// ValueDeserializer::TransferArrayBuffer), and invokes the persisted JS
+// deliverer deliver_fn(id, message). Runs on the main loop only (the arm
+// callback thread). A message that fails to deserialize is dropped -- the arm
+// callback cannot propagate a JS exception back to the posting body. The
+// ep->closed check stops delivery if user JS inside the deliverer closed the
+// endpoint mid-burst (FnConduitClose only schedules the async uv_close, so ep
+// stays alive -- g_tbl still owns it -- until ArmCloseCb erases it after this
+// callback returns).
+static void DeliverPendingMessages(GreenConduitEndpoint* ep, v8::Isolate* iso) {
+  if (ep->msg_deliver_fn.IsEmpty()) {
+    // No consumer bound: drop queued messages. Phase A binds the deliverer
+    // before __drive_persist, so this only happens on misuse.
+    std::lock_guard<std::mutex> lk(ep->msgs_mtx);
+    ep->pending_msgs.clear();
+    return;
+  }
+  std::deque<GreenQueuedMessage> items;
+  {
+    std::lock_guard<std::mutex> lk(ep->msgs_mtx);
+    items.swap(ep->pending_msgs);
+  }
+  if (items.empty()) return;
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  v8::Local<v8::Function> fn =
+      v8::Local<v8::Function>::New(iso, ep->msg_deliver_fn);
+  for (GreenQueuedMessage& item : items) {
+    if (ep->closed) break;
+    v8::Local<v8::Value> msg;
+    {
+      v8::ValueDeserializer deserializer(iso, item.data.data(),
+                                         item.data.size());
+      for (uint32_t i = 0; i < item.transfers.size(); ++i) {
+        v8::Local<v8::ArrayBuffer> ab =
+            v8::ArrayBuffer::New(iso, std::move(item.transfers[i]));
+        deserializer.TransferArrayBuffer(i, ab);
+      }
+      if (deserializer.ReadHeader(ctx).IsNothing()) continue;
+      if (!deserializer.ReadValue(ctx).ToLocal(&msg)) continue;
+    }
+    v8::Local<v8::Value> argv[2] = {
+        v8::Number::New(iso, static_cast<double>(ep->id)), msg};
+    fn->Call(ctx, v8::Null(iso), 2, argv);
+  }
+}
+
 static void FnConduitArmCb(uv_async_t* h) {
   auto* ep = static_cast<GreenConduitEndpoint*>(h->data);
-  if (ep == nullptr || !ep->arm_ok || ep->drain_fn.IsEmpty() || !ep->stream_active)
+  if (ep == nullptr || !ep->arm_ok)
     return;
   // Runs on the main loop thread == main isolate that persisted drain_fn.
   v8::Isolate* iso = v8::Isolate::GetCurrent();
   v8::HandleScope scope(iso);
   v8::Context::Scope ctx_scope(iso->GetCurrentContext());
-  v8::Local<v8::Function> fn = v8::Local<v8::Function>::New(iso, ep->drain_fn);
-  v8::Local<v8::Value> argv[1] = {v8::Number::New(iso, static_cast<double>(ep->id))};
-  fn->Call(iso->GetCurrentContext(), v8::Null(iso), 1, argv);
+  if (!ep->drain_fn.IsEmpty() && ep->stream_active) {
+    v8::Local<v8::Function> fn = v8::Local<v8::Function>::New(iso, ep->drain_fn);
+    v8::Local<v8::Value> argv[1] = {v8::Number::New(iso, static_cast<double>(ep->id))};
+    fn->Call(iso->GetCurrentContext(), v8::Null(iso), 1, argv);
+  }
+  // Phase A message channel: deliver any queued green->main messages (works
+  // even when no res is bound -- stream_active only gates the res drain path).
+  DeliverPendingMessages(ep, iso);
 }
 
 // __conduit_bind(id, drainFn): mark the endpoint stream-active and persist the
@@ -839,6 +922,152 @@ void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args) {
   args.GetReturnValue().SetUndefined();
 }
 
+// postMessage(message, [transferList]) -- the Phase A green->main message
+// channel entry (wired on the endpoint wrapper, so a green body calls
+// conn.postMessage(...)). Runs on whichever isolate owns the wrapper. From a
+// green body it serializes `message` on the GREEN isolate with
+// v8::ValueSerializer into a NEUTRAL BYTE BUFFER (no V8 handle crosses the
+// boundary), queues it under msgs_mtx, and uv_async_sends the endpoint's arm
+// -- the SAME wake conduit writes use -- so the main-loop deliverer
+// (FnConduitArmCb -> DeliverPendingMessages) deserializes and emits it.
+//
+// Transfer-list rules mirror Message::Serialize (node_messaging.cc): entries
+// must be detachable, un-detached ArrayBuffers with no duplicates. After a
+// successful serialize each source buffer is DETACHED and its BackingStore
+// moves out of band (ownership transfer, not copy). SharedArrayBuffer / host
+// objects / wasm are NOT carried in Phase A: ValueSerializer runs with its
+// default (delegate-less) path, which rejects them with a DataCloneError.
+void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  GreenConduitEndpoint* ep =
+      EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
+  if (ep == nullptr) {
+    ThrowConduitError(iso, "conduit endpoint wrapper is not bound to an endpoint");
+    return;
+  }
+  if (args.Length() < 1) {
+    ThrowConduitError(iso, "postMessage(message, [transferList]): message is required");
+    return;
+  }
+  // Validate the transfer list up front (before any detachable side effect).
+  std::vector<v8::Local<v8::ArrayBuffer>> transfer_abs;
+  if (args.Length() >= 2 && !args[1]->IsUndefined() && !args[1]->IsNull()) {
+    if (!args[1]->IsArray()) {
+      ThrowConduitError(iso,
+          "postMessage(message, transferList): transferList must be an array");
+      return;
+    }
+    v8::Local<v8::Array> list = v8::Local<v8::Array>::Cast(args[1]);
+    for (uint32_t i = 0; i < list->Length(); ++i) {
+      v8::Local<v8::Value> entry;
+      if (!list->Get(iso->GetCurrentContext(), i).ToLocal(&entry)) return;
+      if (!entry->IsArrayBuffer()) {
+        ThrowConduitError(iso,
+            "postMessage: transfer list entries must be ArrayBuffers");
+        return;
+      }
+      v8::Local<v8::ArrayBuffer> ab = v8::Local<v8::ArrayBuffer>::Cast(entry);
+      if (!ab->IsDetachable() || ab->WasDetached()) {
+        ThrowConduitError(iso,
+            "postMessage: ArrayBuffer is not detachable or already detached");
+        return;
+      }
+      for (v8::Local<v8::ArrayBuffer> seen : transfer_abs) {
+        if (seen == ab) {
+          ThrowConduitError(iso,
+              "postMessage: transfer list contains duplicate ArrayBuffer");
+          return;
+        }
+      }
+      transfer_abs.push_back(ab);
+    }
+  }
+  // Serialize on THIS isolate into a neutral byte buffer. The whole run is
+  // inside a GC-free always-allocate window (GreenAlwaysAllocateScope, the
+  // LiftCapturedValues guard): on the green 8t CoW heap an in-flight
+  // collection mid-serialize would relocate the values being walked. No
+  // Delegate is passed -- plain structured clone + ArrayBuffer transfer need
+  // none (V8's default delegate rejects host objects / SAB / wasm).
+  v8::ValueSerializer serializer(iso);
+  for (uint32_t i = 0; i < transfer_abs.size(); ++i)
+    serializer.TransferArrayBuffer(i, transfer_abs[i]);
+  std::vector<std::shared_ptr<v8::BackingStore>> stores;
+  {
+    GreenAlwaysAllocateScope gc_guard(iso);
+    serializer.WriteHeader();
+    if (serializer.WriteValue(iso->GetCurrentContext(), args[0]).IsNothing())
+      return;  // V8 already threw (DataCloneError class); surface it as-is.
+    // Serialization succeeded: move ownership of each transferred buffer out
+    // of this isolate -- keep its BackingStore, then detach the source
+    // (Message::Serialize does the same; the detached source is the evidence
+    // the transfer is an ownership move, not a copy).
+    stores.reserve(transfer_abs.size());
+    for (v8::Local<v8::ArrayBuffer> ab : transfer_abs) {
+      std::shared_ptr<v8::BackingStore> bs = ab->GetBackingStore();
+      if (ab->Detach(v8::Local<v8::Value>()).IsNothing()) return;
+      stores.push_back(std::move(bs));
+    }
+  }
+  std::pair<uint8_t*, size_t> out = serializer.Release();
+  GreenQueuedMessage qm;
+  qm.data.assign(out.first, out.first + out.second);
+  // Release() hands over the wire buffer, which the delegate-less serializer
+  // grew with base::Realloc -- base::Free is plain free() on every platform
+  // Node builds for (deps/v8/src/base/platform/memory.h), so std::free is the
+  // matched deallocation.
+  std::free(out.first);
+  qm.transfers = std::move(stores);
+  {
+    std::lock_guard<std::mutex> lk(ep->msgs_mtx);
+    if (ep->closed) return;  // endpoint closed mid-post: drop the message.
+    ep->pending_msgs.push_back(std::move(qm));
+  }
+  // Wake the main loop through the SAME conduit wake path FnConduitWrite
+  // uses. Guard on arm_ok: a closed endpoint has terminated its arm (sending
+  // on a closed/terminating arm is the double-close that fired SIGABRT).
+  if (ep->arm_ok)
+    uv_async_send(reinterpret_cast<uv_async_t*>(&ep->arm));
+  args.GetReturnValue().SetUndefined();
+}
+
+// __conduit_bind_msgs(id, deliverFn): persist the main-loop message deliverer
+// for endpoint `id` -- the message-channel mirror of __conduit_bind's drain
+// runner. deliverFn(id, message) is invoked from the arm callback on the
+// EMBEDDING isolate for every deserialized queued message. Runs on the main
+// loop only (a body never binds it). Any messages already queued are woken
+// for delivery immediately.
+void FnConduitBindMsgs(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 2 || !args[0]->IsNumber() || !args[1]->IsFunction()) {
+    ThrowConduitError(iso,
+        "__conduit_bind_msgs(id, deliverFn): id must be number, deliverFn a function");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) {
+    iso->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8(iso, "unknown conduit endpoint id",
+                                v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  v8::Local<v8::Function> f = v8::Local<v8::Function>::Cast(args[1]);
+  {
+    std::lock_guard<std::mutex> lk(ep->msgs_mtx);
+    if (!ep->msg_deliver_fn.IsEmpty()) ep->msg_deliver_fn.Reset();
+    ep->msg_deliver_fn.Reset(iso, f);
+  }
+  // Messages queued before the deliverer was bound are deliverable now.
+  if (ep->arm_ok)
+    uv_async_send(reinterpret_cast<uv_async_t*>(&ep->arm));
+  args.GetReturnValue().SetUndefined();
+}
+
 void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
   v8::Isolate* iso = v8::Isolate::GetCurrent();
   v8::Local<v8::Context> ctx = iso->GetCurrentContext();
@@ -859,6 +1088,10 @@ void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
   // body's parked conn.read()/conn.write() with a faithful Error (not the
   // graceful EOF null-resolve). Registered like feed/feed_eof.
   node::SetMethod(ctx, exports, "__conduit_abort", &FnConduitAbort);
+  // Phase A message channel: main-loop persists the 'message' deliverer for
+  // an endpoint (deliverFn(id, message) per structured-cloned message a green
+  // body postMessage'd).
+  node::SetMethod(ctx, exports, "__conduit_bind_msgs", &FnConduitBindMsgs);
 }
 
 void InstallGreenConduitGlobals(v8::Local<v8::Context> green_ctx,
