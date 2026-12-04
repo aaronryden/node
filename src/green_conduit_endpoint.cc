@@ -30,10 +30,12 @@ void FnConduitSetBudget(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitInstallRun(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitRecv(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitFeed(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitFeedEof(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args);
+void FnConduitPostToBody(const v8::FunctionCallbackInfo<v8::Value>& args);
 void FnConduitBindMsgs(const v8::FunctionCallbackInfo<v8::Value>& args);
 
 // uv_close() completion callback for the endpoint's re-arm handle: erase the
@@ -71,15 +73,10 @@ void FnConduitArmCloseCb(uv_handle_t* h);
 //     floor is kept; the flag only tightens timing, never replaces the park.
 enum BpMode { kBudgetDepth = 0, kResWrite = 1 };
 
-// One queued green->main message (Phase A message channel). `data` is the
-// ValueSerializer wire format -- a NEUTRAL byte buffer, so no V8 handle ever
-// crosses the isolate boundary. `transfers` carries the out-of-band half of
-// any ArrayBuffer ownership transfers, indexed by transfer id (the source
-// buffer was detached on the posting side; the BackingStore moves here).
-struct GreenQueuedMessage {
-  std::vector<uint8_t> data;
-  std::vector<std::shared_ptr<v8::BackingStore>> transfers;
-};
+// One queued green->main message (Phase A message channel): see
+// GreenQueuedMessage in green_conduit_endpoint.h (the struct moved to the
+// header so green_threads.cc's DriveResumePass can dequeue Phase B
+// main->body messages through the same wire format).
 
 struct GreenConduitEndpoint {
   int64_t id = 0;
@@ -125,6 +122,12 @@ struct GreenConduitEndpoint {
   // and is never held across uv_async_send or any V8 call.
   std::mutex msgs_mtx;
   std::deque<GreenQueuedMessage> pending_msgs;
+  // Main->body message channel (Phase B): messages serialized ON THE EMB ISOLATE
+  // by __conduit_post_to_body (main loop only), queued here under the SAME
+  // msgs_mtx, and consumed ONLY by the body side -- FnConduitRecv's fast path
+  // (body executing) or the owning DriveResumePass (parked recv). Deserialization
+  // happens in the BODY's green context; only the neutral wire bytes cross.
+  std::deque<GreenQueuedMessage> pending_in_msgs;
   // Main-isolate message deliverer, persisted by __conduit_bind_msgs (main
   // loop only, mirroring drain_fn). Invoked as deliver_fn(id, message) for
   // every deserialized queued message.
@@ -248,6 +251,7 @@ v8::Local<v8::Object> BuildWrapper(v8::Isolate* iso, v8::Local<v8::Context> ctx,
   wire("write", &FnConduitWrite);
   wire("drain", &FnConduitDrain);
   wire("read", &FnConduitRead);
+  wire("recv", &FnConduitRecv);
   wire("close", &FnConduitClose);
   wire("postMessage", &FnConduitPostMessage);
   return obj;
@@ -1031,6 +1035,232 @@ void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
   args.GetReturnValue().SetUndefined();
 }
 
+// ---------------------------------------------------------------------------
+// Phase B: main->body message channel (the reversal of Phase A).
+//
+// The main loop serializes a message ON THE EMBEDDING isolate into the same
+// neutral wire format (FnConduitPostToBody), queues it on pending_in_msgs, and
+// re-arms the persistent drive sets (GreenPersistArmAll). The body receives it
+// via conn.recv(): either the FnConduitRecv fast path (a message is already
+// queued -- dequeue + deserialize IN THE BODY'S GREEN CONTEXT + resolve) or a
+// cooperative park (GreenStartInMsgRecv) that the owning DriveResumePass
+// resolves on the next arm wake, mirroring the conn.read() inbound path.
+// ---------------------------------------------------------------------------
+
+// Deserialize one queued message's neutral wire bytes on `iso` (declared in the
+// header; used by both the FnConduitRecv fast path here and DriveResumePass in
+// green_threads.cc). Transferred ArrayBuffers are re-attached from their
+// out-of-band BackingStores via ValueDeserializer::TransferArrayBuffer -- the
+// ownership move completed at post time (source detached), the bytes are simply
+// re-homed on the receiving isolate. Returns false on an unreadable wire format.
+bool ConduitDeserializeMsg(v8::Isolate* iso, v8::Local<v8::Context> ctx,
+                           GreenQueuedMessage& qm, v8::Local<v8::Value>* out) {
+  v8::ValueDeserializer deserializer(iso, qm.data.data(), qm.data.size());
+  for (uint32_t i = 0; i < qm.transfers.size(); ++i) {
+    v8::Local<v8::ArrayBuffer> ab =
+        v8::ArrayBuffer::New(iso, std::move(qm.transfers[i]));
+    deserializer.TransferArrayBuffer(i, ab);
+  }
+  if (deserializer.ReadHeader(ctx).IsNothing()) return false;
+  return deserializer.ReadValue(ctx).ToLocal(out);
+}
+
+// Pull the next main-posted message for `id` off pending_in_msgs. Returns true
+// when a recv is ready: *out carries the neutral wire bytes, or *reject marks a
+// terminal state (a hard abort -- *abort_msg carries the reason -- or a closed
+// endpoint). Same main-loop-thread assumption as ConduitTryDequeueInbound for
+// the lock-free ep->aborted/ep->closed reads; msgs_mtx serializes the dequeues
+// (main-loop poster vs. body-side consumer) and is never held across any V8
+// call or uv_async_send.
+bool ConduitTryDequeueInMsg(int64_t id, GreenQueuedMessage& out,
+                            std::string& abort_msg, bool* reject, bool* aborted) {
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return false;
+  // Abort/cancel takes precedence (mirror of the inbound read): the parked
+  // recv() must REJECT with a faithful Error, not resolve.
+  if (ep->aborted) {
+    *reject = true;
+    *aborted = true;
+    abort_msg = ep->abort_msg;
+    return true;
+  }
+  // Graceful close: reject (mirror of the inbound read's closed branch).
+  if (ep->closed) {
+    *reject = true;
+    *aborted = false;
+    return true;
+  }
+  std::lock_guard<std::mutex> lk(ep->msgs_mtx);
+  *reject = false;
+  *aborted = false;
+  if (!ep->pending_in_msgs.empty()) {
+    out = std::move(ep->pending_in_msgs.front());
+    ep->pending_in_msgs.pop_front();
+    return true;
+  }
+  return false;
+}
+
+// conn.recv() -- the Phase B body-side receive entry, wired on the endpoint
+// wrapper (a green body calls `await conn.recv()`). Runs on whichever isolate
+// owns the wrapper. Fast path: a main-posted message is already queued --
+// dequeue it, deserialize IN THIS (green) context, and return an already-
+// resolved Promise (no park). Otherwise park the body on a fresh green Promise
+// via GreenStartInMsgRecv -- the same cooperative park/resume hand-off the
+// inbound conn.read() uses (GreenStartInboundRead); the owning DriveResumePass
+// dequeues + deserializes on the next main-loop arm wake. Called OUTSIDE a
+// green body with an empty queue there is no driving body to suspend, so it
+// reports a clear error rather than returning a Promise that never settles.
+void FnConduitRecv(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  GreenConduitEndpoint* ep =
+      EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
+  if (ep == nullptr) {
+    ThrowConduitError(iso, "conduit endpoint wrapper is not bound to an endpoint");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  // Fast path: dequeue + deserialize here, resolve immediately.
+  GreenQueuedMessage qm;
+  std::string abort_msg;
+  bool reject = false, aborted = false;
+  if (ConduitTryDequeueInMsg(ep->id, qm, abort_msg, &reject, &aborted)) {
+    v8::Local<v8::Promise::Resolver> res;
+    if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return;
+    if (reject) {
+      if (aborted) {
+        // Hard abort: reject with a REAL Error(msg) so the body's await throws
+        // faithfully (same fidelity contract as the inbound abort branch).
+        res->Reject(ctx, v8::Exception::Error(v8::String::NewFromUtf8(
+            iso, abort_msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+      } else {
+        // Graceful close: reject with a plain-data STRING (mirrors the inbound
+        // closed branch -- strings survive the settle-value copy byte-for-byte).
+        res->Reject(ctx, v8::String::NewFromUtf8(
+            iso, "conduit endpoint closed while conn.recv() was pending",
+            v8::NewStringType::kNormal).ToLocalChecked());
+      }
+    } else {
+      v8::Local<v8::Value> msg;
+      if (ConduitDeserializeMsg(iso, ctx, qm, &msg)) {
+        res->Resolve(ctx, msg);
+      } else {
+        res->Reject(ctx, v8::Exception::Error(v8::String::NewFromUtf8(
+            iso, "green_threads: failed to deserialize posted message",
+            v8::NewStringType::kNormal).ToLocalChecked()));
+      }
+    }
+    args.GetReturnValue().Set(res->GetPromise());
+    return;
+  }
+  // Nothing queued: park the body (GreenStartInMsgRecv throws the misuse reason
+  // when called outside a green body).
+  v8::Local<v8::Promise> p = GreenStartInMsgRecv(iso, ep->id);
+  if (p.IsEmpty()) return;
+  args.GetReturnValue().Set(p);
+}
+
+// __conduit_post_to_body(id, message, [transferList]) -- the Phase B main-side
+// send. Runs on the MAIN loop (the embedding isolate) only: serializes `message`
+// with the delegate-less v8::ValueSerializer into the same NEUTRAL byte buffer
+// Phase A uses (whole serialize+detach inside a GreenAlwaysAllocateScope gc
+// guard, mirroring FnConduitPostMessage), moves each transferred ArrayBuffer's
+// ownership out of the main isolate (keep BackingStore, detach source), queues
+// the wire bytes on pending_in_msgs under msgs_mtx, and re-arms every
+// persistent drive set (GreenPersistArmAll) so the owning DriveResumePass
+// resolves the body's parked conn.recv() -- the same wake __conduit_feed uses
+// for inbound reads. Transfer-list rules mirror FnConduitPostMessage /
+// node_messaging.cc: detachable, un-detached, duplicate-free ArrayBuffers.
+void FnConduitPostToBody(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* iso = args.GetIsolate();
+  v8::HandleScope scope(iso);
+  if (args.Length() < 2 || !args[0]->IsNumber()) {
+    ThrowConduitError(iso,
+        "__conduit_post_to_body(id, message, [transferList]): id must be number");
+    return;
+  }
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  const int64_t id = static_cast<int64_t>(
+      static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) {
+    iso->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8(iso, "unknown conduit endpoint id",
+                                v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  // Validate the transfer list up front (before any detachable side effect),
+  // byte-for-byte the Phase A rules.
+  std::vector<v8::Local<v8::ArrayBuffer>> transfer_abs;
+  if (args.Length() >= 3 && !args[2]->IsUndefined() && !args[2]->IsNull()) {
+    if (!args[2]->IsArray()) {
+      ThrowConduitError(iso,
+          "__conduit_post_to_body: transferList must be an array");
+      return;
+    }
+    v8::Local<v8::Array> list = v8::Local<v8::Array>::Cast(args[2]);
+    for (uint32_t i = 0; i < list->Length(); ++i) {
+      v8::Local<v8::Value> entry;
+      if (!list->Get(ctx, i).ToLocal(&entry)) return;
+      if (!entry->IsArrayBuffer()) {
+        ThrowConduitError(iso,
+            "__conduit_post_to_body: transfer list entries must be ArrayBuffers");
+        return;
+      }
+      v8::Local<v8::ArrayBuffer> ab = v8::Local<v8::ArrayBuffer>::Cast(entry);
+      if (!ab->IsDetachable() || ab->WasDetached()) {
+        ThrowConduitError(iso,
+            "__conduit_post_to_body: ArrayBuffer is not detachable or already detached");
+        return;
+      }
+      for (v8::Local<v8::ArrayBuffer> seen : transfer_abs) {
+        if (seen == ab) {
+          ThrowConduitError(iso,
+              "__conduit_post_to_body: transfer list contains duplicate ArrayBuffer");
+          return;
+        }
+      }
+      transfer_abs.push_back(ab);
+    }
+  }
+  // Serialize ON THE EMB ISOLATE into the neutral wire format, inside the same
+  // GC-free always-allocate window FnConduitPostMessage uses.
+  v8::ValueSerializer serializer(iso);
+  for (uint32_t i = 0; i < transfer_abs.size(); ++i)
+    serializer.TransferArrayBuffer(i, transfer_abs[i]);
+  std::vector<std::shared_ptr<v8::BackingStore>> stores;
+  {
+    GreenAlwaysAllocateScope gc_guard(iso);
+    serializer.WriteHeader();
+    if (serializer.WriteValue(ctx, args[1]).IsNothing())
+      return;  // V8 already threw (DataCloneError class); surface it as-is.
+    stores.reserve(transfer_abs.size());
+    for (v8::Local<v8::ArrayBuffer> ab : transfer_abs) {
+      std::shared_ptr<v8::BackingStore> bs = ab->GetBackingStore();
+      if (ab->Detach(v8::Local<v8::Value>()).IsNothing()) return;
+      stores.push_back(std::move(bs));
+    }
+  }
+  std::pair<uint8_t*, size_t> out = serializer.Release();
+  GreenQueuedMessage qm;
+  qm.data.assign(out.first, out.first + out.second);
+  std::free(out.first);  // matched deallocation (see FnConduitPostMessage).
+  qm.transfers = std::move(stores);
+  {
+    std::lock_guard<std::mutex> lk(ep->msgs_mtx);
+    if (ep->closed) return;  // endpoint closed mid-post: drop the message.
+    ep->pending_in_msgs.push_back(std::move(qm));
+  }
+  // Wake the parked body: the owning DriveResumePass (main-loop arm callback)
+  // dequeues pending_in_msgs and resolves the body's parked conn.recv(). Same
+  // broadcast wake __conduit_feed / __conduit_feed_eof use; runs AFTER the
+  // queue push and outside any conduit lock (FnConduitAbort's pattern).
+  GreenPersistArmAll();
+  args.GetReturnValue().SetUndefined();
+}
+
 // __conduit_bind_msgs(id, deliverFn): persist the main-loop message deliverer
 // for endpoint `id` -- the message-channel mirror of __conduit_bind's drain
 // runner. deliverFn(id, message) is invoked from the arm callback on the
@@ -1092,6 +1322,10 @@ void RegisterGreenConduitBindings(v8::Local<v8::Object> exports) {
   // an endpoint (deliverFn(id, message) per structured-cloned message a green
   // body postMessage'd).
   node::SetMethod(ctx, exports, "__conduit_bind_msgs", &FnConduitBindMsgs);
+  // Phase B main->body message channel: the main loop posts a structured-cloned
+  // message (neutral wire bytes + out-of-band ArrayBuffer transfers) onto the
+  // endpoint's pending_in_msgs and re-arms the parked body's conn.recv().
+  node::SetMethod(ctx, exports, "__conduit_post_to_body", &FnConduitPostToBody);
 }
 
 void InstallGreenConduitGlobals(v8::Local<v8::Context> green_ctx,

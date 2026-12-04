@@ -15,10 +15,27 @@
 #ifndef GREEN_CONDUIT_ENDPOINT_H_
 #define GREEN_CONDUIT_ENDPOINT_H_
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "node_internals.h"
 #include "green_threads_gc.h"
 
 namespace node {
+
+// One queued structured-clone message on the green<->main message channel
+// (Phase A green->main, Phase B main->body -- the same wire format both ways).
+// `data` is the ValueSerializer wire format -- a NEUTRAL byte buffer, so no
+// V8 handle ever crosses the isolate boundary. `transfers` carries the
+// out-of-band half of any ArrayBuffer ownership transfers, indexed by transfer
+// id (the source buffer was detached on the posting side; the BackingStore
+// moves here).
+struct GreenQueuedMessage {
+  std::vector<uint8_t> data;
+  std::vector<std::shared_ptr<v8::BackingStore>> transfers;
+};
 
 // Create the endpoint and return a main-isolate wrapper for it. Registration in
 // the process-global id->endpoint table happens inside the native callback.
@@ -47,6 +64,32 @@ bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* rej
 bool ConduitEndpointAborted(int64_t id, std::string& out);
 // Non-blocking peek: true when `id` holds a buffered chunk or a pending EOF.
 bool ConduitPeekInbound(int64_t id);
+
+// --- Phase B main->body message bridge ---------------------------------------
+// Consume one main-posted message for `id` from the endpoint's pending_in_msgs:
+// returns true when a message (or a terminal reject) is ready. *out receives the
+// neutral wire bytes (+ out-of-band BackingStores) for the receiving side to
+// deserialize in ITS OWN green context. Mirror of ConduitTryDequeueInbound:
+// ep->aborted/ep->closed are read WITHOUT the conduit lock (main-loop thread
+// only), msgs_mtx serializes the dequeues against the main-loop poster.
+bool ConduitTryDequeueInMsg(int64_t id, GreenQueuedMessage& out,
+                            std::string& abort_msg, bool* reject, bool* aborted);
+// Deserialize one queued message's neutral wire bytes into `out` ON THE CALLING
+// isolate (the body's green isolate for a recv resolve, the embedding isolate
+// for the Phase A main-side deliverer). Re-attaches transferred ArrayBuffers
+// from their out-of-band BackingStores. Returns false when the wire format is
+// unreadable (caller rejects / drops -- never throws here).
+bool ConduitDeserializeMsg(v8::Isolate* iso, v8::Local<v8::Context> ctx,
+                           GreenQueuedMessage& qm, v8::Local<v8::Value>* out);
+
+// --- Phase B inbound message drive bridge (defined in green_threads.cc) ------
+// Create + register a green recv for a green body awaiting conn.recv() when no
+// main-posted message is queued yet. Runs green (called from the conduit
+// wrapper's recv() method while the body executes): returns a fresh green
+// Promise that parks the body until the main loop posts to the endpoint and
+// re-arms the drive set; the owning DriveResumePass dequeues + deserializes and
+// resolves it into the body's own queue. Mirrors GreenStartInboundRead.
+v8::Local<v8::Promise> GreenStartInMsgRecv(v8::Isolate* green, int64_t id);
 
 // --- Phase 3 inbound drive bridge (defined in green_threads.cc) --------------
 // Create + register a green inbound read for a green body awaiting conn.read().

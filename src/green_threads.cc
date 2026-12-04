@@ -251,6 +251,21 @@ struct GreenOutboundWork {
   Persistent<Promise::Resolver> green_resolver_p;  // resolved by DriveResumePass
 };
 
+// One pending main->body message recv (a green body's `await conn.recv()` that
+// found pending_in_msgs empty and parked -- Phase B). The main loop posts the
+// serialized message (neutral wire bytes) onto the endpoint's pending_in_msgs
+// and re-arms the drive set; the owning DriveResumePass pulls it here,
+// deserializes it IN THE BODY'S GREEN CONTEXT, and resolves this body's awaited
+// green Promise into its OWN queue -- the same park/resume hand-off as
+// pending_inbound / pending_outbound. Like those, appended only by the driving
+// body (conn.recv() runs green with g_green_driving_body pinned) and drained
+// only by its owning drive pass, so the vector needs no lock and no live Handle
+// ever crosses an isolate.
+struct GreenInMsgWork {
+  int64_t endpoint_id = -1;             // which conduit endpoint to pull from
+  Persistent<Promise::Resolver> green_resolver_p;  // resolved by DriveResumePass
+};
+
 // Per-green-thread JavaScript invocation state. A single instance is shared
 // between the scheduler's C++ entry point and the running spawnAll call.
 struct GreenCallData {
@@ -287,6 +302,14 @@ struct GreenCallData {
    // pass -- no lock, no Handle crossing an isolate. Kept on data until the async
    // teardown clears it.
    std::vector<std::unique_ptr<GreenOutboundWork>> pending_outbound;
+   // Pending main->body message recvs (a green body's `await conn.recv()` that
+   // parked -- Phase B). The main loop posts serialized messages onto the
+   // endpoint's pending_in_msgs and re-arms the drive set; the owning
+   // DriveResumePass dequeues + deserializes each in the body's green context
+   // and resolves the parked recv. Like pending_inbound/pending_outbound,
+   // appended only by the driving body and drained only by that pass -- no
+   // lock, no Handle crossing an isolate. Kept on data until teardown frees it.
+   std::vector<std::unique_ptr<GreenInMsgWork>> pending_in_msgs;
   // Owned per green-async body: its own MicrotaskQueue. Each async body drives
   // its continuations from its own queue (via Context::GetMicrotaskQueue), so
   // N workers can resume disjoint bodies concurrently without racing one shared
@@ -3977,6 +4000,60 @@ static void DriveResumePass(GreenResumeSet* rs) {
         }
       }
 
+      // Phase B main->body messages: resolve any conn.recv() the main loop has
+      // posted onto the endpoint's pending_in_msgs. Dequeue + deserialize HERE,
+      // on the body's own green isolate/context (g_green_driving_body pinned
+      // above, AlwaysAllocate held for the whole pass) -- the neutral wire
+      // bytes are the only thing that crossed the boundary; no V8 handle does.
+      // Resolving enqueues the continuation the checkpoint below runs -- the
+      // same park/resume hand-off as the inbound block above, on the same
+      // main-loop thread that owns the parked body.
+      {
+        struct Ready { GreenInMsgWork* w; GreenQueuedMessage qm; std::string abort_msg; bool reject; bool aborted; };
+        std::vector<Ready> ready;
+        std::vector<std::unique_ptr<GreenInMsgWork>> in_kept;
+        for (auto& w : d->pending_in_msgs) {
+          GreenQueuedMessage qm; std::string abort_msg; bool reject = false; bool aborted = false;
+          if (ConduitTryDequeueInMsg(w->endpoint_id, qm, abort_msg, &reject, &aborted))
+            ready.push_back({w.release(), std::move(qm), std::move(abort_msg), reject, aborted});
+          else
+            in_kept.push_back(std::move(w));
+        }
+        d->pending_in_msgs.swap(in_kept);
+        for (auto& rd : ready) {
+          v8::Local<v8::Promise::Resolver> res =
+              v8::Local<v8::Promise::Resolver>::New(iso, rd.w->green_resolver_p);
+          {
+            v8::Context::Scope cs(bctx);
+            if (rd.reject) {
+              if (rd.aborted) {
+                // ABORT/CANCEL: reject with a REAL Error(msg) so the body's
+                // await throws faithfully (same contract as the inbound abort).
+                res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
+                    iso, rd.abort_msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+              } else {
+                // Graceful close: reject with a plain-data STRING (mirrors the
+                // inbound closed branch).
+                res->Reject(bctx, v8::String::NewFromUtf8(
+                    iso, "conduit endpoint closed while conn.recv() was pending",
+                    v8::NewStringType::kNormal).ToLocalChecked());
+              }
+            } else {
+              v8::Local<v8::Value> msg;
+              if (ConduitDeserializeMsg(iso, bctx, rd.qm, &msg)) {
+                res->Resolve(bctx, msg);
+              } else {
+                res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
+                    iso, "green_threads: failed to deserialize posted message",
+                    v8::NewStringType::kNormal).ToLocalChecked()));
+              }
+            }
+          }
+          rd.w->green_resolver_p.Reset();
+          delete rd.w;
+        }
+      }
+
       // Advance the body: run queued continuations. It may await again (-> parked)
       // or settle (its settle reaction captures settle_value_p here).
       // Phase 4 outbound backpressure: resolve the conn.write()s the driving body
@@ -5247,6 +5324,37 @@ v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id) {
     return v8::Local<v8::Promise>();
   }
   g_green_driving_body->pending_inbound.push_back(std::move(w));
+  return res->GetPromise();
+}
+
+// conn.recv() park -- the Phase B main->body message receive. Runs green (called
+// from the conduit wrapper's recv() method while the body executes, when
+// pending_in_msgs was empty), returns a fresh green Promise immediately so the
+// body parks, and registers the pending recv on the driving body's own
+// pending_in_msgs so the owning DriveResumePass dequeues + deserializes the next
+// main-posted message into its own queue once __conduit_post_to_body re-arms the
+// drive set. Mirrors GreenStartInboundRead exactly: a recv OUTSIDE a body is a
+// misuse and throws (there is no driving body to suspend, so the Promise would
+// never settle); g_green_driving_body is pinned by the setup run and by
+// DriveResumePass's per-body pin, so conn.recv() inside a body always routes to
+// the correct owner. No double-park guard is needed, exactly as inbound has
+// none: a green body evaluates `await conn.recv()` sequentially.
+v8::Local<v8::Promise> GreenStartInMsgRecv(v8::Isolate* green, int64_t id) {
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> ctx = green->GetCurrentContext();
+  v8::Local<v8::Promise::Resolver> res;
+  if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return v8::Local<v8::Promise>();
+  auto w = std::make_unique<GreenInMsgWork>();
+  w->endpoint_id = id;
+  w->green_resolver_p.Reset(green, res);
+  if (g_green_driving_body == nullptr) {
+    green->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8(green,
+            "green_threads: conn.recv() called outside a green body",
+            v8::NewStringType::kNormal).ToLocalChecked()));
+    return v8::Local<v8::Promise>();
+  }
+  g_green_driving_body->pending_in_msgs.push_back(std::move(w));
   return res->GetPromise();
 }
 

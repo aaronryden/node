@@ -13,8 +13,9 @@
 //                          (byteLength 0 after postMessage) -- ownership moved,
 //                          it was not copied.
 //   T3 main-side postMessage  port.postMessage from the main loop is delivered
-//                          to the same port (Phase A semantics: main->body
-//                          delivery lands with the body-side queue later).
+//                          TO THE BODY (Phase B semantics: the body receives it
+//                          via `await conn.recv()` -- see gt_message_channel_body.js
+//                          for the full main->body gate).
 //
 // Launched with GT_SHARED_HEAP=1 ./out/Release/node gt_message_channel.js.
 const g = require('green_threads');
@@ -117,16 +118,22 @@ async function t2ArrayBufferTransfer() {
 }
 
 async function t3MainSidePost() {
-  console.log('-- T3 main-side postMessage (Phase A echo semantics) --');
-  const { promise, port } = g.spawn(async function simpleBody() { return 1; }, [], {});
-  const got = [];
-  port.on('message', (m) => got.push(m));
-  await promise;
+  console.log('-- T3 main-side postMessage (Phase B: delivered to the BODY) --');
+  const { promise, port } = g.spawn(
+    async function recvBody(conn) {
+      const m = await conn.recv();  // parks; the main post below resumes it.
+      return m;
+    },
+    [],
+    {}
+  );
+  // The body has parked on recv() by the time spawn returns; this post queues
+  // the message and re-arms the drive set (cooperative resume path).
   port.postMessage({ from: 'main' });
-  const delivered = await waitFor(() => got.length === 1);
+  const m = await promise;
   check(
-    'T3 main-side postMessage delivered to the same port',
-    delivered && got[0] && got[0].from === 'main'
+    'T3 main-side postMessage delivered to the body via conn.recv()',
+    m && m.from === 'main'
   );
 }
 
