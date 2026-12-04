@@ -6,6 +6,44 @@
 
 ---
 
+## 0. Implementation status (as of 2026-12-04)
+
+**Design A's own-heap path is BLOCKED.** `IsolateGroup::CanCreateNewGroups()`
+returns `false` under this build (pointer compression disabled —
+`src/green_threads.cc:1135`), so the `node_worker.cc:180-195` recipe (own heap +
+`SetIsolateUpForNode` + registered externals) cannot be duplicated for green
+bodies. User decision (2026-12-03): **Path 1** — make require-ing bodies
+cooperative-persisted on the existing shared-heap green isolates, rather than
+falling back to Design B (raw `node:worker_threads`, which drops cooperative
+yield). The message-channel requirements (#1) were then delivered on the
+shared-heap path as gated phases:
+
+| Phase | Commit | What shipped | Gate |
+|---|---|---|---|
+| Phase 1 | `da8414fa60e` | `BodyUsesBridgedModule` detection fix (`src/green_threads_gc.cc`): the require branch gated on `d == '('` where `d` was `source[i+1]` (2nd char of the identifier), so `require(` was never detected. Now detects `require(` and treats dynamic `require(non-literal)` as bridged. | `gt_p0_require_fatal.js` → RESOLVED |
+| Phase A | `487e18faa10` | green→main message channel, full structured clone incl. ArrayBuffer **transfer** (ownership move, source byteLength 8→0). Body API `conn.postMessage(msg, [transferList])`; queue lives on `GreenConduitEndpoint` so it outlives body settlement. | `gt_message_channel_body.js` → MSG_CHANNEL_BODY_OK failures=0 |
+| Phase B | `bb1163f103f` | main→body delivery: `port.postMessage` → `__conduit_post_to_body` → `pending_in_msgs` deque → `GreenPersistArmAll()` wake → `DriveResumePass` deserializes **in the body's green context** → resolves `conn.recv()`. | `gt_message_channel.js` → MSG_CHANNEL_OK failures=0 |
+| Phase C | `4e586a79049` | SharedArrayBuffer in the channel: `GreenSABSerializerDelegate` / `GreenSABDeserializerDelegate` extract/recreate backing stores out-of-band (`GreenQueuedMessage::shared_array_buffers`); both isolates reference the SAME shared memory; source SAB never detached (unlike ArrayBuffer). | `gt_shared_array_buffer.js` |
+| gates | `25142cfe379`, `a46887af953` | conduit spawn gate + inbound-read example committed; 4-body parallel HTTP proxy e2e (668/668 lines in order, start-delta 1ms <150ms, writeFalse=8 handled via 'drain'). | `GT_PARALLEL_PROXY_OK` failures=0; `conduit_acceptance.sh` ALL_GREEN 7/7 |
+
+**Requirement #3 is only partially met.** Require-ing bodies still route to the
+embedding realm (`BodyNeedsEmbeddingRealm` gate, `src/green_threads.cc:4174-4190`)
+and settle through Node's loop — they are **not persisted** and lose cooperative
+suspend/resume (`green_threads.cc:4178`). The Phase-2 spike (drive-loop
+persistent read at `:2550`) proved insufficient: forcing a require-ing body
+green crashes at `GreenBridgeRequire` (`:872`), which reads the embedding
+persistent `g_green_emb_ctx_p` off the green worker during body prime — before
+the drive loop is reached. The COW hazard is the **emb-persistent read**, not
+the green-context read. Spike was cleanly reverted.
+
+**Remaining levers for requirement #3** (pick before next phase):
+1. Remove/indirect the emb-persistent read at `GreenBridgeRequire:872` so the
+   bridge no longer touches embedding persisted across the green boundary.
+2. Per-worker execution-state isolation (own `ExecutionState` per green worker,
+   decoupling the emb persistent from the green trace path).
+
+---
+
 ## 1. Why (the three non-negotiable requirements)
 
 These govern all future green-threads work. See `agents.md` §"Green spawn — the three
