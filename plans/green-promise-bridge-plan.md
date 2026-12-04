@@ -462,12 +462,84 @@ along with the stale DriveResumePass comments (§8).
     RPC-path-only); gt_conduit_require.js persist-body checks assert the
     honest P1 error, the one-shot check asserts the call is BRIDGED
     (promiseErr === ''), the concurrent check asserts the P1 persist error.
-- **P2 — persist/conduit** (src/green_threads.cc; green_conduit_endpoint.*
-  only if the drain ordering needs a touch): PersistentDriveSetPass drain
-  step + park-predicate extension (g_emb_rpc_settled_len) + set-close drop
-  semantics (close chain 2→1→0, PersistReleaseSet GT:5563-5581) + ordering
-  documentation. Gate additions: T3 (interleave + mid-flight close variants)
-  /T4/T5. Acceptance grows to 14 harnesses.
+- **P2 — persist/conduit** (src/green_threads.cc only; green_conduit_endpoint.*
+  unchanged): **SHIPPED** — persist/conduit promise bridge.
+
+  **As-built deltas (P2, coordinator-verified)**:
+  - Service side: the honest P1 'lands in P2' error replaced with the bridge;
+    an honest error remains only when NO body context is pinned at all, or a
+    persist body's set pin is missing (`req->set == nullptr`).
+    `slot->is_persist = req->is_persist`.
+  - Reaction publish (`EmbRpcPublishSettledSlot`): the persist branch mirrors
+    the LEGACY GreenEmbPromiseReaction persistent idiom — `g_persist_wake`
+    store + `ReactivateGreenThread(g_persist_wake_gt)` (process-lifetime wake
+    descriptor), NEVER the slot's body-derived gt/sched, NEVER the mutator
+    lock, null-checked against the AtExit teardown window. Persist slots have
+    NO stale-free at publish (the stale gate is `!slot->is_persist &&
+    !g_async_drive_active`): drop-at-drain by id lookup is their discipline.
+    Enqueue-then-wake order kept; one-shot path byte-identical.
+  - Affinity: `PersistentDriveSetPass` pins `g_emb_rpc_body_ctx = {d->gt,
+    d->drive_sched, true, rs}` per body iteration (next to
+    g_green_driving_body, restored after PerformCheckpoint).
+    `GreenEmbRpcBodyCtx`/`GreenEmbRpcRequest` carry a `GreenResumeSet* set`;
+    `EmbRpcRoundTrip` stamps it; the trampoline stamps `entry->owner_set` +
+    `entry->iso`.
+  - Drain point (chosen, commented in code): pass order finished reads →
+    inbound(conn.read) → BRIDGES → in_msgs(conn.recv) → outbound →
+    PerformCheckpoint — a settle resolution and a feed delivery that both
+    landed while the body parked are BOTH resolved before the resume
+    checkpoint (§3.6/§3.7 deterministic per-pass semantics). Pop under the
+    leaf lock, all V8 outside; live persist entries delivered via
+    ConduitDeserializeMsg in the entry's OWN green ctx (two explicit scope
+    branches for `eiso != iso` — V8 scope objects are stack-only);
+    `!is_persist` slots requeue at the front for their one-shot owner; dead
+    persist slots free (no counter move — the entry's terminal event already
+    moved it). The one-shot drain gained the generalized `slot->is_persist`
+    → unconditional requeue guard.
+  - Set-close semantics — option (a) REFINED to drop at BODY SETTLE-CAPTURE:
+    entries carry `owner_set`; the body records its ids in
+    `GreenCallData::bridge_ids`; the pass drops the body's undelivered entries
+    AT SETTLE CAPTURE (alongside the green-side release, inside the body's
+    still-live isolate/handle scope) because a settled body's private
+    microtask queue is destroyed in the same branch — delivering a late
+    settle would enqueue reaction jobs onto a dead queue (UAF class). The
+    all_done set-close sweep (`owner_set == rs`) is kept as belt-and-
+    suspenders (normally a no-op; guarantees no entry outlives its set).
+  - `g_emb_rpc_persist_bridges` atomic: the lock-free proxy for the
+    persistent worker's park predicate (`settled_len > 0 && persist_bridges
+    > 0`, atomics-only under react_mutex_); decremented EXACTLY ONCE per
+    table-entry terminal event (delivery OR settle-capture drop OR set-close
+    drop); queue-side frees never touch it. Per-body `pending_bridges` is NOT
+    decremented on the persist path (nothing on that path reads it — the
+    atomic dies with the body; documented deviation).
+  - `EmbRpcReclaimDeadPersistSlots` worker-loop sweep: runs EVERY iteration
+    even with zero live sets — a stranded persist slot can never outlive the
+    last set (no leak per settle).
+  - REVIEW FIX (coordinator, in the verification build): the RunTasks
+    teardown drain freed ALL settled slots unconditionally (P1 semantics —
+    persist slots could not exist then). P2 persist reactions enqueue
+    unconditionally (no stale-free) and the pump services conduit RPCs
+    DURING a one-shot drive, so a persist settle can be queued when the drive
+    ends — the old drain would lose it and hang the conduit body's await (the
+    set could then never close). The drain now SKIPS persist slots (frees
+    one-shot only); from drive end the persistent worker's drain/sweep owns
+    them. The stale 'main is the only emb-owner / later settles take the
+    stale path' comment corrected.
+  - Gates: gt_green_promise_bridge.js extended with the persist shapes — T3
+    (bridge+feed interleave, delivery exact), T3b (mid-flight close, clean
+    exit), T4p (Promise.all in a conduit body), T5p (GC pressure) — 11
+    CHECK-OKs total. gt_conduit_require.js persist checks flipped from the
+    P1 error to BRIDGED assertions (fs.promises.stat size/mode exact via the
+    detached-mode service; the interference block asserts promiseErr === ''
+    bridged across a concurrent one-shot drive). Acceptance run_one added →
+    14 harnesses.
+  - Verification (final binary incl. the coordinator fix): gate standalone
+    5/5 `GT_GREEN_PROMISE_BRIDGE_OK failures=0` (/tmp/p2c_gate_1..5.log);
+    acceptance ALL_GREEN 14/14 (/tmp/p2c_acceptance.log); RPC gate w/ hatch
+    failures=0; p0 RESOLVED; conduit-require failures=0; MSG×2 / SAB /
+    SPAWN_CONDUIT / FA_TRIVIAL green; builds 0 errors + LINK
+    (/tmp/build_p2.log subagent, /tmp/build_p2_coordfix.log coordinator
+    fix); no zombies.
 - **P3 — hardening + regression**: full matrix (§6), plan/doc updates,
   commit. Then **Batch 5 = default routing flip** (separate batch, separate
   gates): remove GT_FORCE_GREEN_REQUIRE; BodyNeedsEmbeddingRealm false for
@@ -521,6 +593,15 @@ along with the stale DriveResumePass comments (§8).
   RPC gate w/ hatch failures=0; p0 RESOLVED; MSG×2 / SAB / SPAWN_CONDUIT /
   FA_TRIVIAL green; no zombie nodes. The verification build includes the two
   review fixes (§4 P1 as-built deltas).
+- **P2 STATUS (shipped, coordinator-verified)**: gate standalone 5x green
+  with the persist shapes (11 CHECK-OKs, `GT_GREEN_PROMISE_BRIDGE_OK
+  failures=0`, exit 0); acceptance grows to 14/14 ALL_GREEN (incl. the new
+  `promise:green-bridge` harness); conduit-require + RPC gate w/ hatch +
+  p0 + MSG×2 + SAB + SPAWN_CONDUIT + FA_TRIVIAL green; no zombie nodes. The
+  verification build includes the coordinator teardown-drain review fix
+  (§4 P2 as-built deltas) — the P1 claim 'later settles take the stale path'
+  no longer holds for persist slots (they enqueue unconditionally; the
+  teardown drain skips them).
 
 ## 7. Risks
 
@@ -583,6 +664,10 @@ along with the stale DriveResumePass comments (§8).
 - [x] User approval of this design before P1 code. (Approved; P0 doc
       committed 3fe8d2722a5.)
 - [x] P1 SHIPPED + independently verified — see §4 P1 as-built deltas and
-      §6 P1 STATUS. Next: P2 (persist/conduit drain + park-predicate
-      extension + set-close drop semantics + ordering documentation +
-      acceptance line → 14 harnesses; gates T3/T3b/T4/T5 on persist bodies).
+      §6 P1 STATUS.
+- [x] P2 SHIPPED + independently verified — see §4 P2 as-built deltas and
+      §6 P2 STATUS (acceptance 14/14 incl. `promise:green-bridge`; set-close
+      refined to settle-capture drops; coordinator teardown-drain fix).
+      Next: P3 (hardening + full-matrix regression + docs), then Batch 5
+      (default routing flip — hatch removal; the suite re-runs with NO hatch
+      as the shipping configuration).

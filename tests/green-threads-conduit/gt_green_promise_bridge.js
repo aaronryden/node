@@ -1,6 +1,6 @@
 'use strict';
 // =============================================================================
-// Batch 4 P1 gate: green promise-result bridge, ONE-SHOT drive topology.
+// Batch 4 P1+P2 gate: green promise-result bridge.
 //
 // A green body calls an embedding method that returns a Promise (fs.promises.*
 // through the RPC bridge): the service side attaches the emb settle reaction
@@ -10,15 +10,16 @@
 // promise registered in the worker-local bridge table. The body's await parks
 // via the existing scheduler machinery; when the emb promise settles the
 // reaction serializes the value ON EMB to neutral wire bytes, queues the slot
-// on the settled queue and Reactivates the body's gt; the owning drive worker
-// drains the queue, deserializes the wire in the body's own green ctx
-// (ConduitDeserializeMsg) and resolves/rejects the green promise.
+// on the settled queue and reactivates a wake target (one-shot: the body's
+// gt; persist: the process-lifetime g_persist_wake_gt -- Batch 4 P2); the
+// owning drive worker drains the queue, deserializes the wire in the body's
+// own green ctx (ConduitDeserializeMsg) and resolves/rejects the green
+// promise.
 //
-// Run standalone (P1: NOT wired into conduit_acceptance.sh yet -- P2 does
-// that):
+// Run standalone (wired into conduit_acceptance.sh since P2):
 //   GT_SHARED_HEAP=1 ./out/Release/node tests/green-threads-conduit/gt_green_promise_bridge.js
 //
-// Proof points:
+// Proof points (ONE-SHOT drive shapes, P1):
 //   T1 fs.promises.readFile round-trip -- awaited Buffer bytes exactly equal
 //      the harness's fs.readFileSync of the same path.
 //   T2 rejection marshaling -- readFile of a missing path -> green catch gets
@@ -35,6 +36,23 @@
 //      id -> dropped at drain).
 //   T7 sync regressions -- fs.readFileSync via RPC and require('os') values
 //      still work (the sync path is untouched: byte-identical wire).
+//
+// Proof points (PERSIST/conduit shapes, P2 -- __drive_persist bodies on the
+// global persistent-drive worker):
+//   T3  conduit body awaits fs.promises.readFile while main feeds the
+//       endpoint DURING the await: BOTH the feed delivery AND the promise
+//       settle land before the resume checkpoint (§3.7 semantics -- the pass's
+//       fixed drain order is reads -> inbound -> bridges -> in_msgs ->
+//       outbound -> checkpoint, so both are resolved deterministically per
+//       pass; NOT cross-queue arrival-order interleaving). Values exact.
+//   T3b mid-flight set close -- close the channel WHILE the promise settle is
+//       in flight: the body is parked on the bridge (not the endpoint), so
+//       the close cannot complete the set until the body settles; when the
+//       settle lands the body resumes with the exact value and the set closes
+//       cleanly. No crash, no hang (watchdog covers).
+//   T4p Promise.all of two reads inside a conduit body -- both exact.
+//   T5p GC pressure inside a conduit body (50k allocs between issue and
+//       settle) -- resolver survives, delivery exact.
 //
 // Watchdog: any wedge trips the 20s timer -> CHECK-FAIL watchdog-hang +
 // GT_GREEN_PROMISE_BRIDGE_FAIL + exit 3.
@@ -62,6 +80,11 @@ const watchdog = setTimeout(() => {
   process.exit(3);
 }, 20000);
 watchdog.unref();
+
+const tick = (n = 2) =>
+  n > 0
+    ? new Promise((r) => setImmediate(() => setImmediate(r)))
+    : Promise.resolve();
 
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt_promise_bridge_'));
@@ -206,6 +229,133 @@ async function main() {
     'T6 fire-and-forget promise call -- drive settled cleanly (no crash/hang)',
     r && r.t6 === true && r.t6pending === true
   );
+
+  // ===========================================================================
+  // Batch 4 P2: PERSIST/conduit topology shapes (T3/T3b/T4p/T5p). Conduit
+  // bodies ride the global persistent-drive worker: the bridge drain runs in
+  // PersistentDriveSetPass (fixed per-pass order: reads -> inbound ->
+  // bridges -> in_msgs -> outbound -> checkpoint, §3.6/§3.7), the settle
+  // reaction wakes through the process-lifetime g_persist_wake_gt, and dead
+  // slots (a settle landing after the body's table entry was dropped at
+  // settle capture / set close) are reclaimed by the drain / worker-loop
+  // sweep -- no leak per settle, no UAF, no hang.
+  // ===========================================================================
+  console.log('-- Batch 4 P2: green promise-result bridge (persist/conduit) --');
+
+  // T3: conduit body awaits fs.promises.readFile while main feeds the
+  // endpoint DURING the await (channel.feed -> the endpoint inbound pipe ->
+  // the body's parked conn.read()). §3.7 semantics (assert exactly that):
+  // BOTH the feed delivery AND the promise settle land before the resume
+  // checkpoint -- deterministic per-pass drain order, NOT arrival-order
+  // interleaving. The body's resume sees the exact file bytes AND the fed
+  // chunk; whichever arrived first, neither is lost or corrupted.
+  {
+    const h = g.spawn(
+      async function interleaveBody(faPath, conn) {
+        const fs = require('fs');
+        const p = fs.promises.readFile(faPath);  // bridge settle in flight
+        const readP = conn.read();               // parks until main feeds
+        const [buf, chunk] = await Promise.all([p, readP]);
+        return { bytes: Array.from(buf), chunk };
+      },
+      [fa],
+      {}
+    );
+    await tick();
+    h.channel.feed('feed-during-await');
+    const r3 = await h.promise;
+    h.channel.close();
+    check(
+      'T3 conduit body: bridge settle + feed delivery BOTH land before resume ' +
+        '(§3.7 per-pass drain order, values exact)',
+      r3 && Array.isArray(r3.bytes) &&
+        r3.bytes.join(',') === expectedA.join(',') &&
+        r3.chunk === 'feed-during-await',
+      JSON.stringify(r3)
+    );
+  }
+
+  // T3b: mid-flight set close -- close the channel WHILE the promise settle
+  // is in flight. The body is parked on the bridge (not on the endpoint), so
+  // the close cannot complete the set until the body settles; when the
+  // settle lands the body resumes with the exact value and the set closes
+  // cleanly. No crash, no hang (the watchdog covers a regression to wedge).
+  {
+    const h = g.spawn(
+      async function closeDuringSettleBody(faPath) {
+        const fs = require('fs');
+        const buf = await fs.promises.readFile(faPath);
+        return { bytes: Array.from(buf) };
+      },
+      [fa],
+      {}
+    );
+    await tick();
+    h.channel.close();  // close mid-flight: the settle is still in flight
+    const r3b = await h.promise;
+    check(
+      'T3b channel closed while promise settle in flight -- clean exit, exact value',
+      r3b && Array.isArray(r3b.bytes) &&
+        r3b.bytes.join(',') === expectedA.join(','),
+      JSON.stringify(r3b)
+    );
+  }
+
+  // T4p: Promise.all of two reads inside a conduit body -- both exact.
+  {
+    const h = g.spawn(
+      async function allBody(faPath, fbPath) {
+        const fs = require('fs');
+        const both = await Promise.all([
+          fs.promises.readFile(faPath),
+          fs.promises.readFile(fbPath),
+        ]);
+        return { a: Array.from(both[0]), b: Array.from(both[1]) };
+      },
+      [fa, fb],
+      {}
+    );
+    const r4p = await h.promise;
+    h.channel.close();
+    check(
+      'T4p Promise.all([readFile(a), readFile(b)]) in a conduit body -- both exact',
+      r4p && Array.isArray(r4p.a) && Array.isArray(r4p.b) &&
+        r4p.a.join(',') === expectedA.join(',') &&
+        r4p.b.join(',') === expectedB.join(','),
+      JSON.stringify(r4p)
+    );
+  }
+
+  // T5p: GC pressure inside a conduit body -- issue the promise call,
+  // synchronously allocate ~50k objects/arrays between issue and settle, then
+  // await: the worker-local resolver Persistent survives and delivery exact.
+  {
+    const h = g.spawn(
+      async function gcBody(fbPath) {
+        const fs = require('fs');
+        const p = fs.promises.readFile(fbPath);
+        let keep = null;
+        for (let i = 0; i < 50000; i++) {
+          const junk = { i, s: 'x'.repeat(16), a: [i, i + 1] };
+          if ((i % 10000) === 0) keep = junk;
+        }
+        const buf = await p;
+        return { bytes: Array.from(buf), keep: keep !== null };
+      },
+      [fb],
+      {}
+    );
+    const r5p = await h.promise;
+    h.channel.close();
+    check(
+      'T5p GC pressure between invoke and settle in a conduit body -- ' +
+        'resolver survives, delivery exact',
+      r5p && Array.isArray(r5p.bytes) &&
+        r5p.bytes.join(',') === expectedB.join(',') &&
+        r5p.keep === true,
+      JSON.stringify(r5p)
+    );
+  }
 
   fs.rmSync(dir, { recursive: true, force: true });
 

@@ -297,6 +297,17 @@ struct GreenCallData {
   // parks (instead of starving) while its settle is in flight -- the same
   // role pending_emb plays for the legacy bridge.
   std::atomic<int> pending_bridges{0};
+  // Batch 4 P2 (persist topology only): bridge ids THIS body issued whose
+  // worker-table entry has not delivered/dropped yet. The persistent pass
+  // drops the worker-table entries for these ids AT SETTLE CAPTURE: a body
+  // that settled can never observe a bridge result (its private microtask
+  // queue is destroyed in the same settle branch), so delivering a late
+  // settle to its resolver would enqueue reaction jobs onto a dead queue.
+  // Late settles then find no id and are dropped at drain (dead-slot free).
+  // Appended only by the body's own trampoline (g_green_driving_body is
+  // pinned per body iteration) and consumed only by the persistent pass --
+  // no lock, no cross-thread access.
+  std::vector<uint64_t> bridge_ids;
   // Pending conduit inbound reads (a green body's `await conn.read()`). The main
   // loop feeds payloads onto the endpoint's native in_pipe and re-arms the drive
   // set; the owning DriveResumePass resolves each finished read into this body's
@@ -1089,13 +1100,23 @@ struct GreenEmbRpcRequest {
   std::vector<std::shared_ptr<v8::BackingStore>> result_sabs;
   // Batch 4 P1 promise-bridge affinity: the calling body's wake target, filled
   // by EmbRpcRoundTrip from the worker's thread-local body context (set by the
-  // one-shot drive loop around each body iteration). Null when no body context
-  // is pinned (e.g. a persistent-drive body -- P2 lands that topology); the
-  // service side fails promise RPCs honestly in that case. Written before the
-  // queue push, read by the servicer: the queue mutex is the hand-off edge.
+  // drive loops around each body iteration -- run_partition for one-shot,
+  // PersistentDriveSetPass for persist). Null when no body context is pinned
+  // (a call outside any body); the service side fails promise RPCs honestly in
+  // that case. Batch 4 P2: both topologies pin the context -- persist bodies
+  // carry is_persist + the owning set (the persist wake path never reads
+  // gt/sched). Written before the queue push, read by the servicer: the queue
+  // mutex is the hand-off edge.
   vi::GreenThread* gt = nullptr;
   vi::GreenScheduler* sched = nullptr;
   bool is_persist = false;
+  // Batch 4 P2: the owning persistent set of a persist body's bridge (null
+  // for one-shot bodies). The trampoline stamps it onto the worker-table
+  // entry so the settle-capture and set-close drops can find that set's
+  // stranded entries; the persist settle reaction never reads it (it wakes
+  // through the process-lifetime g_persist_wake_gt -- the legacy persistent-
+  // branch idiom -- because body data may be freed at any tick).
+  GreenResumeSet* set = nullptr;
   // Batch 4 P1 promise-pending marker: set by the service side INSTEAD of a
   // result_wire when the invoked method returned a Promise. The request is
   // marked done immediately (the worker's cv.wait returns WITHOUT the settle)
@@ -1201,17 +1222,25 @@ static thread_local bool g_emb_rpc_on_main_thread = false;
 static thread_local bool g_green_no_rpc_servicer_thread = false;
 
 // Batch 4 P1: the CURRENT BODY's RPC affinity on this OS thread -- set by the
-// one-shot drive loop (run_partition) BEFORE it runs any code of a body and
-// cleared after, the same thread_local pattern as g_emb_rpc_on_main_thread /
-// g_green_no_rpc_servicer_thread above. EmbRpcRoundTrip copies it into the
-// request so the servicer can bind the promise-settle reaction to the right
-// worker wake target. Null fields when no body context is pinned (a body on
-// another topology, or no body at all) -- the service side then fails promise
-// RPCs honestly (P2 lands the persistent/conduit drain).
+// drive loops BEFORE they run any code of a body and cleared after, the same
+// thread_local pattern as g_emb_rpc_on_main_thread /
+// g_green_no_rpc_servicer_thread above (run_partition for one-shot bodies,
+// PersistentDriveSetPass for persist bodies -- Batch 4 P2). EmbRpcRoundTrip
+// copies it into the request so the servicer can bind the promise-settle
+// reaction to the right worker wake target. Null fields when no body context
+// is pinned (a call outside any body) -- the service side then fails promise
+// RPCs honestly.
 struct GreenEmbRpcBodyCtx {
   vi::GreenThread* gt = nullptr;
   vi::GreenScheduler* sched = nullptr;
   bool is_persist = false;
+  // Batch 4 P2: the owning persistent set for a persist body's bridges (null
+  // for one-shot). The trampoline stamps it onto the worker-table entry so
+  // the settle-capture / set-close drops can find that set's stranded
+  // entries. The persist settle reaction IGNORES gt/sched and wakes through
+  // the process-lifetime g_persist_wake_gt (body data may be freed at any
+  // tick; the wake descriptor never is).
+  GreenResumeSet* set = nullptr;
 };
 static thread_local GreenEmbRpcBodyCtx g_emb_rpc_body_ctx = {};
 
@@ -1329,36 +1358,45 @@ static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
 }
 
 // ============================================================================
-// Batch 4 P1: promise-result bridge (ONE-SHOT DRIVE TOPOLOGY ONLY).
+// Batch 4 P1/P2: promise-result bridge (one-shot drive + persist/conduit
+// topologies).
 //
 // A bridged method that returns an emb Promise: the service side attaches a
 // settle reaction (the fork's single idiom: Promise::Then + Function::New +
 // External, see GreenBridgeMethodCallback) to a heap EmbRpcPromiseSlot and
 // marks the request done IMMEDIATELY with the promise-pending marker -- no
 // worker cv.wait spans the settle. The reaction runs wherever the emb promise
-// settles (emb-owner threads only: the one-shot pump or main): it serializes
-// the settle value ON EMB into neutral wire bytes (GreenSerializeValue, the
-// same serializer + SAB delegate the sync RPC path uses -- no V8 handle ever
-// crosses threads for a promise result), pushes the slot onto the settled
-// queue, and Reactivates the owning body's gt (the GT one-shot reaction
-// idiom). The owning drive worker drains the queue, deserializes the wire in
-// the body's OWN green ctx (ConduitDeserializeMsg, the trampoline's existing
-// result-deserialization call), and resolves/rejects the green promise the
-// body awaits. The body's await parks via the EXISTING scheduler machinery
-// (pending_bridges + BlockGreenThread + the park predicate) -- no new park or
-// wait is added anywhere.
+// settles (emb-owner threads only: the one-shot pump, main in detached mode,
+// or the window-open drain): it serializes the settle value ON EMB into
+// neutral wire bytes (GreenSerializeValue, the same serializer + SAB delegate
+// the sync RPC path uses -- no V8 handle ever crosses threads for a promise
+// result), pushes the slot onto the settled queue, and reactivates a wake
+// target: one-shot -> the owning body's gt (the GT one-shot reaction idiom);
+// persist -> the process-lifetime g_persist_wake_gt + g_persist_wake (the GT
+// persistent reaction idiom -- NEVER body data, NEVER the mutator lock).
+// The owning drive worker drains the queue (one-shot: run_partition; persist:
+// PersistentDriveSetPass + the worker-loop reclaim sweep), deserializes the
+// wire in the body's OWN green ctx (ConduitDeserializeMsg, the trampoline's
+// existing result-deserialization call), and resolves/rejects the green
+// promise the body awaits. The body's await parks via the EXISTING scheduler
+// machinery (pending_bridges + BlockGreenThread + the park predicate) -- no
+// new park or wait is added anywhere.
 //
 // LIFETIME: the slot is allocated by the servicer and freed exactly once --
 // by the reaction itself when the one-shot drive is already gone (stale
-// discipline), by the owning worker's drain step on delivery/stale-drop, or
-// by the RunTasks-level teardown drain at drive end. A NEVER-SETTLING emb
-// promise (leaked by user code) leaks its slot for the process lifetime --
-// ACCEPTED, the same class as the legacy pending_emb v1 leak (see the
-// PersistentDriveSetPass stranded-watch comment).
+// discipline), by the owning worker's drain step on delivery/stale-drop, by
+// the RunTasks-level teardown drain at drive end (one-shot), or by the
+// persistent pass drain / worker-loop sweep on dead persist slots (settle
+// after the body's table entry was dropped at settle capture or set close --
+// a persist settle has NO stale-free path at settle time: the slot always
+// queues, and drop-at-drain by id lookup is its stale discipline). A
+// NEVER-SETTLING emb promise (leaked by user code) leaks its slot for the
+// process lifetime -- ACCEPTED, the same class as the legacy pending_emb v1
+// leak (see the PersistentDriveSetPass stranded-watch comment).
 // ============================================================================
 struct EmbRpcPromiseSlot {
   uint64_t id;                 // bridge id (g_emb_rpc_next_bridge_id)
-  bool is_persist;             // P1: always false (persist bodies throw)
+  bool is_persist;             // true for persist-body bridges (Batch 4 P2)
   vi::GreenThread* gt;         // owning body's wake descriptor (one-shot)
   vi::GreenScheduler* sched;   // the body's drive scheduler (one-shot)
   // Published by the reaction (release) right before the queue push; the
@@ -1385,10 +1423,20 @@ struct EmbRpcPromiseSlot {
 static std::mutex g_emb_rpc_settled_mtx;
 static std::deque<EmbRpcPromiseSlot*> g_emb_rpc_settled_queue;
 static std::atomic<size_t> g_emb_rpc_settled_len{0};
+// Batch 4 P2: outstanding PERSIST-body bridge table entries -- the lock-free
+// proxy for "any body in a live set has an undelivered bridge" that the
+// persistent worker's park predicate needs (the predicate runs under
+// react_mutex_ and may touch ONLY atomics; the per-body pending_bridges
+// counters live behind the set/parked vectors, which the predicate must not
+// take). Incremented by the trampoline when it registers a persist bridge;
+// decremented EXACTLY ONCE per table entry's terminal event -- delivery at
+// the pass drain, the settle-capture drop, or the set-close drop. A
+// queue-side free of a dead slot never touches it.
+static std::atomic<int> g_emb_rpc_persist_bridges{0};
 
 // Common settle hand-off: publish the slot's outcome, then either free it
 // (the one-shot drive is already gone -- no worker will ever drain) or enqueue
-// it and Reactivate the owning body. Runs on an emb-owner thread; takes NO
+// it and Reactivate a wake target. Runs on an emb-owner thread; takes NO
 // mutator lock and touches NO green V8 handle (wire bytes only).
 static void EmbRpcPublishSettledSlot(EmbRpcPromiseSlot* slot) {
   // Read the affinity fields BEFORE the settled store: once settled is
@@ -1401,7 +1449,10 @@ static void EmbRpcPublishSettledSlot(EmbRpcPromiseSlot* slot) {
       !g_async_drive_active.load(std::memory_order_acquire)) {
     // Stale discipline (P1): the one-shot drive already ended -- the owning
     // worker's table is gone and nothing will drain the queue. Free the slot
-    // here (the reaction is the last owner) and do NOT enqueue.
+    // here (the reaction is the last owner) and do NOT enqueue. Does NOT
+    // apply to persist slots (below): there is no drive-end flag for the
+    // persistent topology -- a persist slot's stale discipline is
+    // drop-at-drain by id lookup (plan §5).
     delete slot;
     return;
   }
@@ -1410,9 +1461,24 @@ static void EmbRpcPublishSettledSlot(EmbRpcPromiseSlot* slot) {
     g_emb_rpc_settled_queue.push_back(slot);
     g_emb_rpc_settled_len.fetch_add(1, std::memory_order_release);
   }
-  // Wake the owning worker (any-thread, lock-free react_queue_; the gt is
-  // valid under the g_async_drive_active contract -- same guarantee the legacy
-  // one-shot reaction relies on). Outside the leaf lock.
+  if (slot->is_persist) {
+    // Batch 4 P2 persist wake -- mirrors the LEGACY GreenEmbPromiseReaction
+    // persistent branch: NEVER touch the slot's body-derived fields (gt/sched
+    // name the owning body, which the worker may free any tick after a settle
+    // -- and after a set close the body data is gone entirely), take NO
+    // mutator lock, and wake through the process-lifetime wake descriptor +
+    // the lock-free flag instead. The null checks cover the process-teardown
+    // window (the scheduler + wake descriptor are deleted at AtExit AFTER the
+    // worker joins; a settle firing after that leaves the slot queued for a
+    // process that is exiting -- the accepted never-settling-promise class).
+    g_persist_wake.store(true, std::memory_order_release);
+    if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
+      g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+    return;
+  }
+  // Wake the owning worker (one-shot; any-thread, lock-free react_queue_; the
+  // gt is valid under the g_async_drive_active contract -- same guarantee the
+  // legacy one-shot reaction relies on). Outside the leaf lock.
   if (sched != nullptr && gt != nullptr) sched->ReactivateGreenThread(gt);
 }
 
@@ -1485,11 +1551,17 @@ static void FnEmbRpcPromiseReject(const FunctionCallbackInfo<Value>& args) {
 // body's green ctx) the trampoline handed the body. OWNED BY THE OWNING WORKER
 // THREAD ONLY (the green-heap Persistents root the resolver against GC; only
 // that worker touches the map). Entries are freed on delivery or dropped at
-// one-shot drive end (run_partition teardown); a late settle that finds no id
-// is dropped at drain.
+// one-shot drive end (run_partition teardown) / persist body settle capture /
+// persist set close; a late settle that finds no id is dropped at drain.
 struct GreenEmbRpcBridgeEntry {
   Persistent<Promise::Resolver> resolver_p;
   Persistent<Context> ctx_p;  // the body's green ctx (resolve + deserialize)
+  v8::Isolate* iso = nullptr;  // the body's green isolate (ctx_p's isolate)
+  // Batch 4 P2: the owning persistent set (null for one-shot bodies). A set
+  // close drops the entries whose owner_set matches it -- belt-and-suspenders:
+  // the settle-capture drop already removed every entry of a settled body,
+  // and every body of a set settles before the set closes.
+  GreenResumeSet* owner_set = nullptr;
 };
 
 static std::unordered_map<uint64_t,
@@ -1498,6 +1570,31 @@ EmbRpcBridgeTable() {
   static thread_local std::unordered_map<
       uint64_t, std::unique_ptr<GreenEmbRpcBridgeEntry>> table;
   return table;
+}
+
+// Batch 4 P2: reclaim DEAD persist bridge slots -- settled slots whose table
+// entry is gone (the settle-capture drop or the set-close drop already removed
+// it; the resolver will never be delivered). Runs on the persistent worker
+// only (the table is worker-local): an in-place sweep of the settled queue
+// under the leaf lock, so a stranded slot can never outlive the last set (no
+// leak per settle). Live entries (table hit -- a pass owns their delivery)
+// and one-shot slots (any !is_persist slot: its owning one-shot worker
+// delivers it) are LEFT for their owners. Deleting a slot under the leaf lock
+// follows the RunTasks teardown-drain precedent (plain delete, no V8 work).
+static void EmbRpcReclaimDeadPersistSlots() {
+  std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
+  auto& table = EmbRpcBridgeTable();
+  for (auto it = g_emb_rpc_settled_queue.begin();
+       it != g_emb_rpc_settled_queue.end();) {
+    EmbRpcPromiseSlot* slot = *it;
+    if (slot->is_persist && table.find(slot->id) == table.end()) {
+      it = g_emb_rpc_settled_queue.erase(it);
+      g_emb_rpc_settled_len.fetch_sub(1, std::memory_order_release);
+      delete slot;
+    } else {
+      ++it;
+    }
+  }
 }
 
 // Describe one export value as a wire descriptor:
@@ -1696,28 +1793,34 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
                                    : ": " + call_err);
     return;
   }
-  // Batch 4 P1: promise-result bridge (one-shot drive topology). The reaction
-  // is attached on emb AT SERVICE TIME (the fork's single idiom) and the
-  // request is marked done IMMEDIATELY with the promise-pending marker +
-  // bridge id -- the worker's cv.wait returns WITHOUT the settle; the green
-  // promise it awaits is resolved later from the settled queue. The sync wire
-  // path below stays byte-identical (promise results never reach it).
+  // Batch 4 P1/P2: promise-result bridge (one-shot AND persist/conduit drive
+  // topologies). The reaction is attached on emb AT SERVICE TIME (the fork's
+  // single idiom) and the request is marked done IMMEDIATELY with the
+  // promise-pending marker + bridge id -- the worker's cv.wait returns
+  // WITHOUT the settle; the green promise it awaits is resolved later from the
+  // settled queue. The sync wire path below stays byte-identical (promise
+  // results never reach it).
   if (result->IsPromise()) {
-    // Affinity gate: P1 bridges ONLY one-shot-drive bodies. A persistent body
-    // (or any call with no pinned body context) gets the honest P2 error --
+    // Affinity gate (Batch 4 P2): the bridge needs the calling body's pinned
+    // context -- one-shot needs gt+sched (the owning worker's wake target,
+    // valid under the g_async_drive_active contract); persist needs the set
+    // back-reference (its reaction wakes through the process-lifetime
+    // g_persist_wake_gt and never touches body data). NO context at all -- or
+    // a persist body whose set pin is missing -- gets the honest error,
     // thrown via the service-side error path (req->ok=false -> the trampoline
     // throws on green; NEVER GetReturnValue().Set(Exception::...) here --
     // that returns instead of throwing, the Batch 3 lesson).
-    if (req->is_persist || req->gt == nullptr || req->sched == nullptr) {
+    if (req->gt == nullptr || req->sched == nullptr ||
+        (req->is_persist && req->set == nullptr)) {
       req->ok = false;
-      req->error = "green promise RPC (P1): promise bridging for persist "
-                   "bodies lands in P2";
+      req->error = "green promise RPC: promise bridging requires a pinned "
+                   "drive body context";
       return;
     }
     auto* slot = new EmbRpcPromiseSlot();
     slot->id =
         g_emb_rpc_next_bridge_id.fetch_add(1, std::memory_order_relaxed);
-    slot->is_persist = false;
+    slot->is_persist = req->is_persist;
     slot->gt = req->gt;
     slot->sched = req->sched;
     slot->settled.store(false, std::memory_order_relaxed);
@@ -1822,14 +1925,16 @@ static void GreenEmbRpcDetachedCb(uv_async_t* handle) {
 // if a notify races the park); detached mode additionally uv_async_sends the
 // main-loop service handle.
 static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
-  // Batch 4 P1: capture the calling body's RPC affinity from THIS worker's
-  // thread-local body context (set by the one-shot drive loop around each body
-  // iteration). Null when no body context is pinned -- the service side then
-  // fails promise RPCs honestly (P2). Written before the queue push; the queue
-  // mutex is the hand-off edge to the servicer.
+  // Batch 4 P1/P2: capture the calling body's RPC affinity from THIS worker's
+  // thread-local body context (pinned around each body iteration by the drive
+  // loops -- run_partition one-shot, PersistentDriveSetPass persist). Null
+  // when no body context is pinned -- the service side then fails promise RPCs
+  // honestly. Written before the queue push; the queue mutex is the hand-off
+  // edge to the servicer.
   req->gt = g_emb_rpc_body_ctx.gt;
   req->sched = g_emb_rpc_body_ctx.sched;
   req->is_persist = g_emb_rpc_body_ctx.is_persist;
+  req->set = g_emb_rpc_body_ctx.set;
   {
     std::lock_guard<std::mutex> lk(g_emb_rpc_queue_mtx);
     g_emb_rpc_queue.push_back(req);
@@ -2061,6 +2166,10 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   // settle.
   if (req->promise_pending) {
     const uint64_t bridge_id = req->bridge_id;
+    // Batch 4 P2: the owning persistent set (null for one-shot bodies) --
+    // stamped onto the table entry so the settle-capture / set-close drops
+    // can find this entry when the body or its set goes away.
+    GreenResumeSet* owner_set = req->set;
     delete req;
     v8::Local<v8::Promise::Resolver> gp_res;
     if (!v8::Promise::Resolver::New(gctx).ToLocal(&gp_res)) {
@@ -2074,6 +2183,8 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
     auto entry = std::make_unique<GreenEmbRpcBridgeEntry>();
     entry->resolver_p.Reset(green, gp_res);
     entry->ctx_p.Reset(green, gctx);
+    entry->iso = green;
+    entry->owner_set = owner_set;
     EmbRpcBridgeTable().emplace(bridge_id, std::move(entry));
     // Track the outstanding bridge on the driving body so the drive loop
     // blocks + parks it (instead of starving it on the idle counter) while its
@@ -2083,6 +2194,17 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
     if (g_green_driving_body != nullptr)
       g_green_driving_body->pending_bridges.fetch_add(
           1, std::memory_order_release);
+    if (owner_set != nullptr) {
+      // Batch 4 P2 persist bridge: count it for the worker's lock-free park
+      // predicate, and record the id on the body so the pass drops the entry
+      // AT SETTLE CAPTURE -- a post-settle delivery would enqueue reaction
+      // jobs onto the body's destroyed microtask queue, so the entry must be
+      // gone before the body settles (a fire-and-forget bridge then becomes a
+      // dead-id drop at drain: no leak, no UAF).
+      g_emb_rpc_persist_bridges.fetch_add(1, std::memory_order_release);
+      if (g_green_driving_body != nullptr)
+        g_green_driving_body->bridge_ids.push_back(bridge_id);
+    }
     args.GetReturnValue().Set(gp);
     return;
   }
@@ -3924,8 +4046,10 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         // any bridged call the body issues (inline resume, the bridge drain
         // below, or the checkpoint) carries the right worker/gt wake target.
         // Restored next to g_green_driving_body after PerformCheckpoint.
+        // Batch 4 P2: one-shot bodies carry no set back-reference (null).
         const GreenEmbRpcBodyCtx prior_body_ctx = g_emb_rpc_body_ctx;
-        g_emb_rpc_body_ctx = GreenEmbRpcBodyCtx{d->gt, d->drive_sched, false};
+        g_emb_rpc_body_ctx =
+            GreenEmbRpcBodyCtx{d->gt, d->drive_sched, false, nullptr};
 
         // Drain FINISHED gtReads OUT of pending_reads BEFORE resolving them.
         // Resolving a finished read may inline-resume the body, which then pushes
@@ -4057,6 +4181,17 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
             }
           }
           for (EmbRpcPromiseSlot* slot : local) {
+            // Batch 4 P2: a persist slot is delivered ONLY by the persistent
+            // worker (its worker-local table owns every persist bridge id).
+            // A one-shot worker that woke on a queued settle requeues it for
+            // that worker -- the P1 requeue rule generalized; the non-persist
+            // path below is byte-identical to P1.
+            if (slot->is_persist) {
+              std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
+              g_emb_rpc_settled_queue.push_front(slot);
+              g_emb_rpc_settled_len.fetch_add(1, std::memory_order_release);
+              continue;
+            }
             auto& table = EmbRpcBridgeTable();
             auto it = table.find(slot->id);
             if (it == table.end()) {
@@ -5150,21 +5285,34 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     DriveGreenAsyncBodiesParallel(green_isolate_ret, isolate, datas,
                                   g_worker_isolate_count > 0);
     g_async_drive_active.store(false, std::memory_order_release);
-    // Batch 4 P1 bridge teardown (drive end): every drive worker has joined,
-    // so no resolver table is live and bridge ids are dead -- free every
-    // remaining settled slot. A settle that raced the drive end queued itself
-    // just before the flag flip (the pump was joined inside
-    // DriveGreenAsyncBodiesParallel before this point, and main is the only
-    // emb-owner thread here, so no reaction can push concurrently); a settle
-    // arriving from here on takes the reaction's stale path and frees its own
-    // slot (g_async_drive_active is false). Never-settling emb promises leak
-    // their slots for the process lifetime -- ACCEPTED (legacy pending_emb v1
-    // leak class). The leaf lock is held only across plain deletes.
+    // Batch 4 P1/P2 bridge teardown (drive end): every one-shot drive worker
+    // has joined, so the one-shot resolver tables are gone and one-shot bridge
+    // ids are dead -- free every remaining settled ONE-SHOT slot. A settle that
+    // raced the drive end queued itself just before the flag flip (the pump was
+    // joined inside DriveGreenAsyncBodiesParallel before this point); one-shot
+    // reactions arriving from here on take the reaction's stale path and free
+    // their own slot (g_async_drive_active is false). P2: PERSIST slots STAY --
+    // a live conduit body can still observe its bridge's settle, and from here
+    // the persistent worker owns them (its pass drain delivers live ids; the
+    // worker-loop reclaim sweep frees dead ones; a persist settle has no
+    // stale-free path -- drop-at-drain by id lookup is its stale discipline).
+    // Deleting a persist slot here would lose a conduit body's settle and hang
+    // its await (the set could then never close). Never-settling emb promises
+    // leak their slots for the process lifetime -- ACCEPTED (legacy pending_emb
+    // v1 leak class). The leaf lock is held only across plain deletes.
     {
       std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
-      for (EmbRpcPromiseSlot* slot : g_emb_rpc_settled_queue) delete slot;
-      g_emb_rpc_settled_queue.clear();
-      g_emb_rpc_settled_len.store(0, std::memory_order_release);
+      auto it = g_emb_rpc_settled_queue.begin();
+      while (it != g_emb_rpc_settled_queue.end()) {
+        if ((*it)->is_persist) {
+          ++it;
+          continue;
+        }
+        delete *it;
+        it = g_emb_rpc_settled_queue.erase(it);
+      }
+      g_emb_rpc_settled_len.store(
+          g_emb_rpc_settled_queue.size(), std::memory_order_release);
     }
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
   }
@@ -5671,6 +5819,18 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       v8::TryCatch tc(iso);
       GreenCallData* const prior = g_green_driving_body;
       g_green_driving_body = d;
+      // Batch 4 P2: pin THIS body's RPC affinity for the whole iteration so
+      // any bridged call the body issues (the checkpoint resume below, or the
+      // bridge drain) carries the right identity. Coherent scheme -- mirrors
+      // the LEGACY persistent reaction branch: gt/sched are pinned for
+      // completeness, but the persist settle reaction IGNORES them and wakes
+      // through the process-lifetime g_persist_wake_gt (body data may be
+      // freed any tick after a settle; the wake descriptor never is). The set
+      // back-reference rides along for the trampoline's table-entry stamp.
+      // Restored after the checkpoint, next to g_green_driving_body.
+      const GreenEmbRpcBodyCtx prior_body_ctx = g_emb_rpc_body_ctx;
+      g_emb_rpc_body_ctx =
+          GreenEmbRpcBodyCtx{d->gt, d->drive_sched, true, rs};
 
       std::vector<GreenIoWork*> finished;
       std::vector<std::unique_ptr<GreenIoWork>> still_reads;
@@ -5759,6 +5919,114 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
           }
           rd.w->green_resolver_p.Reset();
           delete rd.w;
+        }
+      }
+
+      // Batch 4 P2: drain the settled promise-bridge queue (the persist mirror
+      // of the one-shot drain step). CHOSEN DRAIN POINT (§3.6/§3.7): the
+      // pass's fixed order is finished reads -> inbound -> BRIDGES -> in_msgs
+      // -> outbound -> PerformCheckpoint, so a settle resolution and a feed
+      // delivery that both landed while the body was parked are BOTH resolved
+      // before this body's checkpoint resumes it -- deterministic per-pass
+      // semantics, NOT cross-queue arrival-order interleaving. Pop under the
+      // LEAF lock into a local vector, all V8 work outside it (msgs_mtx
+      // discipline; this pass already holds the mutator lock and settled_mtx
+      // stays a leaf -- it never takes the mutator lock or any other lock --
+      // so the mutator->settled order stays acyclic). Delivery is worker-local:
+      // this ONE worker drives every persist body, so every live persist
+      // bridge id is in THIS worker's table; a one-shot slot (!is_persist) is
+      // requeued for its owner (P1's rule), and a dead persist slot -- whose
+      // entry the settle-capture or set-close drop already removed -- is freed
+      // here (the global persist-bridge counter moved at the entry's terminal
+      // event, not here). The await continuation runs at the checkpoint below
+      // (existing scheduler machinery -- no new park/wait).
+      {
+        std::vector<EmbRpcPromiseSlot*> local;
+        {
+          std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
+          while (!g_emb_rpc_settled_queue.empty()) {
+            local.push_back(g_emb_rpc_settled_queue.front());
+            g_emb_rpc_settled_queue.pop_front();
+            g_emb_rpc_settled_len.fetch_sub(1, std::memory_order_release);
+          }
+        }
+        for (EmbRpcPromiseSlot* slot : local) {
+          auto& table = EmbRpcBridgeTable();
+          auto it = table.find(slot->id);
+          if (it == table.end()) {
+            if (!slot->is_persist) {
+              // One-shot slot: requeue at the front for its owner.
+              std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
+              g_emb_rpc_settled_queue.push_front(slot);
+              g_emb_rpc_settled_len.fetch_add(1, std::memory_order_release);
+              continue;
+            }
+            // Dead persist slot (entry dropped at settle capture / set
+            // close): free it. No counter move -- the entry's terminal event
+            // already decremented g_emb_rpc_persist_bridges.
+            delete slot;
+            continue;
+          }
+          std::unique_ptr<GreenEmbRpcBridgeEntry> entry =
+              std::move(it->second);
+          table.erase(it);
+          // Deliver in the body's OWN green ctx (the P1 delivery code): the
+          // entry's isolate -- normally the pass's own (shared-heap
+          // configuration); the conditional extra scope covers the
+          // per-worker-isolate configuration where the bridged body lives on
+          // a different green isolate than the body being iterated. (The V8
+          // scope objects are stack-only -- private operator new -- so the
+          // two branches are explicit rather than heap-managed.)
+          v8::Isolate* eiso = entry->iso;
+          auto deliver = [&](v8::Isolate* eiso) {
+            v8::Local<v8::Context> rctx =
+                v8::Local<v8::Context>::New(eiso, entry->ctx_p);
+            v8::Local<v8::Promise::Resolver> res =
+                v8::Local<v8::Promise::Resolver>::New(eiso, entry->resolver_p);
+            v8::Context::Scope cs(rctx);
+            if (slot->ok) {
+              GreenQueuedMessage qm;
+              qm.data.assign(slot->wire.begin(), slot->wire.end());
+              qm.shared_array_buffers = std::move(slot->sabs);
+              v8::Local<v8::Value> out;
+              if (ConduitDeserializeMsg(eiso, rctx, qm, &out)) {
+                res->Resolve(rctx, out);
+              } else {
+                res->Reject(
+                    rctx,
+                    v8::Exception::Error(v8::String::NewFromUtf8(
+                        eiso,
+                        "green promise RPC: result deserialization failed",
+                        v8::NewStringType::kNormal).ToLocalChecked()));
+              }
+            } else {
+              // Faithful-Error convention of the RPC surface: a plain Error
+              // carrying the honest message (the trampoline's error idiom).
+              const std::string msg = slot->error.empty()
+                                          ? "green promise RPC: embedding "
+                                            "promise rejected"
+                                          : slot->error;
+              res->Reject(
+                  rctx,
+                  v8::Exception::Error(v8::String::NewFromUtf8(
+                      eiso, msg.c_str(), v8::NewStringType::kNormal)
+                                           .ToLocalChecked()));
+            }
+          };
+          if (eiso != iso) {
+            v8::Isolate::Scope extra_iso(eiso);
+            v8::HandleScope extra_hs(eiso);
+            deliver(eiso);
+          } else {
+            deliver(eiso);
+          }
+          entry->resolver_p.Reset();
+          entry->ctx_p.Reset();
+          // The entry's terminal event: drop it from the lock-free predicate
+          // counter (exactly-once: delivery OR settle-capture/set-close drop).
+          g_emb_rpc_persist_bridges.fetch_sub(1, std::memory_order_release);
+          delete slot;
+          progressed = true;
         }
       }
 
@@ -5853,6 +6121,7 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
 
       d->body_mq_p->PerformCheckpoint(iso);
       g_green_driving_body = prior;
+      g_emb_rpc_body_ctx = prior_body_ctx;
 
       if (!d->async_settled && !d->async_promise_p.IsEmpty()) {
         Local<Promise> p = Local<Promise>::New(iso, d->async_promise_p);
@@ -5909,6 +6178,31 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         d->args_p.clear();
         d->context_p.Reset();
         d->body_mq_p.reset();
+        // Batch 4 P2: drop this body's undelivered bridge entries alongside
+        // the green-side release above. A body that settled can never observe
+        // a bridge result: its private microtask queue (body_mq_p, just
+        // reset) is going away, so delivering a late settle to its resolver
+        // would enqueue reaction jobs onto a dead queue. Resetting the entry
+        // Persistents here (inside this body's isolate/handle scope, still
+        // live, on the worker-owned green heap) makes every later settle a
+        // dead-id drop (the pass drain / worker-loop sweep free the slot).
+        // Each drop is the entry's terminal event -> decrement the predicate
+        // counter exactly once (delivery already erased + decremented
+        // delivered entries, so they are simply absent here).
+        if (!d->bridge_ids.empty()) {
+          auto& table = EmbRpcBridgeTable();
+          for (uint64_t bid : d->bridge_ids) {
+            auto it = table.find(bid);
+            if (it != table.end()) {
+              it->second->resolver_p.Reset();
+              it->second->ctx_p.Reset();
+              table.erase(it);
+              g_emb_rpc_persist_bridges.fetch_sub(
+                  1, std::memory_order_release);
+            }
+          }
+          d->bridge_ids.clear();
+        }
         // Bridged emb-Promise reactions (pending_emb): v1 LEAKS them by design
         // (the same re.release() convention PersistFreeBody used). Draining one
         // would require the worker to enter the emb isolate (CopyValueAcross
@@ -6005,6 +6299,29 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       for (auto it = g_persist_sets_worker.begin();
            it != g_persist_sets_worker.end(); ++it)
         if (*it == rs) { g_persist_sets_worker.erase(it); break; }
+    }
+    // Batch 4 P2 set-close bridge drop (option (a), belt-and-suspenders):
+    // the settle-capture drop already removed EVERY entry of a settled body,
+    // and every body of this set settled before set-done -- so this sweep is
+    // normally a no-op. It guarantees the invariant that no table entry
+    // outlives its set on this worker: a late settle then finds no id and is
+    // dropped at drain (the pass drain / worker-loop sweep free the slot --
+    // no leak per settle, no UAF, no hang). Resetting the Persistents needs
+    // no isolate scope here, matching the handed-accounting `delete d`
+    // disposal just above (worker-owned green heap; the pass's
+    // AlwaysAllocate window is still held).
+    {
+      auto& table = EmbRpcBridgeTable();
+      for (auto it = table.begin(); it != table.end();) {
+        if (it->second->owner_set == rs) {
+          it->second->resolver_p.Reset();
+          it->second->ctx_p.Reset();
+          it = table.erase(it);
+          g_emb_rpc_persist_bridges.fetch_sub(1, std::memory_order_release);
+        } else {
+          ++it;
+        }
+      }
     }
     rs->all_done.store(true, std::memory_order_release);
     uv_async_send(&rs->settle);
@@ -6116,6 +6433,11 @@ static void PersistentDriveWorkerMain() {
     bool progressed = false;
     for (GreenResumeSet* rs : sets)
       if (PersistentDriveSetPass(rs)) progressed = true;
+    // Batch 4 P2: reclaim dead persist bridge slots (a settle that landed
+    // after its body's table entry was dropped -- settle capture or set
+    // close). Runs even when no set is live, so a stranded slot can never
+    // outlive the last set (no leak per settle).
+    EmbRpcReclaimDeadPersistSlots();
     // A wake that arrived during the passes (flag set after the consume) keeps
     // the worker looping without parking.
     if (progressed || g_persist_wake.load(std::memory_order_acquire)) continue;
@@ -6123,7 +6445,24 @@ static void PersistentDriveWorkerMain() {
     if (g_persistent_drive_scheduler != nullptr)
       g_persistent_drive_scheduler->WaitForReactivationWithPred([] {
         return g_persist_wake.load(std::memory_order_acquire) ||
-               g_persistent_worker_stop.load(std::memory_order_acquire);
+               g_persistent_worker_stop.load(std::memory_order_acquire) ||
+               // Batch 4 P2: a settled persist bridge slot may be queued for
+               // a body of a live set (the persist mirror of the P1 one-shot
+               // predicate extension). The predicate runs under react_mutex_
+               // and may touch ONLY atomics, so "any body in a live set has
+               // an undelivered bridge" is the process-global
+               // g_emb_rpc_persist_bridges count (the per-body counters live
+               // behind the set/parked vectors, which the predicate must not
+               // take). g_persist_wake stays coherent: every persist wake
+               // source stores it true BEFORE Reactivating the wake
+               // descriptor, and the worker clears it at the top of each
+               // iteration; the reaction's direct wake is the primary signal,
+               // this clause is the steal-proof backstop (a settle that raced
+               // the park can never strand: the queued slot keeps both
+               // counters up until the pass drain delivers or frees it).
+               (g_emb_rpc_settled_len.load(std::memory_order_acquire) > 0 &&
+                g_emb_rpc_persist_bridges.load(std::memory_order_acquire) >
+                    0);
       });
   }
   g_persistent_drive_active.store(false, std::memory_order_release);

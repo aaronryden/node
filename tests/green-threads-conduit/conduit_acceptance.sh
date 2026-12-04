@@ -98,6 +98,13 @@ run_one "worker:drive-off-main" "$SUITE_DIR/gt_conduit_worker_drive.js" "GT_COND
 # need no hatch -- they bypass source detection); the suite itself stays
 # hatch-free (each harness process gets its own env).
 run_one "conduit-require:detached-rpc" "$SUITE_DIR/gt_conduit_require.js" "GT_CONDUIT_REQUIRE_OK"
+# Batch 4: green promise-result bridge -- one-shot drive shapes (P1: T1/T2/T3/
+# T4/T5/T6/T7) AND persist/conduit shapes (P2: T3 bridge+feed interleave with
+# the §3.7 per-pass drain order, T3b mid-flight channel close, T4p
+# Promise.all, T5p GC pressure). The harness sets GT_FORCE_GREEN_REQUIRE
+# itself (like the rpc gate above), so no suite-level hatch export is needed
+# and no skip guard applies -- suite grows to 14 harnesses.
+run_one "promise:green-bridge" "$SUITE_DIR/gt_green_promise_bridge.js" "GT_GREEN_PROMISE_BRIDGE_OK"
 
 echo
 echo "--- per-harness results ---"
