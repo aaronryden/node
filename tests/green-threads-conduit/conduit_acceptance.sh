@@ -74,6 +74,13 @@ run_one "phase4a:bidirectional" "$SUITE_DIR/ph4_bidir.js"          "PH4_BIDIR_OK
 run_one "phase4b:lifecycle"     "$SUITE_DIR/ph4_lifecycle.js"      "PH4_LIFECYCLE_OK"
 run_one "phase4c:conduit-relay-backpressure" "$SUITE_DIR/ph4_conduit_backpressure.js" "PH4_CONDUIT_BP_OK"
 run_one "proxy:4-embodies-parallel-backpressure" "$SUITE_DIR/gt_parallel_proxy.js" "GT_PARALLEL_PROXY_OK"
+run_one "cyclic:cyclic-arg-snapshot" "$SUITE_DIR/gt_cyclic_arg.js" "GT_CYCLIC_ARG_OK"
+# RPC bridge gate: runs ONLY with the lever-1 opt-in hatch; self-skips (exit 0,
+# SKIPPED token) in shipping configuration. Do NOT export GT_FORCE_GREEN_REQUIRE
+# for the suite: the proxy harness's bodies pass a live emb `res` that green
+# v1 cannot cross (value-copy RPC) and would hit its watchdog -- that combo is
+# an unsupported debug configuration, not an acceptance one.
+run_one "rpc:green-require-bridge" "$SUITE_DIR/gt_green_require_bridge.js" "GT_GREEN_REQUIRE_BRIDGE_(OK|SKIPPED)"
 
 echo
 echo "--- per-harness results ---"

@@ -1215,6 +1215,50 @@ bool ConduitDeserializeMsg(v8::Isolate* iso, v8::Local<v8::Context> ctx,
   return deserializer.ReadValue(ctx).ToLocal(out);
 }
 
+// Serialize `value` into the neutral Phase A/B wire format (declared in the
+// header; used by the green require RPC bridge in green_threads.cc). Mirrors
+// the FnConduitPostMessage serializer core minus the transfer list (copy
+// semantics -- the RPC bridge has no transfer channel in v1). Unlike
+// FnConduitPostMessage (which lets a DataCloneError surface to the JS caller
+// as-is), this helper CAPTURES the failure into *err and leaves the isolate
+// clean: the scoped TryCatch's destructor runs Reset() ->
+// clear_internal_exception() (deps/v8/src/api/api.cc), so the pump-side
+// enumerator can continue with the next export after one fails to clone.
+bool GreenSerializeValue(v8::Isolate* iso, v8::Local<v8::Context> ctx,
+                         v8::Local<v8::Value> value, GreenQueuedMessage* qm,
+                         std::string* err) {
+  // Phase C parity: an SAB anywhere in the graph has its BackingStore extracted
+  // out of band (shared, never detached) and is recreated on the reading side.
+  std::vector<std::shared_ptr<v8::BackingStore>> sab_stores;
+  GreenSABSerializerDelegate sab_delegate(&sab_stores);
+  v8::ValueSerializer serializer(iso, &sab_delegate);
+  {
+    // Same GC-free always-allocate window FnConduitPostMessage uses: on the
+    // green 8t CoW heap an in-flight collection mid-serialize would relocate
+    // the values being walked.
+    GreenAlwaysAllocateScope gc_guard(iso);
+    v8::TryCatch tc(iso);
+    serializer.WriteHeader();
+    if (serializer.WriteValue(ctx, value).IsNothing()) {
+      if (tc.HasCaught()) {
+        v8::String::Utf8Value m(iso, tc.Exception());
+        if (err != nullptr) err->assign(*m, m.length());
+      } else if (err != nullptr) {
+        err->assign("ValueSerializer::WriteValue failed");
+      }
+      return false;
+    }
+  }
+  std::pair<uint8_t*, size_t> out = serializer.Release();
+  qm->data.assign(out.first, out.first + out.second);
+  // Release() hands over the wire buffer grown with base::Realloc -- base::Free
+  // is plain free() on every platform Node builds for, so std::free is the
+  // matched deallocation (same as FnConduitPostMessage).
+  std::free(out.first);
+  qm->shared_array_buffers = std::move(sab_stores);
+  return true;
+}
+
 // Pull the next main-posted message for `id` off pending_in_msgs. Returns true
 // when a recv is ready: *out carries the neutral wire bytes, or *reject marks a
 // terminal state (a hard abort -- *abort_msg carries the reason -- or a closed

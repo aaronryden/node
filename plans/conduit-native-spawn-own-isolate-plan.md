@@ -26,21 +26,92 @@ shared-heap path as gated phases:
 | Phase C | `4e586a79049` | SharedArrayBuffer in the channel: `GreenSABSerializerDelegate` / `GreenSABDeserializerDelegate` extract/recreate backing stores out-of-band (`GreenQueuedMessage::shared_array_buffers`); both isolates reference the SAME shared memory; source SAB never detached (unlike ArrayBuffer). | `gt_shared_array_buffer.js` |
 | gates | `25142cfe379`, `a46887af953` | conduit spawn gate + inbound-read example committed; 4-body parallel HTTP proxy e2e (668/668 lines in order, start-delta 1ms <150ms, writeFalse=8 handled via 'drain'). | `GT_PARALLEL_PROXY_OK` failures=0; `conduit_acceptance.sh` ALL_GREEN 7/7 |
 
-**Requirement #3 is only partially met.** Require-ing bodies still route to the
-embedding realm (`BodyNeedsEmbeddingRealm` gate, `src/green_threads.cc:4174-4190`)
-and settle through Node's loop — they are **not persisted** and lose cooperative
-suspend/resume (`green_threads.cc:4178`). The Phase-2 spike (drive-loop
-persistent read at `:2550`) proved insufficient: forcing a require-ing body
-green crashes at `GreenBridgeRequire` (`:872`), which reads the embedding
-persistent `g_green_emb_ctx_p` off the green worker during body prime — before
-the drive loop is reached. The COW hazard is the **emb-persistent read**, not
-the green-context read. Spike was cleanly reverted.
+**Requirement #3 — lever 1 SHIPPED: green-require RPC bridge (opt-in hatch).**
+Investigation established the true root cause of the force-green crash: the drive
+worker entered the emb isolate (`GreenBridgeRequire` → `loader->Call`) and ran emb
+JS **on the worker thread** while the PUMP thread concurrently owned emb via
+`uv_run(emloop)` under `Isolate::Scope` — two threads in one isolate sharing emb's
+single `thread_local_top_` (per-worker routing applies only under
+`is_green_thread_mode()`; emb is `is_green=0`) → corrupted state →
+`GetRootForNonJSReceiver` FATAL. V8 isolates are strictly single-threaded, so the
+only sound design is **RPC-to-pump**: the green worker never enters emb.
+require()/method calls enqueue a request, a `uv_async` wakes the pump, the pump
+(the legitimate emb owner) services the queue under its own scope, and results
+cross as neutral wire bytes. Green proxies hold ONLY plain data (method_id in
+`External::Data`) — no emb persistent lives on the green heap, eliminating the
+`GreenBridgeMethod.method_p` GC-FATAL class.
 
-**Remaining levers for requirement #3** (pick before next phase):
-1. Remove/indirect the emb-persistent read at `GreenBridgeRequire:872` so the
-   bridge no longer touches embedding persisted across the green boundary.
-2. Per-worker execution-state isolation (own `ExecutionState` per green worker,
-   decoupling the emb persistent from the green trace path).
+Shipped (this commit):
+- RPC machinery in `src/green_threads.cc`: `GreenEmbRpcRequest`, queue, service
+  flag, two unref'd `uv_async` handles (emb loop + GreenIOLoop), pump-thread-only
+  method registry + module cache, `EmbRpcDescribe` descriptor wire format
+  (fn/value/object/unsupported, depth cap 3), `GreenEmbRpcCallTrampoline`,
+  `GreenBridgeRequireRpc`.
+- Error capture at the **JS level** (envelope helpers `g_emb_rpc_invoke_fn` /
+  `g_emb_rpc_require_fn`, compiled into the emb ctx on the pump thread): C++
+  `v8::TryCatch` misreports `HasCaught()` in the pump's alternating-emb-ownership
+  context (`TopExceptionHandlerType` compares thread-local handler addresses), so
+  thrown ENOENT/MODULE_NOT_FOUND lost their messages; the `{ok,v}`/`{ok:false,e}`
+  envelope is robust.
+- `GreenSerializeValue` (`src/green_conduit_endpoint.cc`): the Phase-A serializer
+  core minus transfer lists (v1 copy semantics).
+- Opt-in hatch `GT_FORCE_GREEN_REQUIRE` in `BodyNeedsEmbeddingRealm`: forces
+  require-ing bodies green, where the RPC bridge services them. Default routing
+  (emb realm) unchanged until promise-result bridging lands.
+- Legacy direct-entry bridge kept as `GreenBridgeRequireLegacy` — a TRANSITIONAL
+  FALLBACK for pump-less paths (sync pool, conduit `__drive_persist`); deletion is
+  a later phase.
+- Fixed: **GreenCapture cyclic-graph stack overflow** (pre-existing latent bug):
+  `by_addr` registration happened AFTER child recursion, so a cyclic spawn arg
+  (`res.req ↔ req.res`, self-referencing object/array) recursed forever →
+  `Check failed: isolate_->IsOnCentralStack()` exit 133. Nodes now register before
+  children fill: back-references copy the in-progress snapshot, cycles become
+  holes, the IR tree is acyclic (`GreenRebuild` untouched). Cyclic args are
+  **flattened, not preserved** (v1 limit).
+
+Gates (final binary):
+- `gt_green_require_bridge.js` + `GT_FORCE_GREEN_REQUIRE=1`:
+  GT_GREEN_REQUIRE_BRIDGE_OK failures=0 (10 checks: realm proof, fs round-trip +
+  ENOENT marshaling, os values, park/resume persistence, 50k-alloc GC pressure,
+  promise→v1 honest error [RPC-path proof], construct guard, missing-module error,
+  crypto buffer values). Self-skips without the hatch (acceptance token
+  `GT_GREEN_REQUIRE_BRIDGE_(OK|SKIPPED)`).
+- `gt_cyclic_arg.js`: GT_CYCLIC_ARG_OK failures=0 (self-cycle, two-node cycle,
+  array cycle, acyclic unchanged). Pre-fix this crashed exit 133.
+- `gt_p0_require_fatal.js` + hatch: RESOLVED (was FATAL exit=133 pre-bridge).
+- Shipping-config regression (no hatch): `conduit_acceptance.sh` ALL_GREEN 10/10
+  (8 prior harnesses + cyclic + rpc-skip), MSG_CHANNEL_OK, MSG_CHANNEL_BODY_OK,
+  SAB_OK, FA_TRIVIAL_OK, SPAWN_CONDUIT_OK — all failures=0.
+
+v1 limits / known gaps (later phases):
+1. Promise results → honest RPC error (no bridged await yet).
+2. Value-copy only: live emb objects (streams/`res`/sockets) do not cross
+   meaningfully; green function args throw "args not cloneable".
+   `gt_parallel_proxy.js` + hatch = unsupported combo (watchdog by design;
+   acceptance runs WITHOUT the hatch).
+3. Conduit path (`__drive_persist`, no pump): require still takes the legacy
+   fallback; a require-ing conduit body FATALs (pre-existing, reproduced on
+   committed HEAD). Needs its own service or routing.
+4. Legacy bridge's emb-persistent-on-green-heap remains a latent GC hazard on the
+   sync-pool path (empirically works; deletion = later phase).
+
+**Pre-existing bugs found while building lever 1** (reproduced on committed HEAD
+via `git stash` + rebuild — NOT introduced by the RPC bridge; tracked for later):
+- **Conduit→one-shot interference**: a conduit spawn followed by a one-shot spawn
+  in the SAME process hangs the one-shot (the conduit's persistent drive set wedges
+  the next async drive). Clean-shape repro: conduit body resolves, then a plain
+  one-shot never settles.
+- **`isConduitOptions` array trap** (`lib/green_threads.js:117-119`): no
+  `Array.isArray` guard — a trailing ARRAY arg (with `args.length >= 2`) silently
+  switches `g.spawn` to conduit mode. Multi-arg one-shot calls must end with a
+  non-plain-object tail (gt_cyclic_arg.js documents this in-gate).
+
+**Remaining levers for requirement #3** (next phases):
+1. Promise-result bridging (GreenEmbReact) — unblocks the default routing flip.
+2. Conduit-path service/routing so `__drive_persist` bodies require without the
+   legacy fallback.
+3. Delete the legacy direct-entry bridge once 1–2 land; flip default routing.
+4. Fix the conduit→one-shot interference + `isConduitOptions` guard (independent).
 
 ---
 

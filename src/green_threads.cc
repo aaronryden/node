@@ -58,6 +58,8 @@
 #include <vector>
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <memory>
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -859,11 +861,22 @@ static Local<Value> GreenEmbWrapValue(Isolate* green, Local<Context> gctx,
   return Local<Value>::New(green, *p);
 }
 
-// Green global `require(specifier)`: load a Node module on the embedding realm
-// (via the captured process.mainModule.require) and return its exports wrapped
-// as a green proxy. Marshals errors back to green so the body sees the real
-// exception.
-static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
+// Green global `require(specifier)` -- LEGACY direct-entry path. Loads a Node
+// module by ENTERING the embedding isolate from the calling (green) thread and
+// wrapping the exports with emb persistents (GreenBridgeMethod::method_p) on
+// the green heap.
+//
+// TRANSITIONAL FALLBACK ONLY: it is sound when emb access is exclusive to the
+// calling thread (sync pool bodies: no pump runs, the main thread is blocked in
+// pool.Run) but UNSOUND during an async drive -- a drive worker entering emb
+// there races the pump thread's own emb ownership (shared thread_local_top_)
+// and corrupts it (the GetRootForNonJSReceiver FATAL). The RPC bridge below
+// (GreenBridgeRequireRpc) is the sound path for async drives; this legacy body
+// survives for the sync-pool and __drive_persist/conduit paths, which have no
+// pump to service RPCs, until those get a service or routing of their own. Its
+// method_p-on-green-heap persistents remain the documented GC-FATAL hazard
+// class -- removal is a later phase.
+static void GreenBridgeRequireLegacy(const FunctionCallbackInfo<Value>& args) {
   Isolate* green = args.GetIsolate();
   HandleScope hs(green);
   Local<Context> gctx = green->GetCurrentContext();
@@ -921,6 +934,690 @@ static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
 
   args.GetReturnValue().Set(
       GreenEmbWrapValue(green, gctx, emb, emb_ctx, mod, mod));
+}
+
+// ============================================================================
+// Green require RPC bridge (lever-1).
+//
+// Problem: a drive worker running a require()-ing green body used to ENTER the
+// embedding isolate directly (GreenBridgeRequireLegacy) while the pump thread
+// concurrently owned emb under its own Isolate::Scope (uv_run of the emb loop).
+// Two threads in one isolate share emb's single thread_local_top_ -> corrupted
+// state -> the GetRootForNonJSReceiver FATAL. V8 isolates are strictly
+// single-threaded; there is no narrow fix.
+//
+// Design: the green worker NEVER enters emb. It enqueues an RPC (module name,
+// or {method_id, serialized args}) and blocks on its own completion cv; the
+// pump -- the sole legitimate emb owner during the drive, with Isolate::Scope
+// already active around both uv_run calls -- services the queue and answers
+// with neutral wire bytes (the Phase A/B structured-clone format). Green-side
+// proxies carry ONLY a method_id integer in an External: no emb persistent ever
+// lands on the green heap, so the legacy method_p GC-FATAL class is
+// structurally gone on this path.
+//
+// Wake: two unref'd uv_async handles (one on uv_default_loop, one on
+// GreenIOLoop) -- whichever loop the pump is inside wakes immediately; the
+// per-iteration defensive drain in the pump loop is the backstop (and covers a
+// failed async init). The service flag gates both enqueue (the trampoline and
+// the require dispatcher fall back to legacy outside the drive window) and
+// service (a stale async fire outside the window is a no-op -- emb is never
+// entered off-pump).
+//
+// Deadlock-freedom: a blocked worker holds g_green_mutator_lock for its whole
+// iteration, so the OTHER workers stall on the lock -- but the pump takes no
+// mutator lock, and the pump only stops after every worker joined, so a
+// blocked RPC can never be orphaned.
+//
+// v1 limits (documented; later phases): synchronous surface only -- a Promise
+// result is an honest error, not a bridged await; no transfer lists (ArrayBuffers
+// copy, SharedArrayBuffers share via the serializer delegate); `new` on a proxy
+// is an error; module descriptors are cached per name (post-load mutation of
+// module.exports is not seen); describe depth is capped with an
+// unsupported-stub fallback for graphs that cannot clone or enumerate.
+// ============================================================================
+
+struct GreenEmbRpcRequest {
+  enum Kind : uint8_t { kRequire, kCall };
+  Kind kind;
+  std::string module_name;              // kRequire
+  uint32_t method_id = 0;               // kCall
+  std::vector<uint8_t> args_wire;       // kCall: serialized argv array
+  std::vector<std::shared_ptr<v8::BackingStore>> args_sabs;
+  // Completion state: written by the pump under req->mtx, read by the blocked
+  // worker after cv.wait(done) -- the mutex gives the happens-before edge.
+  std::mutex mtx;
+  std::condition_variable cv;
+  bool done = false;
+  bool ok = false;
+  std::string error;
+  std::vector<uint8_t> result_wire;
+  std::vector<std::shared_ptr<v8::BackingStore>> result_sabs;
+};
+
+static std::deque<GreenEmbRpcRequest*> g_emb_rpc_queue;
+static std::mutex g_emb_rpc_queue_mtx;
+static std::atomic<bool> g_emb_rpc_service_active{false};
+static uv_async_t g_emb_rpc_async_em = {};
+static uv_async_t g_emb_rpc_async_g = {};
+static bool g_emb_rpc_async_em_inited = false;
+static bool g_emb_rpc_async_g_inited = false;
+static std::atomic<uint32_t> g_emb_rpc_next_method_id{1};
+
+// Pump-thread-only registry of bridged emb functions (+ their receiver), and
+// the per-module-name descriptor wire cache. Process lifetime, intentionally
+// never freed: method ids must stay valid for the whole process, and only the
+// pump thread touches these (no lock).
+struct GreenEmbRpcMethod {
+  v8::Global<v8::Value> fn;
+  v8::Global<v8::Value> recv;  // may be empty
+};
+
+static std::unordered_map<uint32_t, std::unique_ptr<GreenEmbRpcMethod>>&
+EmbRpcMethodRegistry() {
+  static auto* reg =
+      new std::unordered_map<uint32_t, std::unique_ptr<GreenEmbRpcMethod>>();
+  return *reg;
+}
+
+static std::unordered_map<std::string, GreenQueuedMessage>&
+EmbRpcModuleCache() {
+  static auto* cache = new std::unordered_map<std::string, GreenQueuedMessage>();
+  return *cache;
+}
+
+// JS-level invoke/require helpers, compiled once into the emb context on the
+// pump thread. The pump runs emb JS on a thread that ALTERNATES emb ownership
+// with the main thread, and V8's C++ TryCatch capture depends on handler-chain
+// address classification (TopExceptionHandlerType compares
+// try_catch_handler_address() against the stack-chained thread->handler_) that
+// is not reliable across that alternation -- a failed embedder-side Call can
+// come back empty with tc.HasCaught() false. Catching INSIDE emb JS removes
+// the dependence entirely: the helpers wrap the real call in try/catch and
+// return a cloneable envelope {ok:true, v} / {ok:false, e:String(message)}, so
+// the pump never needs C++ exception capture for invoke/require at all.
+static v8::Global<v8::Function> g_emb_rpc_invoke_fn;
+static v8::Global<v8::Function> g_emb_rpc_require_fn;
+
+static const char* kEmbRpcInvokeSrc =
+    "(function (fn, recv, args) {"
+    "  try { return { ok: true, v: Reflect.apply(fn, recv, args) }; }"
+    "  catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
+    "})";
+
+static const char* kEmbRpcRequireSrc =
+    "(function (loader, name) {"
+    "  try { return { ok: true, v: loader(name) }; }"
+    "  catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
+    "})";
+
+static bool EmbRpcCompileHelper(v8::Isolate* emb, v8::Local<v8::Context> ctx,
+                                const char* src,
+                                v8::Global<v8::Function>* out) {
+  v8::MaybeLocal<v8::Script> compiled = v8::Script::Compile(
+      ctx, v8::String::NewFromUtf8(emb, src, v8::NewStringType::kNormal)
+               .ToLocalChecked());
+  v8::Local<v8::Script> script;
+  if (!compiled.ToLocal(&script)) return false;
+  v8::Local<v8::Value> out_v;
+  if (!script->Run(ctx).ToLocal(&out_v) || !out_v->IsFunction()) return false;
+  out->Reset(emb, out_v.As<v8::Function>());
+  return true;
+}
+
+static bool EmbRpcEnsureHelpers(v8::Isolate* emb, v8::Local<v8::Context> ctx) {
+  if (!g_emb_rpc_invoke_fn.IsEmpty() && !g_emb_rpc_require_fn.IsEmpty())
+    return true;
+  if (g_emb_rpc_invoke_fn.IsEmpty() &&
+      !EmbRpcCompileHelper(emb, ctx, kEmbRpcInvokeSrc, &g_emb_rpc_invoke_fn))
+    return false;
+  if (g_emb_rpc_require_fn.IsEmpty() &&
+      !EmbRpcCompileHelper(emb, ctx, kEmbRpcRequireSrc, &g_emb_rpc_require_fn))
+    return false;
+  return true;
+}
+
+// Read a {ok, v/e} envelope produced by the helpers: *ok_out false means the
+// JS catch fired and *err_out carries the stringified message.
+static bool EmbRpcUnwrapEnvelope(v8::Isolate* emb, v8::Local<v8::Context> ctx,
+                                 v8::Local<v8::Value> env_v, bool* ok_out,
+                                 std::string* err_out,
+                                 v8::Local<v8::Value>* v_out) {
+  if (!env_v->IsObject()) return false;
+  v8::Local<v8::Object> env = env_v.As<v8::Object>();
+  v8::Local<v8::Value> ok_v;
+  if (!env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "ok")).ToLocal(&ok_v))
+    return false;
+  *ok_out = ok_v->BooleanValue(emb);
+  if (!*ok_out) {
+    v8::Local<v8::Value> e_v;
+    if (env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "e")).ToLocal(&e_v) &&
+        e_v->IsString()) {
+      v8::String::Utf8Value m(emb, e_v);
+      if (*m != nullptr) err_out->append(*m, static_cast<size_t>(m.length()));
+    }
+    return true;
+  }
+  if (!env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "v")).ToLocal(v_out))
+    return false;
+  return true;
+}
+
+static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
+                                       v8::Local<v8::Value> fn,
+                                       v8::Local<v8::Value> recv) {
+  uint32_t id =
+      g_emb_rpc_next_method_id.fetch_add(1, std::memory_order_relaxed);
+  auto m = std::make_unique<GreenEmbRpcMethod>();
+  m->fn.Reset(emb, fn);
+  if (recv->IsObject()) m->recv.Reset(emb, recv);
+  EmbRpcMethodRegistry().emplace(id, std::move(m));
+  return id;
+}
+
+// Describe one export value as a wire descriptor:
+//   {kind:'fn',   id}            -- a function: registered, called via RPC
+//   {kind:'value', v}            -- a cloneable graph: shipped inline
+//   {kind:'object', entries}     -- not cloneable but enumerable: per-key
+//                                   descriptors (e.g. `fs.promises`)
+//   {kind:'unsupported'}         -- neither (depth cap / non-enumerable)
+// Clone-first: a plain-data graph ships inline in ONE serialization (cycles
+// included); only a failed clone falls back to member enumeration, depth
+// capped. The probe serialization is wasted work for cloneable objects --
+// accepted v1 cost (module export graphs are small).
+static constexpr int kEmbRpcDescribeDepth = 3;
+
+static v8::Local<v8::Object> EmbRpcDescribe(v8::Isolate* emb,
+                                            v8::Local<v8::Context> ctx,
+                                            v8::Local<v8::Value> value,
+                                            int depth,
+                                            v8::Local<v8::Value> recv) {
+  v8::Local<v8::Object> desc = v8::Object::New(emb);
+  if (value->IsFunction()) {
+    uint32_t id = EmbRpcRegisterFunction(emb, value, recv);
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "fn"));
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
+              v8::Number::New(emb, static_cast<double>(id)));
+    return desc;
+  }
+  if (!value->IsObject() && !value->IsSymbol()) {
+    // Primitives (except symbols, which do not clone) are always cloneable.
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "value"));
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "v"), value);
+    return desc;
+  }
+  GreenQueuedMessage qm;
+  std::string err;
+  if (GreenSerializeValue(emb, ctx, value, &qm, &err)) {
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "value"));
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "v"), value);
+    return desc;
+  }
+  if (depth >= kEmbRpcDescribeDepth || !value->IsObject()) {
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "unsupported"));
+    return desc;
+  }
+  v8::Local<v8::Object> vobj = value.As<v8::Object>();
+  v8::Local<v8::Array> names;
+  if (!vobj->GetPropertyNames(ctx).ToLocal(&names)) {
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+              v8::String::NewFromUtf8Literal(emb, "unsupported"));
+    return desc;
+  }
+  v8::Local<v8::Array> entries = v8::Array::New(emb);
+  for (uint32_t i = 0; i < names->Length(); i++) {
+    v8::Local<v8::Value> key, child;
+    if (!names->Get(ctx, i).ToLocal(&key)) continue;
+    // A throwing getter skips its own key rather than failing the whole module.
+    if (!vobj->Get(ctx, key).ToLocal(&child)) continue;
+    v8::Local<v8::Object> sub = EmbRpcDescribe(emb, ctx, child, depth + 1, vobj);
+    if (sub.IsEmpty()) continue;
+    v8::Local<v8::Object> entry = v8::Object::New(emb);
+    entry->Set(ctx, v8::String::NewFromUtf8Literal(emb, "key"), key);
+    entry->Set(ctx, v8::String::NewFromUtf8Literal(emb, "d"), sub);
+    entries->Set(ctx, i, entry);
+  }
+  desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+            v8::String::NewFromUtf8Literal(emb, "object"));
+  desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "entries"), entries);
+  return desc;
+}
+
+static void EmbRpcServiceRequire(v8::Isolate* emb, v8::Local<v8::Context> ctx,
+                                 GreenEmbRpcRequest* req) {
+  auto& cache = EmbRpcModuleCache();
+  auto cit = cache.find(req->module_name);
+  if (cit != cache.end()) {
+    req->result_wire = cit->second.data;
+    req->result_sabs = cit->second.shared_array_buffers;
+    req->ok = true;
+    return;
+  }
+  if (g_green_emb_loader_p.IsEmpty()) {
+    req->ok = false;
+    req->error = "green require RPC: embedding loader unavailable";
+    return;
+  }
+  if (!EmbRpcEnsureHelpers(emb, ctx)) {
+    req->ok = false;
+    req->error = "green require RPC: helper compilation failed";
+    return;
+  }
+  v8::Local<v8::String> name = v8::String::NewFromUtf8(
+      emb, req->module_name.c_str(), v8::NewStringType::kNormal,
+      static_cast<int>(req->module_name.size())).ToLocalChecked();
+  v8::Local<v8::Function> helper =
+      v8::Local<v8::Function>::New(emb, g_emb_rpc_require_fn);
+  v8::Local<v8::Value> loader_v =
+      v8::Local<v8::Value>::New(emb, g_green_emb_loader_p);
+  v8::Local<v8::Value> argv[2] = {loader_v, name};
+  v8::Local<v8::Value> env_v;
+  if (!helper->Call(ctx, ctx->Global(), 2, argv).ToLocal(&env_v)) {
+    req->ok = false;
+    req->error =
+        "green require RPC: require('" + req->module_name + "') failed (helper)";
+    return;
+  }
+  bool mod_ok = false;
+  std::string mod_err;
+  v8::Local<v8::Value> mod;
+  if (!EmbRpcUnwrapEnvelope(emb, ctx, env_v, &mod_ok, &mod_err, &mod) || !mod_ok) {
+    req->ok = false;
+    req->error = "green require RPC: require('" + req->module_name + "') threw: " +
+                 (mod_err.empty() ? "<no message>" : mod_err);
+    return;
+  }
+  v8::Local<v8::Value> top_recv;
+  if (mod->IsObject()) top_recv = mod.As<v8::Object>();
+  v8::Local<v8::Object> desc;
+  {
+    v8::TryCatch tc(emb);
+    desc = EmbRpcDescribe(emb, ctx, mod, 0, top_recv);
+    if (desc.IsEmpty()) {
+      req->ok = false;
+      req->error = "green require RPC: module description failed";
+      if (tc.HasCaught()) {
+        v8::String::Utf8Value m(emb, tc.Exception());
+        req->error += ": ";
+        if (*m != nullptr) req->error.append(*m, static_cast<size_t>(m.length()));
+      }
+      return;
+    }
+  }
+  GreenQueuedMessage qm;
+  std::string serr;
+  if (!GreenSerializeValue(emb, ctx, desc, &qm, &serr)) {
+    req->ok = false;
+    req->error = "green require RPC: descriptor serialization failed (" + serr + ")";
+    return;
+  }
+  cache.emplace(req->module_name, qm);
+  req->result_wire = std::move(qm.data);
+  req->result_sabs = std::move(qm.shared_array_buffers);
+  req->ok = true;
+}
+
+static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
+                              GreenEmbRpcRequest* req) {
+  auto& reg = EmbRpcMethodRegistry();
+  auto it = reg.find(req->method_id);
+  if (it == reg.end() || it->second->fn.IsEmpty()) {
+    req->ok = false;
+    req->error =
+        "green require RPC: unknown method id " + std::to_string(req->method_id);
+    return;
+  }
+  GreenQueuedMessage aqm;
+  aqm.data = std::move(req->args_wire);
+  aqm.shared_array_buffers = std::move(req->args_sabs);
+  v8::Local<v8::Value> argv_v;
+  if (!ConduitDeserializeMsg(emb, ctx, aqm, &argv_v) || !argv_v->IsArray()) {
+    req->ok = false;
+    req->error = "green require RPC: argument deserialization failed";
+    return;
+  }
+  v8::Local<v8::Array> argv_arr = v8::Local<v8::Array>::Cast(argv_v);
+  if (!EmbRpcEnsureHelpers(emb, ctx)) {
+    req->ok = false;
+    req->error = "green require RPC: helper compilation failed";
+    return;
+  }
+  v8::Local<v8::Function> fn = v8::Local<v8::Function>::Cast(
+      v8::Local<v8::Value>::New(emb, it->second->fn));
+  v8::Local<v8::Value> recv = v8::Undefined(emb);
+  if (!it->second->recv.IsEmpty())
+    recv = v8::Local<v8::Value>::New(emb, it->second->recv);
+  v8::Local<v8::Function> helper =
+      v8::Local<v8::Function>::New(emb, g_emb_rpc_invoke_fn);
+  v8::Local<v8::Value> hargv[3] = {fn, recv, argv_arr};
+  v8::Local<v8::Value> env_v;
+  if (!helper->Call(ctx, ctx->Global(), 3, hargv).ToLocal(&env_v)) {
+    req->ok = false;
+    req->error = "green require RPC: invoke helper failed";
+    return;
+  }
+  bool call_ok = false;
+  std::string call_err;
+  v8::Local<v8::Value> result;
+  if (!EmbRpcUnwrapEnvelope(emb, ctx, env_v, &call_ok, &call_err, &result) ||
+      !call_ok) {
+    req->ok = false;
+    req->error = "green require RPC: method threw" +
+                 (call_err.empty() ? std::string(": <no message>")
+                                   : ": " + call_err);
+    return;
+  }
+  // v1 sync surface: a Promise result cannot cross as neutral wire bytes.
+  // Bridging it (park the body on the emb promise, resolve from the pump) is
+  // the GreenEmbReact phase -- until then the body gets an honest error.
+  if (result->IsPromise()) {
+    req->ok = false;
+    req->error = "green require RPC (v1): method returned a Promise -- "
+                 "awaiting embedding results is not bridged yet";
+    return;
+  }
+  GreenQueuedMessage rqm;
+  std::string serr;
+  if (!GreenSerializeValue(emb, ctx, result, &rqm, &serr)) {
+    req->ok = false;
+    req->error = "green require RPC: result is not cloneable (" + serr + ")";
+    return;
+  }
+  req->result_wire = std::move(rqm.data);
+  req->result_sabs = std::move(rqm.shared_array_buffers);
+  req->ok = true;
+}
+
+// Drain every queued RPC. Runs ONLY on the pump thread inside the drive's emb
+// Isolate::Scope (uv_async callback under uv_run, or the defensive
+// per-iteration check): the pump is the sole legitimate emb owner here, so
+// loader->Call / fn->Call are single-threaded-with-emb by construction.
+static void EmbRpcServiceQueue(v8::Isolate* emb) {
+  if (g_green_emb_ctx_p.IsEmpty()) return;
+  while (true) {
+    GreenEmbRpcRequest* req = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(g_emb_rpc_queue_mtx);
+      if (g_emb_rpc_queue.empty()) break;
+      req = g_emb_rpc_queue.front();
+      g_emb_rpc_queue.pop_front();
+    }
+    v8::HandleScope hs(emb);
+    v8::Local<v8::Context> ctx =
+        v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
+    v8::Context::Scope cs(ctx);
+    if (req->kind == GreenEmbRpcRequest::kRequire)
+      EmbRpcServiceRequire(emb, ctx, req);
+    else
+      EmbRpcServiceCall(emb, ctx, req);
+    {
+      std::lock_guard<std::mutex> lk(req->mtx);
+      req->done = true;
+    }
+    req->cv.notify_all();
+  }
+}
+
+static void GreenEmbRpcAsyncCb(uv_async_t* h) {
+  // Fires inside the pump's uv_run (emb Isolate::Scope active) -- or, for a
+  // stale pending send outside a drive window, on whatever thread pumps the
+  // loop (the main thread's Node loop pumps uv_default_loop between drives).
+  // The service flag is the gate: only the pump window services RPCs, so a
+  // stray fire is a no-op and emb is never entered off-pump.
+  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) return;
+  v8::Isolate* emb = static_cast<v8::Isolate*>(h->data);
+  if (emb == nullptr) return;
+  EmbRpcServiceQueue(emb);
+}
+
+// Enqueue one RPC and block until the pump services it. Runs inside a green
+// native callback on a drive worker (see the deadlock-freedom note in the
+// block header). A failed uv_async init degrades to pump-cycle latency via
+// the defensive per-iteration drain -- the send is simply skipped.
+static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_queue_mtx);
+    g_emb_rpc_queue.push_back(req);
+  }
+  if (g_emb_rpc_async_em_inited) uv_async_send(&g_emb_rpc_async_em);
+  if (g_emb_rpc_async_g_inited) uv_async_send(&g_emb_rpc_async_g);
+  std::unique_lock<std::mutex> lk(req->mtx);
+  req->cv.wait(lk, [req] { return req->done; });
+  return req->ok;
+}
+
+static void GreenEmbRpcUnsupportedStub(const FunctionCallbackInfo<Value>& args) {
+  args.GetIsolate()->ThrowException(v8::Exception::Error(
+      v8::String::NewFromUtf8(
+          args.GetIsolate(),
+          "green require RPC (v1): this export is not bridgeable (its graph "
+          "contains functions/promises nested beyond the describe depth)",
+          v8::NewStringType::kNormal).ToLocalChecked()));
+  args.GetReturnValue().SetUndefined();
+}
+
+// Bridged method call: serialize argv on the green side, RPC, deserialize the
+// result IN THE BODY'S OWN GREEN CONTEXT. The proxy's only heap payload is the
+// method_id integer in an External -- no emb handle crosses the boundary.
+static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> gctx = green->GetCurrentContext();
+  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green require RPC: no embedding service thread (bridged proxy used "
+        "outside an async drive)",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  if (args.IsConstructCall()) {
+    green->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(
+        green, "green require RPC (v1): `new` on a bridged export is not "
+               "supported",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  void* d = v8::External::Cast(*args.Data())->Value();
+  const uint32_t method_id =
+      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d));
+
+  v8::Local<v8::Array> argv_arr = v8::Array::New(green);
+  for (int i = 0; i < args.Length(); i++)
+    argv_arr->Set(gctx, static_cast<uint32_t>(i),
+                  args[static_cast<size_t>(i)]);
+  auto* req = new GreenEmbRpcRequest();
+  req->kind = GreenEmbRpcRequest::kCall;
+  req->method_id = method_id;
+  GreenQueuedMessage qm;
+  std::string serr;
+  if (!GreenSerializeValue(green, gctx, argv_arr, &qm, &serr)) {
+    delete req;
+    std::string msg =
+        "green require RPC: arguments are not cloneable (" + serr + ")";
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  req->args_wire = std::move(qm.data);
+  req->args_sabs = std::move(qm.shared_array_buffers);
+  if (!EmbRpcRoundTrip(req)) {
+    std::string err = req->error;
+    delete req;
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  GreenQueuedMessage rqm;
+  rqm.data = std::move(req->result_wire);
+  rqm.shared_array_buffers = std::move(req->result_sabs);
+  delete req;
+  v8::Local<v8::Value> result;
+  if (!ConduitDeserializeMsg(green, gctx, rqm, &result)) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "green require RPC: result deserialization failed",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  args.GetReturnValue().Set(result);
+}
+
+// A green-side function proxy: its ONLY heap payload is the method_id integer
+// in an External -- the legacy method_p-on-green-heap pattern is never used.
+static v8::Local<v8::Function> EmbRpcMakeProxy(v8::Isolate* green,
+                                               v8::Local<v8::Context> gctx,
+                                               uint32_t method_id) {
+  v8::Local<v8::External> ext = v8::External::New(
+      green, reinterpret_cast<void*>(static_cast<uintptr_t>(method_id)));
+  return v8::FunctionTemplate::New(green, GreenEmbRpcCallTrampoline, ext)
+      ->GetFunction(gctx).ToLocalChecked();
+}
+
+// Rebuild the module's green-side export value from the pump's descriptor
+// (already deserialized in the body's OWN green context): 'fn' -> RPC proxy;
+// 'value' -> the inlined clone; 'object' -> green object with per-entry
+// recursion; 'unsupported' -> a stub that throws an honest error instead of
+// silently yielding undefined.
+static v8::Local<v8::Value> EmbRpcBuildGreen(v8::Isolate* green,
+                                             v8::Local<v8::Context> gctx,
+                                             v8::Local<v8::Object> desc,
+                                             const char* key_hint) {
+  v8::Local<v8::Value> kind_v;
+  if (!desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "kind"))
+           .ToLocal(&kind_v) ||
+      !kind_v->IsString())
+    return v8::Local<v8::Value>();
+  v8::String::Utf8Value kind(green, kind_v);
+  const std::string kind_s(*kind, kind.length());
+  if (kind_s == "fn") {
+    v8::Local<v8::Value> id_v;
+    if (!desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "id"))
+             .ToLocal(&id_v))
+      return v8::Local<v8::Value>();
+    const uint32_t method_id =
+        static_cast<uint32_t>(id_v->IntegerValue(gctx).ToChecked());
+    return EmbRpcMakeProxy(green, gctx, method_id);
+  }
+  if (kind_s == "value") {
+    v8::Local<v8::Value> v;
+    if (!desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "v"))
+             .ToLocal(&v))
+      return v8::Local<v8::Value>();
+    return v;
+  }
+  if (kind_s == "unsupported") {
+    (void)key_hint;
+    return v8::FunctionTemplate::New(green, GreenEmbRpcUnsupportedStub)
+        ->GetFunction(gctx).ToLocalChecked();
+  }
+  if (kind_s == "object") {
+    v8::Local<v8::Object> obj = v8::Object::New(green);
+    v8::Local<v8::Value> entries_v;
+    if (!desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "entries"))
+             .ToLocal(&entries_v))
+      return v8::Local<v8::Value>();
+    if (!entries_v->IsArray()) return obj;
+    v8::Local<v8::Array> entries = v8::Local<v8::Array>::Cast(entries_v);
+    for (uint32_t i = 0; i < entries->Length(); i++) {
+      v8::Local<v8::Value> entry_v;
+      if (!entries->Get(gctx, i).ToLocal(&entry_v) || !entry_v->IsObject())
+        continue;
+      v8::Local<v8::Object> entry = v8::Local<v8::Object>::Cast(entry_v);
+      v8::Local<v8::Value> key_v, sub_v;
+      if (!entry->Get(gctx, v8::String::NewFromUtf8Literal(green, "key"))
+               .ToLocal(&key_v))
+        continue;
+      if (!entry->Get(gctx, v8::String::NewFromUtf8Literal(green, "d"))
+               .ToLocal(&sub_v) ||
+          !sub_v->IsObject())
+        continue;
+      std::string key_s;
+      {
+        v8::String::Utf8Value k(green, key_v);
+        if (*k != nullptr) key_s.assign(*k, static_cast<size_t>(k.length()));
+      }
+      v8::Local<v8::Value> child = EmbRpcBuildGreen(
+          green, gctx, sub_v.As<v8::Object>(), key_s.c_str());
+      if (child.IsEmpty()) return v8::Local<v8::Value>();
+      obj->Set(gctx, key_v, child);
+    }
+    return obj;
+  }
+  return v8::Local<v8::Value>();  // unknown kind
+}
+
+// RPC-path `require`: the green worker NEVER enters emb. It ships the module
+// name to the pump (which owns emb during the drive); the pump loads + describes
+// the module into a neutral descriptor (functions -> registry ids, data ->
+// inline clones); the worker rebuilds the green-side exports from it. Errors
+// marshal back as plain strings -- no emb object, no emb persistent, and no emb
+// handle ever touches the green heap.
+static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> gctx = green->GetCurrentContext();
+  if (args.Length() < 1 || !args[0]->IsString()) {
+    green->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(
+        green, "green_threads.require(specifier): specifier must be a string",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  v8::String::Utf8Value u(green, args[0]);
+  auto* req = new GreenEmbRpcRequest();
+  req->kind = GreenEmbRpcRequest::kRequire;
+  if (*u != nullptr) req->module_name.assign(*u, static_cast<size_t>(u.length()));
+  if (!EmbRpcRoundTrip(req)) {
+    std::string err = req->error;
+    delete req;
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  GreenQueuedMessage qm;
+  qm.data = std::move(req->result_wire);
+  qm.shared_array_buffers = std::move(req->result_sabs);
+  delete req;
+  v8::Local<v8::Value> desc_v;
+  if (!ConduitDeserializeMsg(green, gctx, qm, &desc_v) || !desc_v->IsObject()) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "green require RPC: module descriptor deserialization failed",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  v8::Local<v8::Value> exports =
+      EmbRpcBuildGreen(green, gctx, desc_v.As<v8::Object>(), nullptr);
+  if (exports.IsEmpty()) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "green require RPC: failed to build green exports",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  args.GetReturnValue().Set(exports);
+}
+
+// Green global `require(specifier)` -- dispatch: RPC bridge while the pump
+// services emb (the async-drive window), legacy direct-entry otherwise (sync
+// pool bodies and __drive_persist/conduit bodies -- paths with no pump; sound
+// only while emb access is exclusive to the calling thread, see the legacy
+// comment).
+static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
+  if (g_emb_rpc_service_active.load(std::memory_order_acquire)) {
+    GreenBridgeRequireRpc(args);
+    return;
+  }
+  GreenBridgeRequireLegacy(args);
 }
 
 // Set (per-OS-thread) while a green body executes inside GreenJSEntry, so the
@@ -1481,8 +2178,19 @@ static GreenIR* GreenCapture(Isolate* src, Local<Context> ctx, Local<Value> valu
   if (it != by_addr.end()) return it->second;
 
   GreenIR* ir;
+  // Register the node in `by_addr` BEFORE recursing into children. A cyclic
+  // graph (e.g. a spawn argument holding res.req <-> req.res, or a live stream
+  // object) would otherwise recurse forever: the entry check above never hits
+  // while the first visit is still filling its own children, and the native
+  // stack overflows ("Check failed: isolate_->IsOnCentralStack()", exit 133).
+  // With early registration, a back-reference copies the in-progress node's
+  // current children snapshot instead -- the cycle becomes a hole, the IR tree
+  // is acyclic, and GreenRebuild (which walks the completed tree) needs no
+  // cycle handling. Cyclic arguments are flattened, not preserved: a v1 limit
+  // (tests/green-threads-conduit/gt_cyclic_arg.js pins the no-crash contract).
   if (value->IsArray()) {
     ir = new GreenIR{.kind = GreenIR::kArray, .addr = key};
+    by_addr[key] = ir;
     Local<Array> arr = Local<Array>::Cast(value);
     const uint32_t len = arr->Length();
     ir->children.reserve(len);
@@ -1492,6 +2200,7 @@ static GreenIR* GreenCapture(Isolate* src, Local<Context> ctx, Local<Value> valu
     }
   } else {
     ir = new GreenIR{.kind = GreenIR::kObject, .addr = key};
+    by_addr[key] = ir;
     Local<Object> obj = Local<Object>::Cast(value);
     Local<Array> keys = obj->GetPropertyNames(ctx).ToLocalChecked();
     const uint32_t len = keys->Length();
@@ -1507,7 +2216,6 @@ static GreenIR* GreenCapture(Isolate* src, Local<Context> ctx, Local<Value> valu
           *GreenCapture(src, ctx, obj->Get(ctx, key_str).ToLocalChecked(), by_addr));
     }
   }
-  by_addr[key] = ir;
   return ir;
 }
 
@@ -2650,6 +3358,32 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   // buf + GreenIoWork exactly once. Workers keep uv_queue_work (thread-safe) to
   // submit reads, then park until Reactivate. UV_RUN_DEFAULT makes it block idle
   // instead of spinning.
+  // Green require RPC bridge service window: arm BEFORE any worker starts so
+  // the first require()/bridged call from a green body finds the service live.
+  // Two unref'd uv_async handles -- one per loop the pump runs -- wake
+  // whichever uv_run is currently blocked; unref'd so neither handle can keep
+  // UV_RUN_DEFAULT "active" (a ref'd handle here would wedge the pump's
+  // uv_run(gloop), and on uv_default_loop would keep the Node process alive).
+  // A failed init degrades to pump-cycle latency via the defensive per-
+  // iteration drain (EmbRpcRoundTrip skips the send then).
+  if (!g_emb_rpc_async_em_inited) {
+    if (uv_async_init(uv_default_loop(), &g_emb_rpc_async_em,
+                      GreenEmbRpcAsyncCb) == 0) {
+      uv_unref(reinterpret_cast<uv_handle_t*>(&g_emb_rpc_async_em));
+      g_emb_rpc_async_em_inited = true;
+    }
+  }
+  if (!g_emb_rpc_async_g_inited) {
+    if (uv_async_init(GreenIOLoop(), &g_emb_rpc_async_g,
+                      GreenEmbRpcAsyncCb) == 0) {
+      uv_unref(reinterpret_cast<uv_handle_t*>(&g_emb_rpc_async_g));
+      g_emb_rpc_async_g_inited = true;
+    }
+  }
+  g_emb_rpc_async_em.data = emb;
+  g_emb_rpc_async_g.data = emb;
+  g_emb_rpc_service_active.store(true, std::memory_order_release);
+
   std::atomic<bool> pump_stop{false};
   std::thread pump;
   {
@@ -2696,6 +3430,12 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           v8::Context::Scope ecs(emb_ctx);
           emb_ctx->GetMicrotaskQueue()->PerformCheckpoint(emb);
         }
+        // Defensive RPC drain: backs up the uv_async wakes (covers an enqueue
+        // that raced the pump between loops, and a failed async init). The
+        // queue is mutex-protected, so a concurrent async-callback drain and
+        // this one cannot double-service a request.
+        if (g_emb_rpc_service_active.load(std::memory_order_acquire))
+          EmbRpcServiceQueue(emb);
       }
     });
   }
@@ -2711,6 +3451,12 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   // running it).
   pump_stop.store(true, std::memory_order_release);
   if (pump.joinable()) pump.join();
+
+  // Service window closed. Every worker joined, so the RPC queue is empty and
+  // no green proxy can outlive the drive (proxies live on the bodies' green
+  // heaps, which die with it); a stray require() from here on takes the legacy
+  // fallback like any other non-drive caller.
+  g_emb_rpc_service_active.store(false, std::memory_order_release);
 
   return true;
 }
@@ -2794,6 +3540,24 @@ static GreenCallData* SetupAndRunAsyncBody(Isolate* emb, Local<Context> ctx,
 // flatten + lazy bodies) lives in DetectEmbeddingRealm (green_threads_gc.cc).
 static bool BodyNeedsEmbeddingRealm(Isolate* emb, Local<Context> ctx,
                                     Local<Function> fn) {
+  // Lever-1 opt-in: GT_FORCE_GREEN_REQUIRE routes require-ing bodies to the
+  // GREEN realm, where the RPC bridge (GreenBridgeRequireRpc) services
+  // require()/bridged calls through the pump thread instead of entering emb
+  // from the drive worker. The default (emb-realm routing) stays until
+  // promise-result bridging lands; flipping it is a later phase.
+  //
+  // v1 limits of the forced-green combo (unsupported, documented):
+  //   - The RPC surface is VALUE-COPY only: live embedding objects (streams,
+  //     `res`, sockets) cannot cross to the green body meaningfully -- they
+  //     arrive as property snapshots (cyclic refs flattened by the GreenCapture
+  //     cycle fix), and green functions passed as call args throw
+  //     "args not cloneable". gt_parallel_proxy.js (bodies write a live `res`)
+  //     is an emb-routing harness: running it with the hatch hits its watchdog,
+  //     by design. Acceptance runs WITHOUT the hatch (shipping configuration);
+  //     the RPC gate self-skips there.
+  //   - Promise-returning methods surface the v1 honest RPC error (T6 of
+  //     gt_green_require_bridge.js), not a bridged await.
+  if (getenv("GT_FORCE_GREEN_REQUIRE") != nullptr) return false;
   return DetectEmbeddingRealm(emb, fn);
 }
 

@@ -87,6 +87,20 @@ bool ConduitTryDequeueInMsg(int64_t id, GreenQueuedMessage& out,
 bool ConduitDeserializeMsg(v8::Isolate* iso, v8::Local<v8::Context> ctx,
                            GreenQueuedMessage& qm, v8::Local<v8::Value>* out);
 
+// --- Green require RPC bridge (lever-1) -------------------------------------
+// Serialize `value` on the CALLING isolate into the same neutral wire format
+// ConduitDeserializeMsg reads (Phase A/B wire format). Copy semantics: no
+// transfer list. SharedArrayBuffers anywhere in the graph are picked up out of
+// band by the serializer delegate (shared, never detached). Returns false when
+// the value is not cloneable (functions, promises, symbols, host objects) --
+// *err then receives the DataCloneError-class message and the isolate is left
+// CLEAN (the scoped TryCatch's destructor clears the pending internal
+// exception), so the pump-side module enumerator can keep walking the
+// remaining exports after one fails to clone (e.g. `fs.promises`).
+bool GreenSerializeValue(v8::Isolate* iso, v8::Local<v8::Context> ctx,
+                         v8::Local<v8::Value> value, GreenQueuedMessage* qm,
+                         std::string* err);
+
 // --- Phase B inbound message drive bridge (defined in green_threads.cc) ------
 // Create + register a green recv for a green body awaiting conn.recv() when no
 // main-posted message is queued yet. Runs green (called from the conduit
