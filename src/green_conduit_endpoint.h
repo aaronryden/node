@@ -31,10 +31,15 @@ namespace node {
 // V8 handle ever crosses the isolate boundary. `transfers` carries the
 // out-of-band half of any ArrayBuffer ownership transfers, indexed by transfer
 // id (the source buffer was detached on the posting side; the BackingStore
-// moves here).
+// moves here). `shared_array_buffers` carries the out-of-band SharedArrayBuffer
+// backing stores (Phase C): each was extracted via the serializer delegate's
+// GetSharedArrayBufferId, indexed by the clone id the serializer wrote. They are
+// shared, never detached -- recreated on the receiving side with
+// SharedArrayBuffer::New(iso, bs) so both isolates reference the SAME memory.
 struct GreenQueuedMessage {
   std::vector<uint8_t> data;
   std::vector<std::shared_ptr<v8::BackingStore>> transfers;
+  std::vector<std::shared_ptr<v8::BackingStore>> shared_array_buffers;
 };
 
 // Create the endpoint and return a main-isolate wrapper for it. Registration in

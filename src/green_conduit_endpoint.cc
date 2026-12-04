@@ -73,6 +73,132 @@ void FnConduitArmCloseCb(uv_handle_t* h);
 //     floor is kept; the flag only tightens timing, never replaces the park.
 enum BpMode { kBudgetDepth = 0, kResWrite = 1 };
 
+// --- Phase C: SharedArrayBuffer structured-clone support --------------------
+//
+// The conduit message channel serializes into a NEUTRAL byte buffer with
+// v8::ValueSerializer, whose DEFAULT delegate REJECTS SharedArrayBuffer with a
+// DataCloneError: V8 keeps no SAB in the value-serializer byte stream. Node
+// works around this entirely OUTSIDE the byte stream (src/node_messaging.cc):
+// the serializer delegate's GetSharedArrayBufferId extracts each SAB's backing
+// store and returns a clone id; the deserializer delegate's
+// GetSharedArrayBufferFromId hands the backing store back, and Message::Deserialize
+// recreates the SAB with SharedArrayBuffer::New(iso, bs) (the loop at ~:192).
+// Those backing stores are std::shared_ptr<BackingStore> -- plain C++ handles,
+// NOT V8 handles -- so they cross the isolate boundary exactly like Phase A/B's
+// transferred ArrayBuffers. The SAB itself is never detached: both isolates
+// reference the same shared memory, which is valid here because the green body
+// shares the embedding heap group (Isolate::Allocate(embedding->GetGroup())),
+// so a backing store allocated on one isolate is reconstructable on the other.
+
+namespace {
+
+// Build a DataCloneError (falling back to a plain Error so the isolate is never
+// left with a pending exception but no throw) for the conduit serializers.
+void ThrowGreenConduitDataCloneError(v8::Isolate* iso, const char* msg) {
+  v8::HandleScope scope(iso);
+  v8::Local<v8::Context> context = iso->GetCurrentContext();
+  v8::Local<v8::Value> ctor_val;
+  if (!context->Global()
+          ->Get(context, v8::String::NewFromUtf8(
+                             iso, "DOMException",
+                             v8::NewStringType::kNormal).ToLocalChecked())
+              .ToLocal(&ctor_val) ||
+      !ctor_val->IsFunction()) {
+    iso->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8(iso, msg, v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  v8::Local<v8::Value> argv[2] = {
+      v8::String::NewFromUtf8(iso, msg, v8::NewStringType::kNormal)
+          .ToLocalChecked(),
+      v8::String::NewFromUtf8(iso, "DataCloneError",
+                              v8::NewStringType::kNormal)
+          .ToLocalChecked()};
+  v8::Local<v8::Value> exception;
+  if (!ctor_val.As<v8::Function>()
+          ->NewInstance(context, 2, argv)
+          .ToLocal(&exception)) {
+    iso->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8(iso, msg, v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  iso->ThrowException(exception.As<v8::Value>());
+}
+
+// Serialize side: record every SharedArrayBuffer ValueSerializer walks into,
+// assigning each a stable clone id (deduplicated) and stashing its backing store
+// for out-of-band transport. Mirrors node_messaging.cc SerializerDelegate.
+class GreenSABSerializerDelegate : public v8::ValueSerializer::Delegate {
+ public:
+  explicit GreenSABSerializerDelegate(
+      std::vector<std::shared_ptr<v8::BackingStore>>* backs)
+      : backs_(backs) {}
+
+  void ThrowDataCloneError(v8::Local<v8::String> message) override {
+    v8::Isolate* iso = v8::Isolate::GetCurrent();
+    v8::HandleScope scope(iso);
+    node::Utf8Value msg(iso, message);
+    ThrowGreenConduitDataCloneError(
+        iso, *msg ? *msg : "A value of this type could not be cloned");
+  }
+
+  // Give ValueSerializer an id for this SAB. Identical SABs (same object seen
+  // more than once in the graph) reuse their first id; a detached SAB is not
+  // shareable and is rejected with a DataCloneError.
+  v8::Maybe<uint32_t> GetSharedArrayBufferId(
+      v8::Isolate* iso, v8::Local<v8::SharedArrayBuffer> sab) override {
+    for (uint32_t i = 0; i < seen_.size(); ++i) {
+      if (node::PersistentToLocal::Strong(seen_[i]) == sab)
+        return v8::Just<uint32_t>(i);
+    }
+    std::shared_ptr<v8::BackingStore> bs = sab->GetBackingStore();
+    if (bs == nullptr) {
+      ThrowGreenConduitDataCloneError(iso, "Cannot clone a detached SharedArrayBuffer");
+      return v8::Nothing<uint32_t>();
+    }
+    seen_.emplace_back(iso, sab);
+    backs_->push_back(std::move(bs));
+    return v8::Just<uint32_t>(backs_->size() - 1);
+  }
+
+ private:
+  std::vector<std::shared_ptr<v8::BackingStore>>* backs_;
+  std::vector<v8::Global<v8::SharedArrayBuffer>> seen_;
+};
+
+// Deserialize side: recreate each SharedArrayBuffer on the receiving isolate
+// from the out-of-band backing store ValueSerializer wrote. Mirrors
+// node_messaging.cc DeserializerDelegate + the recreate loop. The backing store
+// is shared, so the new SAB references the SAME memory -- not a copy, never
+// detached. The cache maps a clone id back to its object so repeated references
+// in one graph resolve to the same SAB.
+class GreenSABDeserializerDelegate : public v8::ValueDeserializer::Delegate {
+ public:
+  explicit GreenSABDeserializerDelegate(
+      std::vector<std::shared_ptr<v8::BackingStore>>* backs)
+      : backs_(backs) {}
+
+  v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(
+      v8::Isolate* iso, uint32_t clone_id) override {
+    if (clone_id >= backs_->size()) return v8::MaybeLocal<v8::SharedArrayBuffer>();
+    if (clone_id >= sabs_.size()) {
+      v8::Local<v8::SharedArrayBuffer> sab =
+          v8::SharedArrayBuffer::New(iso, (*backs_)[clone_id]);
+      if (sab.IsEmpty()) return v8::MaybeLocal<v8::SharedArrayBuffer>();
+      sabs_.emplace_back(iso, sab);
+    }
+    return sabs_[clone_id].Get(iso);
+  }
+
+ private:
+  std::vector<std::shared_ptr<v8::BackingStore>>* backs_;
+  std::vector<v8::Global<v8::SharedArrayBuffer>> sabs_;
+};
+
+}  // anonymous namespace
+
 // One queued green->main message (Phase A message channel): see
 // GreenQueuedMessage in green_conduit_endpoint.h (the struct moved to the
 // header so green_threads.cc's DriveResumePass can dequeue Phase B
@@ -303,8 +429,13 @@ static void DeliverPendingMessages(GreenConduitEndpoint* ep, v8::Isolate* iso) {
     if (ep->closed) break;
     v8::Local<v8::Value> msg;
     {
+      // Phase C: recreate any SharedArrayBuffers from their out-of-band backing
+      // stores before the byte stream is read, so ReadValue can resolve the SAB
+      // placeholders it contains (mirrors node_messaging.cc Deserialize). The
+      // enclosing HandleScope (FnConduitArmCb) roots the recreated SABs and msg.
+      GreenSABDeserializerDelegate sab_delegate(&item.shared_array_buffers);
       v8::ValueDeserializer deserializer(iso, item.data.data(),
-                                         item.data.size());
+                                         item.data.size(), &sab_delegate);
       for (uint32_t i = 0; i < item.transfers.size(); ++i) {
         v8::Local<v8::ArrayBuffer> ab =
             v8::ArrayBuffer::New(iso, std::move(item.transfers[i]));
@@ -938,9 +1069,13 @@ void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args) {
 // Transfer-list rules mirror Message::Serialize (node_messaging.cc): entries
 // must be detachable, un-detached ArrayBuffers with no duplicates. After a
 // successful serialize each source buffer is DETACHED and its BackingStore
-// moves out of band (ownership transfer, not copy). SharedArrayBuffer / host
-// objects / wasm are NOT carried in Phase A: ValueSerializer runs with its
-// default (delegate-less) path, which rejects them with a DataCloneError.
+// moves out of band (ownership transfer, not copy).
+//
+// SharedArrayBuffer (Phase C): an SAB placed anywhere in the message object
+// graph is picked up automatically by the delegate below -- its BackingStore is
+// extracted out of band (NOT detached; shared, never moved) and recreated on the
+// main isolate. This is exactly how node_messaging.cc handles SAB, and unlike
+// ArrayBuffer the source SAB stays live so both sides share one memory.
 void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* iso = args.GetIsolate();
   v8::HandleScope scope(iso);
@@ -992,8 +1127,12 @@ void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
   // LiftCapturedValues guard): on the green 8t CoW heap an in-flight
   // collection mid-serialize would relocate the values being walked. No
   // Delegate is passed -- plain structured clone + ArrayBuffer transfer need
-  // none (V8's default delegate rejects host objects / SAB / wasm).
-  v8::ValueSerializer serializer(iso);
+  // none (V8's default delegate rejects host objects / wasm).
+  // Phase C: a shared-array-buffer delegate extracts any SAB's backing store
+  // out of band (never detached -- shared) as WriteValue walks the graph.
+  std::vector<std::shared_ptr<v8::BackingStore>> sab_stores;
+  GreenSABSerializerDelegate sab_delegate(&sab_stores);
+  v8::ValueSerializer serializer(iso, &sab_delegate);
   for (uint32_t i = 0; i < transfer_abs.size(); ++i)
     serializer.TransferArrayBuffer(i, transfer_abs[i]);
   std::vector<std::shared_ptr<v8::BackingStore>> stores;
@@ -1016,12 +1155,16 @@ void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
   std::pair<uint8_t*, size_t> out = serializer.Release();
   GreenQueuedMessage qm;
   qm.data.assign(out.first, out.first + out.second);
-  // Release() hands over the wire buffer, which the delegate-less serializer
-  // grew with base::Realloc -- base::Free is plain free() on every platform
-  // Node builds for (deps/v8/src/base/platform/memory.h), so std::free is the
-  // matched deallocation.
+  // Release() hands over the wire buffer, which the serializer grew with
+  // base::Realloc -- base::Free is plain free() on every platform Node builds
+  // for (deps/v8/src/base/platform/memory.h), so std::free is the matched
+  // deallocation.
   std::free(out.first);
   qm.transfers = std::move(stores);
+  // Phase C: hand the out-of-band SAB backing stores across the boundary with
+  // the wire bytes; DeliverPendingMessages recreates the SABs from them so both
+  // isolates share one backing store.
+  qm.shared_array_buffers = std::move(sab_stores);
   {
     std::lock_guard<std::mutex> lk(ep->msgs_mtx);
     if (ep->closed) return;  // endpoint closed mid-post: drop the message.
@@ -1055,7 +1198,14 @@ void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
 // re-homed on the receiving isolate. Returns false on an unreadable wire format.
 bool ConduitDeserializeMsg(v8::Isolate* iso, v8::Local<v8::Context> ctx,
                            GreenQueuedMessage& qm, v8::Local<v8::Value>* out) {
-  v8::ValueDeserializer deserializer(iso, qm.data.data(), qm.data.size());
+  // Phase C: recreate any SharedArrayBuffers from their out-of-band backing
+  // stores before the byte stream is read, so ReadValue can resolve the SAB
+  // placeholders (mirrors node_messaging.cc Deserialize). The caller already
+  // holds a live HandleScope, which roots these recreated SABs and the returned
+  // value -- adding an inner scope here would unroot `out` on return.
+  GreenSABDeserializerDelegate sab_delegate(&qm.shared_array_buffers);
+  v8::ValueDeserializer deserializer(iso, qm.data.data(), qm.data.size(),
+                                     &sab_delegate);
   for (uint32_t i = 0; i < qm.transfers.size(); ++i) {
     v8::Local<v8::ArrayBuffer> ab =
         v8::ArrayBuffer::New(iso, std::move(qm.transfers[i]));
@@ -1163,12 +1313,14 @@ void FnConduitRecv(const v8::FunctionCallbackInfo<v8::Value>& args) {
 
 // __conduit_post_to_body(id, message, [transferList]) -- the Phase B main-side
 // send. Runs on the MAIN loop (the embedding isolate) only: serializes `message`
-// with the delegate-less v8::ValueSerializer into the same NEUTRAL byte buffer
-// Phase A uses (whole serialize+detach inside a GreenAlwaysAllocateScope gc
-// guard, mirroring FnConduitPostMessage), moves each transferred ArrayBuffer's
-// ownership out of the main isolate (keep BackingStore, detach source), queues
-// the wire bytes on pending_in_msgs under msgs_mtx, and re-arms every
-// persistent drive set (GreenPersistArmAll) so the owning DriveResumePass
+// with the same v8::ValueSerializer Phase A uses (delegate added for SharedArray-
+// Buffer support in Phase C), into the same NEUTRAL byte buffer -- whole
+// serialize+detach inside a GreenAlwaysAllocateScope gc guard, mirroring
+// FnConduitPostMessage. Any SAB in the message object graph has its backing store
+// extracted out of band (never detached -- shared). Moves each transferred
+// ArrayBuffer's ownership out of the main isolate (keep BackingStore, detach
+// source), queues the wire bytes on pending_in_msgs under msgs_mtx, and re-arms
+// every persistent drive set (GreenPersistArmAll) so the owning DriveResumePass
 // resolves the body's parked conn.recv() -- the same wake __conduit_feed uses
 // for inbound reads. Transfer-list rules mirror FnConduitPostMessage /
 // node_messaging.cc: detachable, un-detached, duplicate-free ArrayBuffers.
@@ -1227,7 +1379,11 @@ void FnConduitPostToBody(const v8::FunctionCallbackInfo<v8::Value>& args) {
   }
   // Serialize ON THE EMB ISOLATE into the neutral wire format, inside the same
   // GC-free always-allocate window FnConduitPostMessage uses.
-  v8::ValueSerializer serializer(iso);
+  // Phase C: a shared-array-buffer delegate extracts any SAB's backing store
+  // out of band (never detached -- shared) as WriteValue walks the graph.
+  std::vector<std::shared_ptr<v8::BackingStore>> sab_stores;
+  GreenSABSerializerDelegate sab_delegate(&sab_stores);
+  v8::ValueSerializer serializer(iso, &sab_delegate);
   for (uint32_t i = 0; i < transfer_abs.size(); ++i)
     serializer.TransferArrayBuffer(i, transfer_abs[i]);
   std::vector<std::shared_ptr<v8::BackingStore>> stores;
@@ -1248,6 +1404,10 @@ void FnConduitPostToBody(const v8::FunctionCallbackInfo<v8::Value>& args) {
   qm.data.assign(out.first, out.first + out.second);
   std::free(out.first);  // matched deallocation (see FnConduitPostMessage).
   qm.transfers = std::move(stores);
+  // Phase C: hand the out-of-band SAB backing stores across the boundary with
+  // the wire bytes; ConduitDeserializeMsg recreates the SABs on the body side so
+  // both isolates share one backing store.
+  qm.shared_array_buffers = std::move(sab_stores);
   {
     std::lock_guard<std::mutex> lk(ep->msgs_mtx);
     if (ep->closed) return;  // endpoint closed mid-post: drop the message.
