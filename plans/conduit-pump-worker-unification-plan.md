@@ -97,7 +97,60 @@ per event batch; worker re-checks state under its own locks).
 3. DONE — `DriveResumePass`: both `uv_run(GreenIOLoop, NOWAIT)` runs removed (:4676 block → comment; :4705 wait → `std::this_thread::yield()` spin with handoff comment). Daemon is sole gloop caller by construction.
 4. DONE — verified: acceptance ALL_GREEN 10/10 + interference probes (9 modes across 3 probe versions, all COMPLETE; trailing PROBE_HANG only where endpoints deliberately left open = ref'd-arm process-alive, expected) + RPC gate failures=0 + p0 RESOLVED + MSG_CHANNEL/SAB/FA/SPAWN_CONDUIT green + no zombies. Permanent gate `tests/green-threads-conduit/gt_conduit_interference.js` added (acceptance #11).
 
-### Batch 2 — persistent drive worker (the core migration)
+### Batch 2 — persistent drive worker (the core migration) — **SHIPPED**
+ As-built deltas vs the plan text (deviations disclosed; items 1-5 implemented as
+ specified except where noted):
+ - Worker lifecycle: `PersistentDriveWorkerMain` + `EnsurePersistentDriveWorker`
+   (lazy, first persist drive) + `StopPersistentDriveWorkerOnExit` AtExit hook
+   registered BEFORE `StopGloopDaemonOnExit` → runs AFTER the gloop daemon stop and
+   BEFORE `DisposeWorkerIsolatesOnExit` / `DisposeGreenIsolate` (LIFO). Worker is
+   global; main joins only at teardown; per-set ref'd uv handles are the only
+   process-alive dependency.
+ - `GreenResumeSet` reworked: worker-owned parked/handed lists; settle hand-off
+   queue with `handoff_mtx`/`settle_sent`/`all_done`; close chain 2→1→0
+   (`close_count`). `PersistentDriveSetPass` runs on the worker under
+   `ScopeMut(&g_green_mutator_lock)` with burst re-drain via `progressed` (replaces
+   the plan's main-loop re-arm).
+ - Settle values captured into self-contained `GreenIR*` trees + faithful Error
+   recon metadata (`settle_ir`/`settle_err_recon`); `PersistResolveCallerFromIR`
+   rebuilds caller values on emb only (main owns emb).
+ - `GreenCallData` gained `drive_sched` (per-body scheduler binding — one-shot vs
+   persistent reactions cannot cross) + handoff fields; reaction guard routes
+   persistent-sched reactions to the global wake (`g_persist_wake` + dedicated
+   `g_persist_wake_gt`), never touching `r->data`. `GreenIoExecute` reactivate
+   lambda is three-way (persistent wake / one-shot owner / arms fallback); depth
+   probe atomics added. Prime wrapped in the mutator lock.
+ - DEVIATION: `BlockGreenThread` on body green threads omitted — the worker drives
+   bare descriptors; the scheduler's runnable-queue consumer for a blocked list
+   doesn't exist in this path (drain's `EnqueueGlobal` garbage is inert).
+ - DEVIATION: global `g_persist_wake` flag + dedicated `g_persist_wake_gt` replace
+   the plan's per-body `wake_pending` atomics.
+ - DEVIATION: `pending_emb` (bridged emb-Promise reactions) leaked by design in v1
+   — worker `re.release()`s at settle (old `PersistFreeBody` convention). Draining
+   would require the worker entering the emb isolate while the main loop runs
+   concurrently; no Batch 2 surface produces them.
+ - §4.4 landed: `ep->closed`/`ep->aborted` → `std::atomic<bool>` with documented
+   write-once protocol for `abort_msg`; `FnConduitAbort` idempotent (first reason
+   wins); acquire/release ordering documented at each lock-free read site.
+ - Race fixes found by the new gate (worker body first-run vs main-loop
+   close+erase): `ConduitTryDequeueInbound`/`InMsg` missing endpoint → terminal-
+   closed reject (erase happens post-close; returning false would park the body
+   forever); `FnConduitRead`/`FnConduitRecv` dead-backref branch → already-rejected
+   promise with the exact close strings (`...while conn.read() was parked` /
+   `...while conn.recv() was pending`) instead of a TypeError or an undrainable
+   park; `FnWrapEndpoint` unknown/erased id → dead wrapper (null backref) instead
+   of RangeError — deterministic in both race modes.
+ - Risk 5 fix: `spawnDrive` `const res = opts && opts.res` (bare `res` was a
+   ReferenceError).
+ - NOTE: with GT_SHARED_HEAP=1 persistent bodies always run on the shared green
+   isolate (worker-isolate cache is one-shot/RunTasks-only) — pre-existing
+   behavior, unchanged.
+ - Verification (coordinator re-ran independently): acceptance ALL_GREEN 12/12
+   (incl. NEW gt_conduit_worker_drive.js, 9 CHECK-OK, GT_CONDUIT_WORKER_DRIVE_OK
+   failures=0); RPC gate w/ hatch failures=0; p0 RESOLVED; MSG_CHANNEL_OK /
+   MSG_CHANNEL_BODY_OK / SAB_OK / SPAWN_CONDUIT_OK / FA_TRIVIAL_OK; close-repro
+   10/10 deterministic (was 4/6 flaky TypeError); no zombie nodes; binary matches
+   tree (ninja no-op).
 1. `PersistentDriveState` (global, worker-owned): one OS worker thread + one
    `vi::GreenScheduler` (created at first persist drive, `g_persistent_drive_scheduler`;
    process-lifetime like the daemon). Worker loop: for each live set (round-robin),
@@ -192,9 +245,10 @@ only" because `ep->aborted/closed` are read WITHOUT the conduit lock. Migration:
 ## 6. Gates
 
 - Batch 1: SHIPPED — full suite at 11/11 (acceptance incl. new gt_conduit_interference.js gate + one-shot gates); not merely behavior-identical: the pump wedge is fixed.
-- Batch 2: conduit suite (ph0-ph4c FIFO/bidi/backpressure) + interference probe
-  (/tmp/gt_conduit_interference.js → must complete) + message-channel gates +
-  spawnConduit/spawnDrive handles unchanged.
+- Batch 2: SHIPPED — acceptance 12/12 (ph0-ph4c FIFO/bidi/backpressure, proxy,
+  cyclic, rpc-skip, interference, NEW gt_conduit_worker_drive.js) + RPC gate w/
+  hatch failures=0 + p0 RESOLVED + message-channel gates + SAB + SPAWN_CONDUIT_OK
+  + FA_TRIVIAL_OK; spawnConduit/spawnDrive handles unchanged.
 - Batch 3: NEW gt_conduit_require.js (conduit body requires fs/os, streams through
   endpoint, RPC round-trips while parked/resumed) + gt_green_require_bridge.js
   (one-shot RPC, with hatch) + full regression.

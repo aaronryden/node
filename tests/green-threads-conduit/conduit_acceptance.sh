@@ -85,6 +85,11 @@ run_one "rpc:green-require-bridge" "$SUITE_DIR/gt_green_require_bridge.js" "GT_G
 # shipping configuration; no hatch. A wedged pump hangs the drive and the gate's
 # watchdog exits 3 with the FAIL token, so run_one fails on regression.
 run_one "interference:conduit-oneshot-wedge" "$SUITE_DIR/gt_conduit_interference.js" "GT_CONDUIT_INTERFERENCE_OK"
+# Batch 2: persistent drive off the main thread (global drive worker). Exercises
+# every cross-thread seam: settle handoff (GreenIR -> main rebuild), Error recon,
+# arm-cb -> worker wake, close/abort cancellation of parked reads (lock-free
+# atomics), concurrent sets, spawnDrive multi-body, depth probe.
+run_one "worker:drive-off-main" "$SUITE_DIR/gt_conduit_worker_drive.js" "GT_CONDUIT_WORKER_DRIVE_OK"
 
 echo
 echo "--- per-harness results ---"

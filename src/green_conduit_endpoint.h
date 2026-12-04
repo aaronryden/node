@@ -59,13 +59,16 @@ void InstallGreenConduitGlobals(v8::Local<v8::Context> green_ctx,
                                 v8::Isolate* green_iso);
 
 // --- Phase 3 inbound read bridge (defined in green_conduit_endpoint.cc) -------
-// Main-loop only. Consume one buffered inbound chunk for `id`: returns true when
-// a read is ready and fills *out with the payload (possibly empty) and *eof with
-// whether this is an EOF delivery (empty *out + *eof == true). Returns false when
-// the endpoint has nothing buffered (the parked body stays parked).
+// Called from the persistent-drive worker's pass (Batch 2). Consume one buffered
+// inbound chunk for `id`: returns true when a read is ready and fills *out with
+// the payload (possibly empty) and *eof with whether this is an EOF delivery
+// (empty *out + *eof == true). Returns false when the endpoint has nothing
+// buffered (the parked body stays parked). ep->aborted/ep->closed are atomic:
+// the main loop writes them, the worker reads them lock-free (acquire).
 bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject, bool* aborted);
 // Non-blocking abort peek: true when `id`'s endpoint was hard-aborted, and *out
-// carries the abort reason. Read on the main loop only, no conduit lock.
+// carries the abort reason. Runs on the worker, no conduit lock (ep->aborted is
+// atomic; FnConduitAbort is idempotent so the msg read is race-free).
 bool ConduitEndpointAborted(int64_t id, std::string& out);
 // Non-blocking peek: true when `id` holds a buffered chunk or a pending EOF.
 bool ConduitPeekInbound(int64_t id);
@@ -75,8 +78,8 @@ bool ConduitPeekInbound(int64_t id);
 // returns true when a message (or a terminal reject) is ready. *out receives the
 // neutral wire bytes (+ out-of-band BackingStores) for the receiving side to
 // deserialize in ITS OWN green context. Mirror of ConduitTryDequeueInbound:
-// ep->aborted/ep->closed are read WITHOUT the conduit lock (main-loop thread
-// only), msgs_mtx serializes the dequeues against the main-loop poster.
+// ep->aborted/ep->closed are atomic (main-loop writer, worker lock-free reader),
+// msgs_mtx serializes the dequeues against the main-loop poster.
 bool ConduitTryDequeueInMsg(int64_t id, GreenQueuedMessage& out,
                             std::string& abort_msg, bool* reject, bool* aborted);
 // Deserialize one queued message's neutral wire bytes into `out` ON THE CALLING
@@ -106,7 +109,7 @@ bool GreenSerializeValue(v8::Isolate* iso, v8::Local<v8::Context> ctx,
 // main-posted message is queued yet. Runs green (called from the conduit
 // wrapper's recv() method while the body executes): returns a fresh green
 // Promise that parks the body until the main loop posts to the endpoint and
-// re-arms the drive set; the owning DriveResumePass dequeues + deserializes and
+// re-arms the drive set; the worker's drive pass dequeues + deserializes and
 // resolves it into the body's own queue. Mirrors GreenStartInboundRead.
 v8::Local<v8::Promise> GreenStartInMsgRecv(v8::Isolate* green, int64_t id);
 
@@ -122,16 +125,17 @@ v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id);
 // that has exceeded the endpoint's outbound budget. Runs green (called from the
 // conduit wrapper's write() method while the body executes): returns a fresh
 // green Promise that parks the body until the main loop relays out_pipe onto res
-// (res 'drain' frees capacity) and re-arms the drive set; DriveResumePass resolves
-// it and the body proceeds. Mirrors GreenStartInboundRead. Returns an EMPTY
-// Local<Promise> (no park) when there is no driving green body -- the caller then
-// falls back to the passive enqueue-and-return-true path, so non-body writes (and
-// non-awaited write() results) are unchanged.
+// (res 'drain' frees capacity) and re-arms the drive set; the worker's drive pass
+// resolves it and the body proceeds. Mirrors GreenStartInboundRead. Returns an
+// EMPTY Local<Promise> (no park) when there is no driving green body -- the
+// caller then falls back to the passive enqueue-and-return-true path, so
+// non-body writes (and non-awaited write() results) are unchanged.
 v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id);
-// Arm every persistent drive set so its DriveResumePass re-checks inbound. The
-// conduit feed calls this (main-loop thread only) after pushing a chunk onto an
-// endpoint's in_pipe; the actual resolve + checkpoint still run on each set's
-// owning main-loop arm callback, so inbound resume stays owner-local.
+// Arm every persistent drive set so the worker's drive pass re-checks inbound.
+// The conduit feed calls this (main-loop thread only) after pushing a chunk onto
+// an endpoint's in_pipe; the arm callback wakes the global persistent-drive
+// worker (Batch 2), whose pass resolves the parked body on the worker thread --
+// the main loop never runs a drive pass.
 void GreenPersistArmAll();
 
 }  // namespace node

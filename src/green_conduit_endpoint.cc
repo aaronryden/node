@@ -206,14 +206,23 @@ class GreenSABDeserializerDelegate : public v8::ValueDeserializer::Delegate {
 
 struct GreenConduitEndpoint {
   int64_t id = 0;
-  bool closed = false;
+  // Cross-thread state flags (Batch 2): the persistent-drive WORKER reads these
+  // lock-free in its pass (ConduitTryDequeueInbound / ConduitEndpointAborted /
+  // ConduitTryDequeueInMsg run on the worker thread), while the main loop writes
+  // them (FnConduitClose / FnConduitAbort). Atomic acquire/release pairs give the
+  // worker a stable view without holding out_mtx under the dequeue paths (and
+  // without ever taking a conduit lock under the scheduler's react_mutex_).
+  std::atomic<bool> closed{false};
   // Hard-abort flag (abort/cancel). Set by FnConduitAbort on the main loop
-  // BEFORE it arms the drive set, so the owning DriveResumePass rejects the
-  // body's parked read()/write() with a faithful Error instead of the graceful
-  // null (EOF) or drain-resolve. Opposite of closed: closed rejects parked
-  // reads with a plain 'closed' string; aborted rejects with the caller's msg
-  // as a real Error. Read back on the main loop only (no conduit lock needed).
-  bool aborted = false;
+  // BEFORE it arms the drive set, so the worker's pass rejects the body's
+  // parked read()/write() with a faithful Error instead of the graceful null
+  // (EOF) or drain-resolve. Opposite of closed: closed rejects parked reads
+  // with a plain 'closed' string; aborted rejects with the caller's msg as a
+  // real Error. abort_msg protocol: written ONCE under out_mtx BEFORE
+  // aborted.store(release) (FnConduitAbort is idempotent -- the first reason
+  // wins), so a reader that observes aborted==true via acquire may read
+  // abort_msg without a lock (no concurrent writer can exist).
+  std::atomic<bool> aborted{false};
   std::string abort_msg;  // reason carried across the boundary on abort (no Handle)
   bool stream_active = false;  // bound to a res on the main loop (Phase 2)
   uint64_t budget = 65536;     // max bytes actively backed to res (hard force-park floor in BOTH modes)
@@ -426,7 +435,7 @@ static void DeliverPendingMessages(GreenConduitEndpoint* ep, v8::Isolate* iso) {
   v8::Local<v8::Function> fn =
       v8::Local<v8::Function>::New(iso, ep->msg_deliver_fn);
   for (GreenQueuedMessage& item : items) {
-    if (ep->closed) break;
+    if (ep->closed.load(std::memory_order_acquire)) break;
     v8::Local<v8::Value> msg;
     {
       // Phase C: recreate any SharedArrayBuffers from their out-of-band backing
@@ -519,7 +528,7 @@ static void FnConduitDrainInternal(const v8::FunctionCallbackInfo<v8::Value>& ar
   auto ep = LookupEndpoint(id);
   if (ep) {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
-    if (!ep->closed && ep->stream_active) {
+    if (!ep->closed.load(std::memory_order_acquire) && ep->stream_active) {
       items.swap(ep->out_pipe);
       ep->out_bytes = 0;
       while (!ep->out_overflow.empty() &&
@@ -575,7 +584,7 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
   bool over_budget = false;
   {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
-    if (ep->closed) {
+    if (ep->closed.load(std::memory_order_acquire)) {
       args.GetReturnValue().SetFalse();
       return;
     }
@@ -697,19 +706,20 @@ void FnConduitClose(const v8::FunctionCallbackInfo<v8::Value>& args) {
     // Idempotent: if the arm is already closing, do not close it twice (the
     // double-close that fired SIGABRT). Closing is async; the arm stays live
     // for the pending close to finish.
-    if (ep->closed) {
+    if (ep->closed.load(std::memory_order_acquire)) {
       args.GetReturnValue().SetUndefined();
       return;
     }
-    ep->closed = true;
+    ep->closed.store(true, std::memory_order_release);
     ep->arm_ok = false;
     uv_close(reinterpret_cast<uv_handle_t*>(&ep->arm), FnConduitArmCloseCb);
   }
   // Cancellation: a read parked on this endpoint (or any endpoint) now sees
-  // ep->closed on the next DriveResumePass and rejects instead of blocking on
-  // EOF. Arm every persistent drive set so that pass runs on the next tick.
-  // Runs on the main loop; the arm wake + body settle are deferred, so nothing
-  // nests into the drive, and it never takes the scheduler's react_mutex_.
+  // ep->closed (atomic) on the worker's next drive pass and rejects instead of
+  // blocking on EOF. Arm every persistent drive set so the worker wakes and
+  // runs that pass. Runs on the main loop; the arm cb only sets the wake flag +
+  // Reactivates the wake descriptor, so nothing nests into the drive and no
+  // scheduler react_mutex_ is taken here.
   GreenPersistArmAll();
   args.GetReturnValue().SetUndefined();
 }
@@ -788,7 +798,7 @@ void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
     overflow_bytes = ep->overflow_bytes;
     delivered = ep->delivered;
     stream_active = ep->stream_active;
-    closed = ep->closed;
+    closed = ep->closed.load(std::memory_order_acquire);
     budget = ep->budget;
     mode = ep->mode;
     downserver_paused = ep->downserver_paused;
@@ -816,7 +826,7 @@ void FnCreateEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
   int64_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
   auto ep = std::make_shared<GreenConduitEndpoint>();
   ep->id = id;
-  ep->closed = false;
+  ep->closed.store(false, std::memory_order_release);
   // Mode is a construction-time property (plan §3.1): endpoint creation runs on
   // the main loop single-threaded, so a plain assignment is race-free. Default
   // kBudgetDepth keeps every existing caller/test/example byte-for-byte unchanged.
@@ -855,10 +865,16 @@ void FnWrapEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
       static_cast<double>(args[0]->NumberValue(ctx).ToChecked()));
   auto ep = LookupEndpoint(id);
   if (ep == nullptr) {
-    iso->ThrowException(v8::Exception::RangeError(
-        v8::String::NewFromUtf8(iso, "unknown conduit endpoint id",
-                                v8::NewStringType::kNormal)
-            .ToLocalChecked()));
+    // Unknown/erased id: build a DEAD wrapper (null backref, id field only)
+    // instead of throwing. The endpoint is (or was) terminal-closed, and every
+    // method on this wrapper resolves EndpointFrom to null and takes the
+    // terminal-close path (read/recv reject with the close string; write and
+    // friends report not-bound). This keeps the drive worker's body first-run
+    // deterministic when main-loop close+erase lands between __drive_persist
+    // and the body's first statement: the body observes the same terminal
+    // rejection either way, instead of a WRAP-time RangeError that races the
+    // erase.
+    args.GetReturnValue().Set(BuildWrapper(iso, ctx, id, nullptr));
     return;
   }
   args.GetReturnValue().Set(BuildWrapper(iso, ctx, id, ep.get()));
@@ -880,14 +896,30 @@ void FnWrapEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
 // never under the scheduler react_mutex_.
 bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* reject, bool* aborted) {
   auto ep = LookupEndpoint(id);
-  if (ep == nullptr) return false;
+  // Endpoint GONE from the table == terminal closed: the only erase site is
+  // FnConduitArmCloseCb, which runs after FnConduitClose scheduled uv_close.
+  // The worker's pass can run AFTER that erase (the main-loop close cb and the
+  // worker's wake race with no ordering guarantee -- the old main-thread pass
+  // won that race by construction; the worker does not), so a missing endpoint
+  // must reject the parked read exactly like the closed branch below, never
+  // return false (which would leave the body parked on a dead connection
+  // forever).
+  if (ep == nullptr) {
+    *reject = true;
+    *eof = false;
+    *aborted = false;
+    out = "conduit endpoint closed while conn.read() was parked";
+    return true;
+  }
   // Abort/cancel takes precedence over everything: the connection was torn down
   // hard mid-read, so the parked read() must REJECT (throw), not resolve. The
-  // caller's message is carried across via *out so DriveResumePass can rebuild a
-  // faithful Error. ep->aborted/abort_msg are written on the main loop by
-  // FnConduitAbort (before it arms the drive) and read here on the main loop, so
-  // no conduit lock is needed and no lock is ever taken under react_mutex_.
-  if (ep->aborted) {
+  // caller's message is carried across via *out so the worker's pass can rebuild
+  // a faithful Error. ep->aborted/abort_msg are written on the main loop by
+  // FnConduitAbort (idempotent; msg first, then aborted.store(release) under
+  // out_mtx) and read HERE on the persistent-drive worker: the acquire load of
+  // aborted orders the msg write before the lock-free read, no conduit lock is
+  // needed, and no lock is ever taken under react_mutex_.
+  if (ep->aborted.load(std::memory_order_acquire)) {
     *reject = true;
     *eof = false;
     *aborted = true;
@@ -896,10 +928,11 @@ bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* rej
   }
   // Cancellation: a read parked on an endpoint that has since been closed must
   // reject rather than block on EOF -- the connection was torn down mid-read.
-  // ep->closed is written only on the main loop (FnConduitClose), the same
-  // thread this runs on, so the read is race-free without taking out_mtx here
-  // (and avoids holding in_mtx + out_mtx together, preserving lock order).
-  if (ep->closed) {
+  // ep->closed is written on the main loop (FnConduitClose) and read HERE on
+  // the persistent-drive worker: the atomic acquire load is race-free without
+  // taking out_mtx (and avoids holding in_mtx + out_mtx together, preserving
+  // lock order).
+  if (ep->closed.load(std::memory_order_acquire)) {
     *reject = true;
     *eof = false;
     *aborted = false;
@@ -924,13 +957,14 @@ bool ConduitTryDequeueInbound(int64_t id, std::string& out, bool* eof, bool* rej
 }
 
 // Non-blocking abort peek: true when `id`'s endpoint was hard-aborted, and *out
-// carries the caller's abort reason. Read on the main loop only (matches the
-// DriveResumePass outbound loop), no conduit lock -- ep->aborted/abort_msg are
-// main-loop-only.
+// carries the caller's abort reason. Runs on the persistent-drive worker (the
+// pass's outbound loop), no conduit lock -- ep->aborted is atomic (acquire load
+// orders the main loop's msg write before this lock-free read; FnConduitAbort
+// is idempotent, so no concurrent writer can exist).
 bool ConduitEndpointAborted(int64_t id, std::string& out) {
   auto ep = LookupEndpoint(id);
   if (ep == nullptr) return false;
-  if (ep->aborted) { out = ep->abort_msg; return true; }
+  if (ep->aborted.load(std::memory_order_acquire)) { out = ep->abort_msg; return true; }
   return false;
 }
 
@@ -955,6 +989,34 @@ void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args) {
   GreenConduitEndpoint* ep =
       EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
   if (ep == nullptr) {
+    // Terminal-closed read. EndpointFrom returns null in two cases: the
+    // receiver is not a wrapper (no id field), or the wrapper's endpoint is
+    // GONE from the table -- erased by FnConduitArmCloseCb after close(),
+    // the same terminal state the drive pass's dequeue reports as "closed
+    // while parked". The persistent drive worker now runs body statements
+    // concurrently with main-loop close+erase, so a read() landing after the
+    // erase is a normal terminal outcome, not a programming error: for a
+    // wrapper that still carries its id, return an ALREADY-REJECTED promise
+    // with the exact close string (plain-data string -- the pass's graceful
+    // reject uses the same value, and strings survive the settle-value copy
+    // byte-for-byte). Rejecting immediately rather than queuing a park is
+    // deliberate: the endpoint is gone, so no feed/close/abort can ever wake
+    // the worker to dequeue this read -- a parked read would hang forever.
+    v8::Local<v8::Object> self = v8::Local<v8::Object>::Cast(args.This());
+    if (self->InternalFieldCount() > 0) {
+      v8::Local<v8::External> id_ext =
+          v8::Local<v8::External>::Cast(self->GetInternalField(0));
+      if (id_ext->IsExternal()) {
+        v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+        v8::Local<v8::Promise::Resolver> res;
+        if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return;
+        res->Reject(ctx, v8::String::NewFromUtf8(
+            iso, "conduit endpoint closed while conn.read() was parked",
+            v8::NewStringType::kNormal).ToLocalChecked());
+        args.GetReturnValue().Set(res->GetPromise());
+        return;
+      }
+    }
     ThrowConduitError(iso, "conduit endpoint wrapper is not bound to an endpoint");
     return;
   }
@@ -1045,13 +1107,19 @@ void FnConduitAbort(const v8::FunctionCallbackInfo<v8::Value>& args) {
   }
   auto ep = LookupEndpoint(id);
   if (ep == nullptr) return;  // unknown/closed endpoint: nothing to abort.
-  // Mark aborted (and cache the reason) BEFORE arming so the armed DriveResumePass
+  // Mark aborted (and cache the reason) BEFORE arming so the armed drive pass
   // sees it and rejects parked bodies. Set under out_mtx, same convention as
   // FnConduitClose writes closed -- never held across GreenPersistArmAll.
+  // Idempotent: the first reason wins -- abort_msg is written BEFORE the
+  // release store of aborted, so lock-free readers (the worker's dequeue paths)
+  // can never observe a half-updated state, and a second abort cannot race a
+  // reader by overwriting the msg.
   {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
-    ep->aborted = true;
-    ep->abort_msg = msg;
+    if (!ep->aborted.load(std::memory_order_acquire)) {
+      ep->abort_msg = msg;
+      ep->aborted.store(true, std::memory_order_release);
+    }
   }
   GreenPersistArmAll();
   args.GetReturnValue().SetUndefined();
@@ -1167,7 +1235,7 @@ void FnConduitPostMessage(const v8::FunctionCallbackInfo<v8::Value>& args) {
   qm.shared_array_buffers = std::move(sab_stores);
   {
     std::lock_guard<std::mutex> lk(ep->msgs_mtx);
-    if (ep->closed) return;  // endpoint closed mid-post: drop the message.
+    if (ep->closed.load(std::memory_order_acquire)) return;  // endpoint closed mid-post: drop the message.
     ep->pending_msgs.push_back(std::move(qm));
   }
   // Wake the main loop through the SAME conduit wake path FnConduitWrite
@@ -1262,24 +1330,32 @@ bool GreenSerializeValue(v8::Isolate* iso, v8::Local<v8::Context> ctx,
 // Pull the next main-posted message for `id` off pending_in_msgs. Returns true
 // when a recv is ready: *out carries the neutral wire bytes, or *reject marks a
 // terminal state (a hard abort -- *abort_msg carries the reason -- or a closed
-// endpoint). Same main-loop-thread assumption as ConduitTryDequeueInbound for
-// the lock-free ep->aborted/ep->closed reads; msgs_mtx serializes the dequeues
-// (main-loop poster vs. body-side consumer) and is never held across any V8
-// call or uv_async_send.
+// endpoint). ep->aborted/ep->closed are atomic: the main loop writes them
+// (FnConduitAbort idempotent / FnConduitClose), the persistent-drive worker
+// reads them here lock-free (acquire loads order the writes); msgs_mtx
+// serializes the dequeues (main-loop poster vs. body-side consumer) and is
+// never held across any V8 call or uv_async_send.
 bool ConduitTryDequeueInMsg(int64_t id, GreenQueuedMessage& out,
                             std::string& abort_msg, bool* reject, bool* aborted) {
   auto ep = LookupEndpoint(id);
-  if (ep == nullptr) return false;
+  // Endpoint GONE == terminal closed (same erase-after-close race as
+  // ConduitTryDequeueInbound): reject the parked recv instead of leaving the
+  // body parked on a dead connection.
+  if (ep == nullptr) {
+    *reject = true;
+    *aborted = false;
+    return true;
+  }
   // Abort/cancel takes precedence (mirror of the inbound read): the parked
   // recv() must REJECT with a faithful Error, not resolve.
-  if (ep->aborted) {
+  if (ep->aborted.load(std::memory_order_acquire)) {
     *reject = true;
     *aborted = true;
     abort_msg = ep->abort_msg;
     return true;
   }
   // Graceful close: reject (mirror of the inbound read's closed branch).
-  if (ep->closed) {
+  if (ep->closed.load(std::memory_order_acquire)) {
     *reject = true;
     *aborted = false;
     return true;
@@ -1311,6 +1387,25 @@ void FnConduitRecv(const v8::FunctionCallbackInfo<v8::Value>& args) {
   GreenConduitEndpoint* ep =
       EndpointFrom(v8::Local<v8::Object>::Cast(args.This()));
   if (ep == nullptr) {
+    // Terminal-closed recv (mirror of FnConduitRead's dead branch): the
+    // endpoint was erased after close -- reject immediately with the exact
+    // close string the pass's msgs dequeue uses, never queue a park that no
+    // wake can ever drain. A receiver with no id field is genuine misuse.
+    v8::Local<v8::Object> self = v8::Local<v8::Object>::Cast(args.This());
+    if (self->InternalFieldCount() > 0) {
+      v8::Local<v8::External> id_ext =
+          v8::Local<v8::External>::Cast(self->GetInternalField(0));
+      if (id_ext->IsExternal()) {
+        v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+        v8::Local<v8::Promise::Resolver> res;
+        if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return;
+        res->Reject(ctx, v8::String::NewFromUtf8(
+            iso, "conduit endpoint closed while conn.recv() was pending",
+            v8::NewStringType::kNormal).ToLocalChecked());
+        args.GetReturnValue().Set(res->GetPromise());
+        return;
+      }
+    }
     ThrowConduitError(iso, "conduit endpoint wrapper is not bound to an endpoint");
     return;
   }
@@ -1454,7 +1549,7 @@ void FnConduitPostToBody(const v8::FunctionCallbackInfo<v8::Value>& args) {
   qm.shared_array_buffers = std::move(sab_stores);
   {
     std::lock_guard<std::mutex> lk(ep->msgs_mtx);
-    if (ep->closed) return;  // endpoint closed mid-post: drop the message.
+    if (ep->closed.load(std::memory_order_acquire)) return;  // endpoint closed mid-post: drop the message.
     ep->pending_in_msgs.push_back(std::move(qm));
   }
   // Wake the parked body: the owning DriveResumePass (main-loop arm callback)
