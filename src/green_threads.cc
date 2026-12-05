@@ -7090,53 +7090,6 @@ static GreenCallData* SetupAndRunAsyncBody(Isolate* emb, Local<Context> ctx,
   return data;
 }
 
-// True when `fn`'s own closure scope actually references a bridled module -- an
-// OBJECT or ARRAY whose members are native/function-bearing (the `os`/`path`/
-// `crypto`/`fs` namespaces, the `green_threads` binding, a captured Node module,
-// ...). Such a value's members live on the embedding isolate and cannot be copied
-// into a green realm: a green-async body that captures one would resolve the free
-// variable against the fresh green realm, whose native-context root is null, so
-// ANY property/method access (os.pid, fs.writeFile, crypto.randomBytes) FATALs
-// with GetRootForNonJSReceiver. The fix (per the doc block above this section) is
-// to run those bodies on the embedding realm where the modules have valid native
-// contexts. A bare captured function (is_fn: re-parsed into fresh green code) and
-// a bare primitive captured value (is_fn=false plain lift) are BOTH green-safe, so
-// only the object/array-with-function-members case flags the embedding realm.
-//
-// The fork FLATTENS nested functions, so the body's closure context is the
-// enclosing module scope -- which would over-capture unreferenced `os`/`fs`/`g`
-// (a gtRead-only body would inherit them and be wrongly routed). Rather than walk
-// scope info, the body's own SOURCE is used as the ground-truth for what it
-// actually references: only a bridled module used with member/index access (or
-// via `require('os')`) forces routing. Route async bodies that genuinely reference
-// a bridled Node core module
-// (os/path/crypto/fs/assert) to the embedding realm, where those modules have
-// valid native contexts. Pure-compute async bodies stay green for parallel
-// drive. Per-body detection (compile-free scope info, accounting for the fork
-// flatten + lazy bodies) lives in DetectEmbeddingRealm (green_threads_gc.cc).
-static bool BodyNeedsEmbeddingRealm(Isolate* emb, Local<Context> ctx,
-                                    Local<Function> fn) {
-  // Lever-1 opt-in: GT_FORCE_GREEN_REQUIRE routes require-ing bodies to the
-  // GREEN realm, where the RPC bridge (GreenBridgeRequireRpc) services
-  // require()/bridged calls through the pump thread instead of entering emb
-  // from the drive worker. The default (emb-realm routing) stays until
-  // promise-result bridging lands; flipping it is a later phase.
-  //
-  // v1 limits of the forced-green combo (unsupported, documented):
-  //   - The RPC surface is VALUE-COPY only: live embedding objects (streams,
-  //     `res`, sockets) cannot cross to the green body meaningfully -- they
-  //     arrive as property snapshots (cyclic refs flattened by the GreenCapture
-  //     cycle fix), and green functions passed as call args throw
-  //     "args not cloneable". gt_parallel_proxy.js (bodies write a live `res`)
-  //     is an emb-routing harness: running it with the hatch hits its watchdog,
-  //     by design. Acceptance runs WITHOUT the hatch (shipping configuration);
-  //     the RPC gate self-skips there.
-  //   - Promise-returning methods surface the v1 honest RPC error (T6 of
-  //     gt_green_require_bridge.js), not a bridged await.
-  if (getenv("GT_FORCE_GREEN_REQUIRE") != nullptr) return false;
-  return DetectEmbeddingRealm(emb, fn);
-}
-
 // Green scheduler entry point: drives a single green thread's JavaScript body.
 //
 // @param isolate The V8 internal isolate the green thread was created with.
@@ -7547,21 +7500,14 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     args_copier.dst = green_isolate_ret;
     for (uint32_t i = 0; i < n; i++) {
       if (GTIsAsyncFunction(isolate, fns[i])) {
-        // Async body: if it captures a bridled embedding module (os/path/crypto/
-        // fs/...), the fresh green realm's native-context root is null and ANY
-        // property/method access on that module FATALs (GetRootForNonJSReceiver).
-        // Run THOSE bodies on the embedding realm (SetupAndRunAsyncBody), where
-        // the modules are real -- fs.writeFile, crypto.randomBytes, etc. work
-        // there. Pure-compute async bodies (no bridled closure) stay green for
-        // parallel drive on the green isolate.
-        if (BodyNeedsEmbeddingRealm(isolate, ctx, fns[i])) {
-          datas[i] = SetupAndRunAsyncBody(isolate, ctx, fns[i], task_arrays[i]);
-          continue;
-        }
         // Async body runs GREEN on the green isolate (Option C): its control
         // flow stays green and `await` parks it cooperatively; the async drive
         // loop below resumes it. Arguments are copied green (like sync bodies)
         // so the body touches only the green heap.
+        // Batch 6 flip: require()-ing async bodies are green BY DEFAULT too --
+        // the RPC bridge (GreenBridgeRequireRpc, serviced by the pump thread)
+        // services require()/bridled-module calls through the eagerly captured
+        // embedding loader above, so no emb-realm routing remains on this path.
         // Stage 1 per-worker isolates: with GT_ASYNC_WORKER_ISOLATES, round-robin
         // body i onto its owning worker isolate so the drive loop processes each
         // isolate's bodies in one partition (see DriveGreenAsyncBodiesParallel).
@@ -9331,16 +9277,11 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   {
     ScopeMut mutator(&g_green_mutator_lock);
     for (uint32_t i = 0; i < n; i++) {
-      // A body that captures a bridled Node core module (os/path/crypto/fs/...)
-      // resolves its members against the green realm, whose native-context root is
-      // null -> any member access FATALs, so route those onto the embedding realm
-      // (SetupAndRunAsyncBody), where Node's async bindings live; they settle through
-      // Node's loop and are not persisted. Pure gtRead bodies stay green and are
-      // driven persistently below.
-      if (BodyNeedsEmbeddingRealm(isolate, ctx, fns[i])) {
-        datas[i] = SetupAndRunAsyncBody(isolate, ctx, fns[i], task_arrays[i]);
-        continue;
-      }
+      // Batch 6 flip: every persistent/conduit body runs GREEN by default,
+      // require()-ing bodies included -- the detached-mode RPC service arms
+      // while a persistent set is live and services require()/bridled calls
+      // through the captured embedding loader, so no emb-realm routing remains
+      // on this path.
       Isolate* body_green = green;
       if (per_worker && g_worker_isolate_count > 0) {
         int idx = static_cast<int>(i) % g_worker_isolate_count;
@@ -9371,9 +9312,10 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   }
 
   if (parked.empty()) {
-    // No green-async bodies (every task routed to the embedding realm): nothing
-    // to publish -- the emb-realm bodies settle through their own reactions on
-    // the normal Node loop.
+    // No bodies to park: reachable only with an empty tasks array (Batch 6
+    // flip -- every persistent body is green-async now, so none take an
+    // emb-realm route anymore). Nothing to publish; hand back the empty rows
+    // and release the drive-count claim.
     if (g_persistent_drive_count.load(std::memory_order_acquire) > 0)
       g_persistent_drive_count.fetch_sub(1, std::memory_order_release);
     args.GetReturnValue().Set(rows);

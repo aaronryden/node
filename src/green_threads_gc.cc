@@ -45,11 +45,13 @@ M2ForcedGCMode M2ParseForcedGCEnv() {
 
 // Whether `emb_fn` is a JavaScript async function (async function, async arrow,
 // async generator, or async concise method). Detected from the SharedFunctionInfo's
-// FunctionKind so an async body can be routed to the embedding realm -- where
-// Node's async I/O bindings (setTimeout / process / require) actually live --
-// WITHOUT running it. Running the head just to observe a returned Promise would
-// double-execute the synchronous prefix and steal green-isolate parallelism from
-// genuinely synchronous bodies, so the check is a static FunctionKind read.
+// FunctionKind so an async body splits onto the cooperative green-async drive
+// (park/resume across ticks) WITHOUT running it. Running the head just to
+// observe a returned Promise would double-execute the synchronous prefix and
+// steal green-isolate parallelism from genuinely synchronous bodies, so the
+// check is a static FunctionKind read. Serial mode (GT_SHARED_HEAP=0) still
+// uses it to route async bodies to the embedding isolate, where Node's async
+// I/O bindings (setTimeout / process / require) actually live.
 bool GTIsAsyncFunction(v8::Isolate* /*emb_isolate*/,
                        v8::Local<v8::Function> emb_fn) {
   v8::Function* emb_fn_ptr = *emb_fn;
@@ -277,161 +279,5 @@ void CaptureGreenClosureValues(
       ctx = ctx->previous();
     }
   }
-}
-
-// BodyNeedsEmbeddingRealm routes an async-drive body to the embedding realm only
-// when its source genuinely touches a bridled Node core module (os/path/crypto/
-// fs/assert, process, http, ...) whose members (os.tmpdir, path.join,
-// crypto.randomBytes, fs.writeFile, process.env, ...) live on the embedding
-// realm and would FATAL (native-context root null -> GetRootForNonJSReceiver
-// null-root) if resolved green. Pure-compute async bodies (gtRead-only, plain
-// objects, numbers) are not routed and stay green for parallel drive.
-//
-// The fork FLATTENS nested functions, so a body's closure context is the
-// enclosing module scope -- which over-captures unreferenced os/path/fs and would
-// wrongly flag even a gtRead-only body. The stripped V8 build has no accessible
-// ScriptData / bytecode-symbol / FunctionScope free-var API for the uncompiled
-// (lazy) async body, so the body's own SOURCE is the ground-truth for what it
-// actually references. A bare `return os` load already resolves green, so only a
-// bridled module used with member/index access (`.x` / `[x]`) or a call, or via
-// `require('os')`, forces the emb routing.
-static const std::vector<std::string>& BridgedModuleNames() {
-  static const std::vector<std::string> names = {
-      "os", "path", "crypto", "fs", "assert", "process", "performance",
-      "http", "https", "net", "stream", "util", "events", "readline",
-      "zlib", "dgram", "tls", "child_process", "buffer", "url", "vm", "worker_threads"};
-  return names;
-}
-
-// Strip strings, template literals and comments, then scan tokens for a bridged
-// module name used with member/index access or a call (`.x`, `[x]`, `(args)`).
-// A bare `return os` load already resolves green, so it is NOT routed. Also
-// flags `require('os')` so bodies that grab a bridled module and stash it before
-// use still reach the embedding realm. Skips single/double quotes, template
-// back-ticks, // and /* */ comments, and line continuations inside strings.
-static bool BodyUsesBridgedModule(const std::string& source) {
-  const std::vector<std::string>& bridges = BridgedModuleNames();
-  const size_t n = source.size();
-  bool in_single = false, in_double = false, in_template = false,
-       in_line_comment = false, in_block_comment = false;
-  for (size_t i = 0; i < n; ++i) {
-    char c = source[i];
-    char d = (i + 1 < n) ? source[i + 1] : '\0';
-    if (in_line_comment) {
-      if (c == '\n') in_line_comment = false;
-      continue;
-    }
-    if (in_block_comment) {
-      if (c == '*' && d == '/') { in_block_comment = false; ++i; }
-      continue;
-    }
-    if (in_single) { if (c == '\\') { ++i; continue; } if (c == '\n') in_single = false; continue; }
-    if (in_double) { if (c == '\\') { ++i; continue; } if (c == '\n') in_double = false; continue; }
-    if (in_template) { if (c == '\\') { ++i; continue; } if (c == '`') in_template = false; continue; }
-    if (c == '/' && d == '/') { in_line_comment = true; continue; }
-    if (c == '/' && d == '*') { in_block_comment = true; ++i; continue; }
-    if (c == '\'') { in_single = true; continue; }
-    if (c == '"') { in_double = true; continue; }
-    if (c == '`') { in_template = true; continue; }
-    bool is_ident = (c == '_' || c == '$' ||
-                     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                     (c >= '0' && c <= '9'));
-    if (!is_ident) continue;
-    size_t j = i;
-    while (j < n && (source[j] == '_' || source[j] == '$' ||
-                     (source[j] >= 'a' && source[j] <= 'z') ||
-                     (source[j] >= 'A' && source[j] <= 'Z') ||
-                     (source[j] >= '0' && source[j] <= '9')))
-      ++j;
-    std::string ident = source.substr(i, j - i);
-    bool is_call_or_member = false;
-    bool is_require_call = false;
-    // Peek past whitespace for a member/index/call operator (test the char
-    // immediately following the identifier, not only whitespace-separated ones).
-    {
-      size_t k = j;
-      while (k < n && (source[k] == ' ' || source[k] == '\t' ||
-                       source[k] == '\n' || source[k] == '\r'))
-        ++k;
-      if (k < n && (source[k] == '.' || source[k] == '(' || source[k] == '['))
-        is_call_or_member = true;
-      // require must be followed by '(' (NOT d, which is source[i+1] -- the
-      // identifier's 2nd char, so a 'require(' check there is dead code).
-      is_require_call = (k < n && source[k] == '(');
-    }
-    // require('os') / require("os") / require(`os`)
-    bool is_require = (ident == "require");
-    if (is_require && is_require_call) {
-      bool found_literal = false, found_bridged = false;
-      for (size_t k = i + 1; k < n && source[k] != ')'; ++k) {
-        if ((source[k] == '\'' || source[k] == '"' || source[k] == '`')) {
-          found_literal = true;
-          char q = source[k];
-          size_t m = k + 1;
-          for (; m < n && source[m] != q; ++m)
-            if (source[m] == '\\') ++m;
-          std::string mod = source.substr(k + 1, m - k - 1);
-          for (const std::string& b : bridges)
-            if (mod == b || mod.rfind(b + "/", 0) == 0 || mod.rfind("node:" + b + "/", 0) == 0) {
-              found_bridged = true;
-              break;
-            }
-        }
-      }
-      if (found_bridged) return true;
-      // A require() call with a NON-literal argument (require(kind),
-      // require(cache[key]), require(process.argv[2]), ...) can resolve to ANY
-      // bridled Node core module at run time. Such a body must route to the
-      // embedding realm where Node modules have a valid native context -- a
-      // plain green require would FATAL on the null native-context root. A
-      // require() with a literal that is a non-bridged module stays green.
-      if (!found_literal) return true;
-    }
-    if (is_call_or_member) {
-      for (const std::string& b : bridges)
-        if (ident == b) return true;
-    }
-    i = j - 1;
-  }
-  return false;
-}
-
-bool DetectEmbeddingRealm(v8::Isolate* emb, v8::Local<v8::Function> fn) {
-  // Fork FLATTENS nested functions: the body's free variables live in the
-  // enclosing/module scope, so the body's own ScopeInfo reports no inlined free
-  // vars (ContextLocalCount==0) and cannot tell a body that *uses* a bridged
-  // module from one that merely *inherits* its module scope. The body's own
-  // SOURCE is the ground truth for what it actually references: strip
-  // strings/comments, then flag any bridled module used with member/index access
-  // or called (a bare load already resolves green). Pure-compute bodies (e.g.
-  // gtRead-only) reference no bridled module and stay green for parallel drive;
-  // bodies that touch an embedding core module are routed to the embedding realm
-  // where those modules have a valid native context.
-  v8::HandleScope _hs(emb);
-  v8::Local<v8::Context> ectx = emb->GetCurrentContext();
-  std::string source;
-  // Prefer the ORIGINAL body source preserved by the JS wrapper (wrapped.
-  // __gtOriginalSource): the generic greenBody/greenConduitBody wrapper's own
-  // toString() omits require() / bridled-module references that live in the user
-  // body, which would misroute native-module-using bodies to the green realm
-  // (null native-context root -> FATAL). The wrapper sets this own property; read
-  // it if present, otherwise fall back to the wrapper's own source.
-  {
-    v8::Local<v8::String> key =
-        v8::String::NewFromUtf8(emb, "__gtOriginalSource",
-                                v8::NewStringType::kNormal).ToLocalChecked();
-    if (v8::Local<v8::Value> orig;
-        fn->Get(ectx, key).ToLocal(&orig) && orig->IsString()) {
-      v8::String::Utf8Value utf8(emb, orig);
-      source.assign(*utf8, utf8.length());
-    }
-  }
-  if (source.empty()) {
-    v8::Local<v8::String> fn_src =
-        fn->ToString(ectx).ToLocalChecked().As<v8::String>();
-    v8::String::Utf8Value utf8(emb, fn_src);
-    source.assign(*utf8, utf8.length());
-  }
-  return BodyUsesBridgedModule(source);
 }
 }  // namespace node

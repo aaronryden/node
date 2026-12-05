@@ -13,10 +13,11 @@
 //   (D) FAITHFUL ERRORS -- a req.setTimeout/destroy timeout path rejects the
 //       green await with a faithful Error (blackhole upstream, B5c)
 //
-// ROUTING (B5c -- bodies run on the GREEN path; NO GT_FORCE_GREEN_REQUIRE).
-// The body source carries NO require and NO bridged-module identifier, so
-// BodyUsesBridgedModule (src/green_threads_gc.cc) routes it green. The two
-// live emb handles the body needs ride as RPC MARKERS in the spawn args:
+// ROUTING (B5c onward -- bodies run on the GREEN path; Batch 6 flip made
+// green the DEFAULT for every async body, the opt-in hatch is gone).
+// The body carries NO require and NO bridged-module identifier and rides the
+// green RPC path. The two live emb handles the body needs ride as RPC MARKERS
+// in the spawn args:
 // http.get is classified {kind:'fn'} (process-lifetime method registry) and
 // the shared ServerResponse is classified {kind:'instance'} with its FULL
 // method surface (the 4 bodies land on DIFFERENT drive workers; each worker

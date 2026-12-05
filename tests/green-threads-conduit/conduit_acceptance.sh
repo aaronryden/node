@@ -75,14 +75,13 @@ run_one "phase4b:lifecycle"     "$SUITE_DIR/ph4_lifecycle.js"      "PH4_LIFECYCL
 run_one "phase4c:conduit-relay-backpressure" "$SUITE_DIR/ph4_conduit_backpressure.js" "PH4_CONDUIT_BP_OK"
 run_one "proxy:4-embodies-parallel-backpressure" "$SUITE_DIR/gt_parallel_proxy.js" "GT_PARALLEL_PROXY_OK"
 run_one "cyclic:cyclic-arg-snapshot" "$SUITE_DIR/gt_cyclic_arg.js" "GT_CYCLIC_ARG_OK"
-# RPC bridge gate: runs ONLY with the lever-1 opt-in hatch; self-skips (exit 0,
-# SKIPPED token) in shipping configuration. Do NOT export GT_FORCE_GREEN_REQUIRE
-# for the suite: the proxy harness's bodies pass a live emb `res` that green
-# v1 cannot cross (value-copy RPC) and would hit its watchdog -- that combo is
-# an unsupported debug configuration, not an acceptance one.
-run_one "rpc:green-require-bridge" "$SUITE_DIR/gt_green_require_bridge.js" "GT_GREEN_REQUIRE_BRIDGE_(OK|SKIPPED)"
+# RPC bridge gate: require()-ing bodies run GREEN BY DEFAULT (Batch 6 flip --
+# the opt-in hatch is removed), so the gate always runs and emits its OK token
+# (no skip path remains).
+run_one "rpc:green-require-bridge" "$SUITE_DIR/gt_green_require_bridge.js" "GT_GREEN_REQUIRE_BRIDGE_OK"
 # Conduit -> one-shot interference regression (Batch 1 wedge fix). Runs in the
-# shipping configuration; no hatch. A wedged pump hangs the drive and the gate's
+# shipping configuration (Batch 6 flip: green routing is the default; no
+# opt-in env exists). A wedged pump hangs the drive and the gate's
 # watchdog exits 3 with the FAIL token, so run_one fails on regression.
 run_one "interference:conduit-oneshot-wedge" "$SUITE_DIR/gt_conduit_interference.js" "GT_CONDUIT_INTERFERENCE_OK"
 # Batch 2: persistent drive off the main thread (global drive worker). Exercises
@@ -93,35 +92,31 @@ run_one "worker:drive-off-main" "$SUITE_DIR/gt_conduit_worker_drive.js" "GT_COND
 # Batch 3: require() inside conduit bodies -- detached-mode RPC service on the
 # main loop (no pump exists for __drive_persist bodies), stream round-trips
 # through the endpoint, resume-time RPC, and the pump+main service
-# coexistence case (one-shot RPC while a conduit set is live). The gate sets
-# the lever-1 hatch via process.env for its ONE-SHOT body only (conduit bodies
-# need no hatch -- they bypass source detection); the suite itself stays
-# hatch-free (each harness process gets its own env).
+# coexistence case (one-shot RPC while a conduit set is live). Batch 6 flip:
+# the ONE-SHOT body runs green by default (no opt-in env needed or set).
 run_one "conduit-require:detached-rpc" "$SUITE_DIR/gt_conduit_require.js" "GT_CONDUIT_REQUIRE_OK"
 # Batch 4: green promise-result bridge -- one-shot drive shapes (P1: T1/T2/T3/
 # T4/T5/T6/T7) AND persist/conduit shapes (P2: T3 bridge+feed interleave with
 # the §3.7 per-pass drain order, T3b mid-flight channel close, T4p
-# Promise.all, T5p GC pressure). The harness sets GT_FORCE_GREEN_REQUIRE
-# itself (like the rpc gate above), so no suite-level hatch export is needed
-# and no skip guard applies -- suite grows to 14 harnesses.
+# Promise.all, T5p GC pressure). Batch 6 flip: the harness's bodies run green
+# by default (no opt-in env, no skip guard) -- suite grows to 14 harnesses.
 run_one "promise:green-bridge" "$SUITE_DIR/gt_green_promise_bridge.js" "GT_GREEN_PROMISE_BRIDGE_OK"
 # Batch 5a: green object bridge -- construct dispatch (new events.EventEmitter()
 # -> live instance registry + green proxy), kInstanceCall method dispatch,
 # handler markers (green fns as RPC args -> emb wrappers -> green-calls queue
 # -> handler delivery in BOTH drain loops), serialize_error honesty, dead-id
 # drops, proxy identity/chainability, and the persist/conduit pass-drain shape.
-# The harness sets GT_FORCE_GREEN_REQUIRE itself (like the promise gate above),
-# so no suite-level hatch export is needed and no skip guard applies -- suite
-# grows to 15 harnesses.
+# Batch 6 flip: the harness's bodies run green by default (no opt-in env, no
+# skip guard) -- suite grows to 15 harnesses.
 run_one "object-bridge:construct+proxies+events" "$SUITE_DIR/gt_green_object_bridge.js" "GT_GREEN_OBJECT_BRIDGE_OK"
 # Batch 5b: green live objects -- duck-typed LIVE detection on RPC method
 # results (fs.createReadStream factories -> live stream proxies with the full
 # captured method surface), callbacks-as-args (zlib.gzip(buf, cb) green-cb
 # marshaling, err+result + faithful Error rejection), nested instances inside
 # event payloads, instance-cache identity across deliveries, and explicit
-# pause/resume backpressure across a pause window. The harness sets
-# GT_FORCE_GREEN_REQUIRE itself (like the gates above), so no suite-level hatch
-# export is needed and no skip guard applies -- suite grows to 16 harnesses.
+# pause/resume backpressure across a pause window. Batch 6 flip: the harness's
+# bodies run green by default (no opt-in env, no skip guard) -- suite grows to
+# 16 harnesses.
 run_one "live-objects:factories+callbacks+backpressure" "$SUITE_DIR/gt_green_live_objects.js" "GT_GREEN_LIVE_OBJECTS_OK"
 # Batch 5d: safety hardening -- the residual dangling-gt wake window (R9: a
 # kHandler publish while the drive is ACTIVE after a sibling body settled must
@@ -131,10 +126,10 @@ run_one "live-objects:factories+callbacks+backpressure" "$SUITE_DIR/gt_green_liv
 # reported + cleared, the drive survives), the settle-capture one-way
 # unsubscribes (late emits neither publish nor wake; the wrapper stays
 # attached -- listenerCount 1), and the FinalizationRegistry close hook (late
-# 'close'/'data' emits harmless post-retire AND post-drive). NO hatch: the
-# bodies carry no bridged requires -- live emb objects ride as spawn args
-# resolved via __rpcLive -- so no suite-level hatch export is needed and no
-# skip guard applies -- suite grows to 17 harnesses.
+# 'close'/'data' emits harmless post-retire AND post-drive). The bodies carry
+# no bridged requires -- live emb objects ride as spawn args resolved via
+# __rpcLive (Batch 6 flip: green is the default for every async body; no
+# opt-in env exists) -- suite grows to 17 harnesses.
 run_one "hardening:r9-r10-unsub-close-hook" "$SUITE_DIR/gt_green_hardening.js" "GT_GREEN_HARDENING_OK"
 
 echo

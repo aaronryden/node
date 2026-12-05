@@ -58,7 +58,6 @@
 // GT_GREEN_PROMISE_BRIDGE_FAIL + exit 3.
 // Marker: GT_GREEN_PROMISE_BRIDGE_OK / GT_GREEN_PROMISE_BRIDGE_FAIL failures=N
 // =============================================================================
-process.env.GT_FORCE_GREEN_REQUIRE = '1';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

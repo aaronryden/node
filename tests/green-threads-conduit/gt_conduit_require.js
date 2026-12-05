@@ -9,12 +9,11 @@
 // detached-mode RPC service: g_emb_rpc_service_active is the union of
 // (one-shot pump running) OR (>=1 persistent set live), and an UNREF'd
 // uv_async on uv_default_loop services the queue ON THE MAIN THREAD while
-// sets are live. Conduit bodies bypass source detection (greenConduitBody
-// sets no __gtOriginalSource) -> stay green -> ride the RPC path, no hatch
-// needed for them.
+// sets are live. Conduit bodies run green BY DEFAULT (Batch 6 flip removed
+// source detection / emb-realm routing entirely) -> ride the RPC path.
 //
 // Shapes covered:
-//   fs/os RPC    conduit body requires fs + os with NO hatch (detached-mode
+//   fs/os RPC    conduit body requires fs + os green by default (detached-mode
 //                main-thread service; no pump exists for persist bodies),
 //                plus the realm proof (typeof process === 'undefined') and
 //                the RPC-path proof (a Promise-returning method on a
@@ -52,19 +51,15 @@
 //                GetRootForNonJSReceiver class, reproduced even with the
 //                service flag false). See the WINDOW NOTE in block 4.
 //
-// Hatch: the lever-1 opt-in is set via process.env HERE, before any spawn --
-// BodyNeedsEmbeddingRealm reads getenv("GT_FORCE_GREEN_REQUIRE") at every
-// call, so the assignment routes the ONE-SHOT body green (RPC via pump)
-// instead of the embedding realm. The hatch is process-wide and harmless to
-// the conduit bodies (they stay green regardless). The acceptance suite
-// itself stays hatch-free: each harness process gets its own env.
+// Routing (Batch 6 flip): the ONE-SHOT body below requires fs/os and runs
+// green BY DEFAULT -- the RPC bridge services it via the pump; no opt-in env
+// exists or is needed anymore (BodyNeedsEmbeddingRealm is gone).
 //
 // Watchdog: any wedge (lost wake, service deadlock) trips the 20s timer ->
 // FAIL + exit 3, so run_one fails on regression. Explicit process.exit in
 // .then/.catch so trailing open arms can never block exit.
 // Marker: GT_CONDUIT_REQUIRE_OK / GT_CONDUIT_REQUIRE_FAIL
 // =============================================================================
-process.env.GT_FORCE_GREEN_REQUIRE = '1';
 // The hazard-5 block drives a SYNC require body through __m2_probe: skip the
 // main-thread warmup, which would run the body on main (where require() hits
 // the "require during prime" guard AND burns the one-shot body claim, so the
@@ -131,7 +126,8 @@ async function main() {
       // (the wire carries the Stats object's own enumerable properties).
       // Before P2 this call threw the honest P1 error ("promise bridging for
       // persist bodies lands in P2"); the RPC surface is still the only place
-      // this happens (the legacy bridge never runs under the hatch).
+      // this happens (the legacy bridge serves sync-pool bodies, not this
+      // green path).
       const st = await fs.promises.stat(path);
       out.statSize = st && st.size;
       out.statMode = st && st.mode;

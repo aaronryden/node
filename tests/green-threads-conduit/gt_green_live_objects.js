@@ -50,7 +50,6 @@
 // GT_GREEN_LIVE_OBJECTS_FAIL + exit 3.
 // Marker: GT_GREEN_LIVE_OBJECTS_OK / GT_GREEN_LIVE_OBJECTS_FAIL failures=N
 // =============================================================================
-process.env.GT_FORCE_GREEN_REQUIRE = '1';
 const g = require('green_threads');
 const fsMain = require('fs');
 const osMain = require('os');

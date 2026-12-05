@@ -9,11 +9,10 @@
 // never captured, so it cannot be cloned/duplicated. A write performed from
 // inside the body is observed through the main-loop wrapper.
 //
-// NOTE: the green body must not reference any BridgedModuleNames token
-// (assert/performance/... ) in its source, or DetectEmbeddingRealm routes the
-// body onto the embedding realm (SetupAndRunAsyncBody) instead of the green
-// isolate -- that path never sets caller_isolate and the persist driver would
-// fault. All checks live in main(), outside the body.
+// NOTE (Batch 6 flip): bodies run green by default and require()-ing bodies
+// ride the detached-mode RPC service (proven by gt_conduit_require.js); the
+// old source-detection / emb-realm routing no longer exists. All checks still
+// live in main(), outside the body -- this harness's own discipline.
 const assert = require('node:assert/strict');
 const g = require('green_threads');
 

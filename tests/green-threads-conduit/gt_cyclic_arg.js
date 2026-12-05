@@ -11,7 +11,7 @@
 // and the cycle becomes a hole ({} / []) -- documented v1 flatten semantics.
 //
 // This is a pre-existing latent bug (any green body + cyclic arg, no require
-// involved); it was exposed by the GT_FORCE_GREEN_REQUIRE hatch when the
+// involved); it was exposed during the Batch-5 green-require work when the
 // proxy harness's `res` stream argument (res.req <-> req.res) started being
 // copied onto the green isolate. Runs WITHOUT any force flag: bodies here are
 // plain-compute and route green by default.

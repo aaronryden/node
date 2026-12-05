@@ -1,6 +1,6 @@
 # Green Object-Bridge Design (Batch 5) — live emb-object semantics over the RPC spine
 
-Status: DRAFT — awaiting user approval. Prerequisite for the Batch-6 default
+Status: SHIPPED (B5a–B5d + Batch-6 flip landed). Prerequisite was the Batch-6 default
 routing flip (user decision 81e438155ba: NO opt-in marker, one unified path,
 full access). Worktree /Users/aryden/dev/node-v26, branch feature/green-threads,
 HEAD 81e438155ba. All anchors below verified against this HEAD by the P0
@@ -523,11 +523,35 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - **B5d — hardening (optional, last) — **SHIPPED**: FinalizationRegistry close hook +
   EmbRpcPostOneWay; settle-capture one-way unsubscribes; getters
   (statusCode-class); high-water auto-pause; docs.
-- **Batch 6 — the flip**: remove hatch (BodyNeedsEmbeddingRealm :4599-4620
+- **Batch 6 — the flip — SHIPPED** (as-built below): remove hatch (BodyNeedsEmbeddingRealm :4599-4620
   → false for async bodies); suite re-runs with NO hatch anywhere;
   SetupAndRunAsyncBody + emb-realm routing become dead for async bodies →
   deletion candidate with the §8 endgame (legacy bridge serves sync-pool
   until the sync-pool service lands).
+  - As-built (coordinator-verified): `BodyNeedsEmbeddingRealm` DELETED (fn +
+    BOTH call sites — RunTasks shared-heap async branch + PersistDrive;
+    call-site comments document RPC-bridge servicing via the eagerly captured
+    embedding loader). Hatch `GT_FORCE_GREEN_REQUIRE` removed everywhere
+    (grep src/lib/test/tests/docs → 0). Dead cascade deleted:
+    `DetectEmbeddingRealm` + `BodyUsesBridgedModule` + `BridgedModuleNames`
+    (green_threads_gc.cc/.h — sole consumer was the gate) and the
+    lib/green_threads.js `__gtOriginalSource` assignment (sole reader was the
+    gate). `SetupAndRunAsyncBody` KEPT — live caller in the serial-mode
+    branch (GT_SHARED_HEAP=0: no green isolate exists; async bodies run on
+    emb). `GreenBridgeRequireLegacy` untouched (sync-pool; §8 endgame).
+    `GreenCaptureEmbLoader` calls kept (RPC bridge needs them);
+    `parked.empty()` branch kept (empty tasks array reachable). Gates: env
+    setters stripped (promise/object/live-objects/conduit-require);
+    gt_green_require_bridge self-skip removed (always runs; acceptance token
+    tightened `(OK|SKIPPED)` → `OK`); comments rephrased (cyclic, proxy, ph1,
+    ph3, conduit-require, acceptance). ONE build (/tmp/build_batch6.log, 0
+    errors, LINK node_mksnapshot + node). Verification (coordinator,
+    independent): acceptance ALL_GREEN 17/17 rc=0; 14 standalone gates
+    env-free green (p0 RESOLVED); proxy 5/5; h_conduit_spawn 10/10 after
+    quantifying a PRE-EXISTING low-rate flake (2 hangs/14 runs at H2
+    arm-test / H3 inbound-feed — gate bodies are conduit-shaped with no
+    require in bodies, never touch routing → not flip-related; residual for
+    §8-endgame hardening).
 - **§8 endgame (later)**: sync-pool service/routing decision → delete
   GreenBridgeRequireLegacy + the sync pool.Run emb-entry window → the
   single require path is complete (user's "everything unified").
@@ -591,6 +615,10 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
   (p0 RESOLVED); 0 traces; g_emb_rpc_green_calls 0 hits.
 - Batch 6: FULL suite with NO hatch anywhere (GT_FORCE_GREEN_REQUIRE unset
   and unread); proxy harness on green path = liveness acceptance.
+- Batch 6 STATUS: SHIPPED — full suite green with NO hatch anywhere
+  (acceptance 17/17 ALL_GREEN rc=0; 14 standalone gates env-free incl.
+  p0 RESOLVED; proxy 5/5; h_conduit_spawn 10/10); hatch grep → 0;
+  coordinator-verified (logs /tmp/b6_coord_*).
 
 - B5a STATUS: SHIPPED — gate standalone 5/5 failures=0 (subagent) +
   3/3 (coordinator re-run); acceptance 15/15 ALL_GREEN rc=0; regressions
@@ -635,6 +663,9 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - [x] B5b shipped + verified + committed (§3 as-built block; §6 STATUS; R9/R10 → B5d).
 - [x] B5c shipped + verified + committed (proxy harness on green path; per-owner inbox + bounded RPC recheck).
 - [x] B5d shipped + verified + committed (R9/R10 closed; task_queues.js async-stack balance fix; one-way unsubscribes; close hook; acceptance 17 harnesses).
-- [ ] Batch 6 flip: hatch removed; no-hatch suite green; committed.
+- [x] Batch 6 flip: hatch removed; no-hatch suite green; committed (THE FLIP —
+      require()-ing async bodies green by default; SetupAndRunAsyncBody kept for
+      serial mode; legacy bridge = §8 endgame; h_conduit_spawn pre-existing
+      low-rate H2/H3 flake documented as residual).
 - [ ] §8 endgame: sync-pool service → legacy bridge deletion (single
       require path complete).

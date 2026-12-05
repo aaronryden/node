@@ -11,7 +11,7 @@
 // method_id integer (no emb persistent on the green heap).
 //
 // Run with:
-//   GT_SHARED_HEAP=1 GT_FORCE_GREEN_REQUIRE=1 ./out/Release/node gt_green_require_bridge.js
+//   GT_SHARED_HEAP=1 ./out/Release/node gt_green_require_bridge.js
 //
 // Proof points:
 //   T1 realm proof        per-body async green ctx does NOT lift emb globals
@@ -39,15 +39,10 @@
 //                         typed array (structured-clone value path).
 const g = require('green_threads');
 
-// The RPC bridge only services require() on the async-drive path with the pump
-// running. Without the lever-1 opt-in hatch, require-ing bodies route to the
-// embedding realm (default shipping routing), so the gate self-skips: the
-// acceptance suite runs in shipping configuration and this line is its evidence
-// token (conduit_acceptance.sh matches GT_GREEN_REQUIRE_BRIDGE_(OK|SKIPPED)).
-if (!process.env.GT_FORCE_GREEN_REQUIRE) {
-  console.log('GT_GREEN_REQUIRE_BRIDGE_SKIPPED (re-run with GT_FORCE_GREEN_REQUIRE=1)');
-  process.exit(0);
-}
+// Batch 6 flip: require()-ing async bodies run GREEN BY DEFAULT -- the RPC
+// bridge services require() on the async-drive path with the pump running,
+// so there is no opt-in gate and no skip path anymore. The acceptance suite
+// matches GT_GREEN_REQUIRE_BRIDGE_OK as this gate's evidence token.
 
 let failures = 0;
 function check(name, ok) {
@@ -60,9 +55,9 @@ async function main() {
   // native.spawn -> RunTasks -> DriveGreenAsyncBodiesParallel -> pump + drive
   // workers -- the path where the RPC bridge services require() calls.
   // (Conduit mode (__drive_persist) resumes bodies on the main thread with no
-  // pump; require() there still takes the legacy bridge -- a separate,
-  // pre-existing gap tracked in the plan: the conduit path needs its own
-  // service or routing in a later phase.)
+  // pump; its require() calls ride the detached-mode RPC service instead --
+  // proven by gt_conduit_require.js. The legacy bridge serves only sync-pool
+  // bodies; the sync-pool service decision is the §8 endgame.)
   const promise = g.spawn(
     async function requireBody() {
       const out = {};
