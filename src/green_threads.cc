@@ -223,6 +223,14 @@ struct GreenInboundWork {
 // crosses an isolate.
 struct GreenOutboundWork {
   int64_t endpoint_id = -1;  // abort hook (sibling plan): reject parked writes by endpoint
+  // Outbound drain generation snapshotted by FnConduitWrite under out_mtx at
+  // park time. The owning drive pass resolves this write only when the global
+  // generation advanced since the snapshot (a real drain/capacity-free event
+  // noted by __drive_rearm) or the endpoint is terminal (abort rejects;
+  // close/gone resolves). Otherwise the write STAYS parked -- registration
+  // self-wakes (GreenWakePersistentWorker) run passes with no capacity
+  // information and must not resolve (see ConduitOutboundDrainGen).
+  uint64_t parked_drain_gen = 0;
   Persistent<Promise::Resolver> green_resolver_p;  // resolved by DriveResumePass
 };
 
@@ -8326,34 +8334,64 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       // Advance the body: run queued continuations. It may await again (-> parked)
       // or settle (its settle reaction captures settle_value_p here).
       // Phase 4 outbound backpressure: resolve the conn.write()s the driving body
-      // parked on. This pass was armed off the res 'drain' event (the only wake
-      // signal, from lib/green_threads.js), so downstream capacity is free --
-      // resolving each parked write lets the body's `await conn.write()` return so
-      // its loop writes the next chunk into the freed out_pipe slot. Mirror the
-      // pending_read handling above: drain the works into a local, resolve each,
-      // then free them. The body re-parks automatically if its retry still
-      // overflows (write() re-checks budget), so resolving unconditionally is safe
-      // and mirrors inbound. The parked chunk is already in the main loop's
-      // out_overflow and is relayed to res independently, so no chunk drops here.
+      // parked on -- CAPACITY-GATED. A parked write may only be resolved when
+      // downstream ACTUALLY freed capacity: the global outbound drain generation
+      // (__drive_rearm's note -- the res 'drain' relay wake / harness manual
+      // stand-in) advanced since the write snapshotted it at park time
+      // (FnConduitWrite, under out_mtx). Registration self-wakes
+      // (GreenWakePersistentWorker) run this block on passes with NO capacity
+      // information; resolving there let the body blur through the whole
+      // outbound stream without ever waiting on res -- the forced-backpressure
+      // floor was silently dropped and the caller promise could settle before
+      // an abort('boom') landed (the FAIL-H4b family). Writes whose gate is
+      // closed are KEPT parked (re-queued, no progress counted -- the worker
+      // parks; the next drain/abort/close arm wake re-runs this block). The
+      // body re-parks automatically if its retry still overflows (write()
+      // re-checks budget), so resolving on a real drain is safe and mirrors
+      // inbound. The parked chunk is already in the main loop's out_overflow
+      // and is relayed to res independently, so no chunk drops here.
       {
          std::vector<std::unique_ptr<GreenOutboundWork>> done;
          done.swap(d->pending_outbound);
-         if (!done.empty()) progressed = true;
-         for (auto& w : done) {
-           v8::Local<v8::Promise::Resolver> res =
-               v8::Local<v8::Promise::Resolver>::New(iso, w->green_resolver_p);
-           // ABORT/CANCEL: reject the parked write so the body's await throws
-           // (mirrors the inbound abort branch + PersistResolveCaller fidelity);
-           // a normal res 'drain' resolve still resolves it. Match by the reserved
-           // endpoint_id; ConduitEndpointAborted reads main-loop-only state.
-           std::string amsg;
-           if (ConduitEndpointAborted(w->endpoint_id, amsg)) {
-             res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
-                 iso, amsg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
-           } else {
-             res->Resolve(bctx, v8::Undefined(iso));
+         if (!done.empty()) {
+           const uint64_t cur_gen = ConduitOutboundDrainGen();
+           bool outbound_progressed = false;
+           std::vector<std::unique_ptr<GreenOutboundWork>> kept;
+           for (auto& w : done) {
+             v8::Local<v8::Promise::Resolver> res =
+                 v8::Local<v8::Promise::Resolver>::New(iso, w->green_resolver_p);
+             // ABORT/CANCEL: reject the parked write so the body's await throws
+             // (mirrors the inbound abort branch + PersistResolveCaller fidelity);
+             // a real drain resolve still resolves it. Abort takes precedence
+             // over every capacity state. Match by the reserved endpoint_id;
+             // ConduitEndpointAborted reads main-loop-only state.
+             std::string amsg;
+             if (ConduitEndpointAborted(w->endpoint_id, amsg)) {
+               res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
+                   iso, amsg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+               outbound_progressed = true;
+             } else if (ConduitEndpointClosedOrGone(w->endpoint_id)) {
+               // Terminal close/gone: resolve so the body's next write observes
+               // the closed endpoint (FnConduitWrite -> SetFalse) and unwinds
+               // gracefully -- the pre-gating behavior for this terminal state.
+               res->Resolve(bctx, v8::Undefined(iso));
+               outbound_progressed = true;
+             } else if (cur_gen > w->parked_drain_gen) {
+               // Downstream freed capacity since the park: the body's await
+               // returns and its retry lands in the freed out_pipe slot.
+               res->Resolve(bctx, v8::Undefined(iso));
+               outbound_progressed = true;
+             } else {
+               // No capacity event since the park: KEEP the write parked. Not
+               // progress -- the worker must park, not hot-loop. The resolver
+               // stays alive on the work for the next real wake.
+               kept.push_back(std::move(w));
+               continue;
+             }
+             w->green_resolver_p.Reset();
            }
-           w->green_resolver_p.Reset();
+           if (!kept.empty()) d->pending_outbound = std::move(kept);
+           if (outbound_progressed) progressed = true;
          }
       }
 
@@ -10004,8 +10042,12 @@ void InitGreenThreads(Local<Object> exports,
   // DriveResumePass to resolve green bodies parked on conn.write(). Mirrors how
   // the inbound feed (native.__conduit_feed -> GreenPersistArmAll) re-arms on a
   // feed. This keeps the arm originating on the main loop (no new spawn arg).
+  // Also notes the outbound drain generation: the capacity-free gate the pass
+  // checks against each parked write's park-time snapshot (a registration
+  // self-wake pass carries no capacity information and must not resolve).
   node::SetMethod(context, exports, "__drive_rearm",
       [](const FunctionCallbackInfo<Value>& args) {
+        ConduitNoteOutboundDrain();
         GreenPersistArmAll();
         args.GetReturnValue().SetUndefined();
       });
@@ -10138,13 +10180,15 @@ v8::Local<v8::Promise> GreenStartInMsgRecv(v8::Isolate* green, int64_t id) {
 // green_thread_suspension_state is_suspended check here, exactly as inbound has
 // none). g_green_driving_body is pinned by the setup run and by DriveResumePass's
 // per-body pin, so conn.write() inside a body always routes to the correct owner.
-v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id) {
+v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id,
+                                               uint64_t parked_drain_gen) {
   v8::HandleScope hs(green);
   v8::Local<v8::Promise::Resolver> res;
   if (!v8::Promise::Resolver::New(green->GetCurrentContext()).ToLocal(&res))
     return v8::Local<v8::Promise>();
   auto w = std::make_unique<GreenOutboundWork>();
   w->endpoint_id = id;
+  w->parked_drain_gen = parked_drain_gen;
   w->green_resolver_p.Reset(green, res);
   if (g_green_driving_body == nullptr) {
     // No driving green body (non-body write / ignored write()): EMPTY promise so

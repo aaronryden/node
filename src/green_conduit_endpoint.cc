@@ -582,8 +582,18 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
   const std::string s(*chunk, chunk.length());
   const size_t len = s.size();
   bool over_budget = false;
+  uint64_t drain_gen_at_park = 0;
   {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
+    // Snapshot the outbound drain generation INSIDE the same critical section
+    // as the park decision. The drain sequence on the main loop is
+    // __conduit_drain -> set_paused(false) -> __drive_rearm (gen note + arm):
+    // the first two take out_mtx, so a drain that completed before this lock
+    // is reflected here (its relay reset out_bytes under this same mutex),
+    // and a drain that lands after takes the gen note after the snapshot and
+    // re-arms the worker -- the pass then always sees the advance. There is no
+    // interleaving where a freed capacity is missed by both sides.
+    drain_gen_at_park = ConduitOutboundDrainGen();
     if (ep->closed.load(std::memory_order_acquire)) {
       args.GetReturnValue().SetFalse();
       return;
@@ -623,7 +633,8 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
   // non-body write, or a write() whose result is ignored): the body then takes
   // the passive path and this returns true, so existing behavior is unchanged.
   if (over_budget) {
-    v8::Local<v8::Promise> p = GreenStartOutboundWrite(iso, ep->id);
+    v8::Local<v8::Promise> p =
+        GreenStartOutboundWrite(iso, ep->id, drain_gen_at_park);
     if (!p.IsEmpty()) {
       args.GetReturnValue().Set(p);
       return;
@@ -966,6 +977,37 @@ bool ConduitEndpointAborted(int64_t id, std::string& out) {
   if (ep == nullptr) return false;
   if (ep->aborted.load(std::memory_order_acquire)) { out = ep->abort_msg; return true; }
   return false;
+}
+
+// Global outbound-drain generation -- the capacity-free signal for parked
+// conn.write()s (see green_conduit_endpoint.h). Monotonic, atomics-only:
+// noted by native __drive_rearm on the main loop (the res 'drain' relay wake
+// and the harnesses' manual stand-in), snapshotted by FnConduitWrite under
+// out_mtx at park time, consumed by the worker's drive pass. Deliberately
+// NOT noted by the inbound feed / abort / close arms (GreenPersistArmAll) and
+// NOT by __conduit_drain: a drain call is capacity consumption/observation
+// (ph4_outbound_park.js phase (a) proves a parked write must stay parked
+// across one), and an abort rejects at the pass instead.
+static std::atomic<uint64_t> g_out_drain_gen{0};
+
+uint64_t ConduitOutboundDrainGen() {
+  return g_out_drain_gen.load(std::memory_order_acquire);
+}
+
+void ConduitNoteOutboundDrain() {
+  g_out_drain_gen.fetch_add(1, std::memory_order_release);
+}
+
+// Terminal-state peek for the drive pass's outbound resolve. A closed (or
+// table-gone) endpoint can never see another drain event, so a write parked
+// on it resolves terminally -- the body's next write then observes the closed
+// endpoint (FnConduitWrite -> SetFalse) and unwinds gracefully, which is the
+// pre-gating behavior for this state. LookupEndpoint from the worker pass is
+// the same pattern ConduitEndpointAborted already uses.
+bool ConduitEndpointClosedOrGone(int64_t id) {
+  auto ep = LookupEndpoint(id);
+  if (ep == nullptr) return true;  // gone: terminal (freed only via the arm close cb)
+  return ep->closed.load(std::memory_order_acquire);
 }
 
 // Non-blocking check whether `id` has a buffered chunk or a pending EOF. Used by

@@ -130,7 +130,30 @@ v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id);
 // EMPTY Local<Promise> (no park) when there is no driving green body -- the
 // caller then falls back to the passive enqueue-and-return-true path, so
 // non-body writes (and non-awaited write() results) are unchanged.
-v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id);
+// parked_drain_gen: the outbound drain generation snapshotted by FnConduitWrite
+// under out_mtx at park time. The drive pass resolves the parked write only
+// when the generation has advanced since the snapshot (a real drain/capacity-
+// free event) or the endpoint reached a terminal state (abort rejects; close
+// resolves). Registration self-wakes run passes with NO capacity information
+// and must never resolve -- see ConduitOutboundDrainGen.
+v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id,
+                                              uint64_t parked_drain_gen);
+
+// Global outbound-drain generation (conduit-level, monotonic). The capacity-
+// free signal for parked conn.write()s: native __drive_rearm() -- the res
+// 'drain' relay wake in lib/green_threads.js and the harnesses' manual
+// stand-in -- notes a drain (ConduitNoteOutboundDrain, main-loop thread);
+// FnConduitWrite snapshots the generation under out_mtx at park time; the
+// drive pass resolves a parked write only when the generation advanced since
+// the snapshot. Inbound feed / abort / close arms do NOT note a drain (an
+// abort rejects at the pass; a close resolves terminally).
+uint64_t ConduitOutboundDrainGen();
+void ConduitNoteOutboundDrain();
+
+// Terminal-state peek for the drive pass's outbound resolve: true when the
+// endpoint is closed, or gone from the table (terminal either way -- no
+// future drain/abort event can ever wake a parked write on it).
+bool ConduitEndpointClosedOrGone(int64_t id);
 // Arm every persistent drive set so the worker's drive pass re-checks inbound.
 // The conduit feed calls this (main-loop thread only) after pushing a chunk onto
 // an endpoint's in_pipe; the arm callback wakes the global persistent-drive
