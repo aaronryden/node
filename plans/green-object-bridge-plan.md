@@ -427,7 +427,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
     SAB_OK; SPAWN_CONDUIT_OK; FA_TRIVIAL_OK; 0 B5A3 trace residues;
     ninja no-op; no zombie nodes. Logs /tmp/b5a4_coord_*.log.
 
-- **B5b — live returns + factories + callbacks-as-args**: duck-type live
+- **B5b — live returns + factories + callbacks-as-args — SHIPPED**: duck-type live
   detection on method results; factory results (fs.createReadStream,
   zlib.gzip cb-shape); nested instances in event payloads; instance cache
   identity across deliveries. GATE gt_green_live_objects.js: T1
@@ -438,6 +438,52 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
   instances; same instance twice → identical proxy; T5 stream pause/resume
   explicit backpressure (highWaterMark small; count data events across a
   pause window).
+
+  **— As-built (SHIPPED, verified):**
+  - Detection (§2.3 rule): `EmbRpcClassifyLiveValue` = IsObject && !IsFunction &&
+    callable 'on'; shared by the kCall + kInstanceCall result paths and the event-payload
+    classification (`EmbRpcEmbSideClassifyArg` refactored onto it); register-or-find
+    (identity-stable); live results register with `auto_error_listener=true`; markers via
+    `EmbRpcMakeInstanceMarker` + `EmbRpcFinishLiveResult` (honest error prefixes).
+  - Method surface: `EmbRpcCaptureMethodSurface` cap 32→64 + FULL prototype-chain walk
+    (`kEmbRpcProtoChainCap`=12, GetPrototypeV2 only, terminal Object.prototype dropped,
+    names deduped across levels) — factory proxies carry on/pause/resume four levels up
+    (ReadStream→Readable→Stream→EventEmitter).
+  - T3 pending-error buffer: `GreenEmbRpcObject.{has_pending_error, pending_error_wire,
+    pending_error_sabs}`; `GreenEmbRpcInstanceNotifyCb` snapshots the error args (serialized
+    once on the emb thread; object_mtx critical section released BEFORE publish — leaf
+    discipline); `EmbRpcServiceInstanceCall` extracts `error_handler_id` BEFORE PostBindArgs
+    swaps the {kind:'handler'} marker for the wrapper, then replays the snapshot as a
+    kHandler when the late `.on('error', cb)` lands — one-shot clear; faithful ENOENT
+    rejection even when the stream errored before the subscription.
+  - Pump nextTick drain: the pump calls emb `process._tickCallback` (= runNextTicks) after
+    `uv_run(emloop, UV_RUN_NOWAIT)` each iteration — stream-shaped emb ops advance through
+    process.nextTick, which Node drains only from timer/check handles; a nextTick-only
+    stream stalled the pump forever (gzip hung; readFile unaffected via MakeCallback).
+    Coordinator probe (/tmp/b5b_tick_probe.js, rc=0): a green handler that throws is
+    captured on the green-side drain ("handler threw" envelope) — the pump's raw tick Call
+    has no reachable unguarded throw source; B5d hardening: deterministic HasException
+    guard (R10).
+  - Dead-gt wake fix: `EmbRpcPublishGreenCall` skips the one-shot ReactivateGreenThread for
+    kInstanceClosed/kInstanceError (inert-marking only, consumed lazily; a stream closing
+    after its body settled woke a freed gt → EINVAL abort/SIGSEGV class); kHandler/
+    kSerializeError still wake; the one-shot stale guard (!g_async_drive_active → free, no
+    wake) is unchanged. The one-shot drain FREES dead-owner instance-notification entries
+    (requeue churned forever and perturbed a live sibling's backpressure timing); dead-owner
+    kHandler/kSerializeError keep the P1 requeue rule (drive-end drain frees).
+  - Residual (documented → B5d, R9): a kHandler wrapper firing while the drive is ACTIVE
+    but after a sibling body settled can still wake a dangling affinity.gt — needs a
+    gt-lifetime/generation fix; not exercised by any gate or the full suite.
+  - T5 assertion relaxation is honest: pause() is an async RPC so in-flight reads complete
+    before it applies (measured working-pause 3 isolated / 4 two-body warm; no-op baseline
+    15); the [3,8] bound plus the second-stream clock (10 data events bound the pause
+    window) still discriminates a no-op pause; documented in the gate header.
+  - Verification: gate standalone 5/5 (subagent) + 1/1 (coordinator) GT_GREEN_LIVE_OBJECTS_OK
+    failures=0; acceptance 16/16 ALL_GREEN rc=0; regressions all green (object-bridge,
+    conduit-require, interference, worker-drive, MSG x2, SAB, SPAWN_CONDUIT, FA_TRIVIAL,
+    RPC gate w/ hatch, promise gate w/ hatch, p0 RESOLVED); preflight clean (files exactly
+    as reported, 0 B5BT traces, binary newer than sources, ninja no-op); no zombies.
+
 - **B5c — proxy harness on the green path (Batch-6 readiness)**: port
   gt_parallel_proxy.js OFF emb routing (delete its emb-realm assumptions;
   it runs WITHOUT the hatch); all §1.6 criteria (a)-(f) verified; existing
@@ -494,7 +540,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 
 ## 6. Gates & verification matrix (per batch)
 - Each batch: ONE build (ninja -j20, tee /tmp/build_b5x.log, verify LINK
-  node); new gate standalone 5x; acceptance suite (14 harnesses; B5c ports
+  node); new gate standalone 5x; acceptance suite (16 harnesses after B5b; B5c ports
   the proxy harness → it must pass WITHOUT hatch); RPC gate w/ hatch
   failures=0; p0 RESOLVED; MSG_CHANNEL x2; SAB; h_conduit_spawn;
   fa_trivial; interference; worker-drive; conduit-require; promise gate.
@@ -505,6 +551,12 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
   3/3 (coordinator re-run); acceptance 15/15 ALL_GREEN rc=0; regressions
   all green (RPC gate w/ hatch, p0 RESOLVED, MSG x2, SAB, h_conduit_spawn,
   fa_trivial, interference, worker-drive, conduit-require, promise).
+
+- B5b STATUS: SHIPPED — gate standalone 5/5 failures=0 (subagent) + 1/1
+  (coordinator re-run); acceptance 16/16 ALL_GREEN rc=0; regressions all
+  green (RPC gate w/ hatch, promise gate w/ hatch, p0 RESOLVED, MSG x2,
+  SAB, h_conduit_spawn, fa_trivial, interference, worker-drive,
+  conduit-require, object-bridge).
 
 ## 7. Risks
 - R1 duck-type misclassification → documented; hardening class-registry.
@@ -519,13 +571,21 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - R7 flip regression on non-harness live bodies → B5c criteria + no-hatch
   suite are the gate; §8 endgame removes the emb path entirely.
 - R8 serialize_error honesty → synthetic Error delivery, never silent drop.
+- R9 (B5d) residual dangling-gt wake window: a kHandler publish while the drive
+  is ACTIVE but after a sibling body settled can wake a freed affinity.gt (B5b
+  fixed the instance-notification class); needs gt-lifetime/generation
+  stamping. Not exercised by the suite.
+- R10 (B5d) pump tick drain calls process._tickCallback with a raw
+  Function::Call; reachable throw sources are internally guarded
+  (probe-verified), but add a deterministic HasException/ClearException
+  guard for isolate hygiene.
 
 ## 8. Status checklist
 - [x] P0 mapping report (ses_dbcd1e61bffeLmHh4ZJ6o75hPt, HEAD 81e438155ba)
       — anchors embedded in §1 above (the report is superseded by this doc).
 - [x] USER APPROVED — design accepted ('yes do it'); B5a delegated.
 - [x] B5a shipped + verified + committed (§3 as-built block; §6 STATUS).
-- [ ] B5b shipped + verified + committed.
+- [x] B5b shipped + verified + committed (§3 as-built block; §6 STATUS; R9/R10 → B5d).
 - [ ] B5c shipped + verified + committed (proxy harness on green path).
 - [ ] B5d (optional hardening).
 - [ ] Batch 6 flip: hatch removed; no-hatch suite green; committed.

@@ -114,6 +114,15 @@ run_one "promise:green-bridge" "$SUITE_DIR/gt_green_promise_bridge.js" "GT_GREEN
 # so no suite-level hatch export is needed and no skip guard applies -- suite
 # grows to 15 harnesses.
 run_one "object-bridge:construct+proxies+events" "$SUITE_DIR/gt_green_object_bridge.js" "GT_GREEN_OBJECT_BRIDGE_OK"
+# Batch 5b: green live objects -- duck-typed LIVE detection on RPC method
+# results (fs.createReadStream factories -> live stream proxies with the full
+# captured method surface), callbacks-as-args (zlib.gzip(buf, cb) green-cb
+# marshaling, err+result + faithful Error rejection), nested instances inside
+# event payloads, instance-cache identity across deliveries, and explicit
+# pause/resume backpressure across a pause window. The harness sets
+# GT_FORCE_GREEN_REQUIRE itself (like the gates above), so no suite-level hatch
+# export is needed and no skip guard applies -- suite grows to 16 harnesses.
+run_one "live-objects:factories+callbacks+backpressure" "$SUITE_DIR/gt_green_live_objects.js" "GT_GREEN_LIVE_OBJECTS_OK"
 
 echo
 echo "--- per-harness results ---"
