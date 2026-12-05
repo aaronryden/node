@@ -9882,6 +9882,36 @@ void InitGreenThreads(Local<Object> exports,
 // PersistSendArms) which is visible in this same translation unit.
 // ====================================================================
 
+// Re-pass the persistent-drive worker after a GREEN-side park registration
+// (conn.read()/recv()/write()) lands. Registration runs inside the body's
+// resumed microtask -- during a drive pass's PerformCheckpoint, AFTER that
+// pass already scanned pending_inbound/pending_in_msgs/pending_outbound --
+// so without a fresh signal the new item sits unscanned until the next
+// external event. When that event was one-shot and already consumed by the
+// same pass (an abort whose arm wake drove the pass), the body stays parked
+// forever even though its endpoint is already aborted (the H4 conduit-gate
+// hang: a read registered right after a pend_in=0 scan, then the worker
+// parks and the aborted item is never scanned).
+//
+// Setting g_persist_wake is both necessary and sufficient HERE: registration
+// runs ON the persistent worker thread (the body's own microtask), so the
+// worker is mid-pass, not parked. The worker loop re-checks g_persist_wake
+// right after its passes (PersistentDriveWorkerMain's `progressed ||
+// g_persist_wake` tail) and re-passes -- scanning the just-registered item --
+// and its park predicate consults the same flag, so a registration landing
+// before the park decision is never stranded. We must NOT also call
+// ReactivateGreenThread(g_persist_wake_gt) here: that is for the MAIN-loop
+// wake sources (feed/arm/settle) signalling a PARKED worker from another
+// thread. Reactivating the worker's own wake GT from inside its own pass
+// pushes a NON-blocked GT onto react_queue_, and the next DrainReactivations
+// EnqueueGlobal()s it as a bogus runnable task -- observed as
+// `condition_variable timed_wait failed: Invalid argument` aborts under
+// gt_parallel_proxy's 4-body load (0/10 clean tree vs 1/5-3/5 with the
+// reactivation). The flag alone re-passes with no uv hop and no new lock.
+static void GreenWakePersistentWorker() {
+  g_persist_wake.store(true, std::memory_order_release);
+}
+
 // conn.read() -- the green-body entry for Phase 3 inbound. Runs green (called
 // from a conduit wrapper's read() method while the body executes), returns a
 // fresh green Promise immediately so the body parks, and registers the pending
@@ -9908,6 +9938,7 @@ v8::Local<v8::Promise> GreenStartInboundRead(v8::Isolate* green, int64_t id) {
     return v8::Local<v8::Promise>();
   }
   g_green_driving_body->pending_inbound.push_back(std::move(w));
+  GreenWakePersistentWorker();
   return res->GetPromise();
 }
 
@@ -9939,6 +9970,7 @@ v8::Local<v8::Promise> GreenStartInMsgRecv(v8::Isolate* green, int64_t id) {
     return v8::Local<v8::Promise>();
   }
   g_green_driving_body->pending_in_msgs.push_back(std::move(w));
+  GreenWakePersistentWorker();
   return res->GetPromise();
 }
 
@@ -9973,6 +10005,7 @@ v8::Local<v8::Promise> GreenStartOutboundWrite(v8::Isolate* green, int64_t id) {
     return v8::Local<v8::Promise>();
   }
   g_green_driving_body->pending_outbound.push_back(std::move(w));
+  GreenWakePersistentWorker();
   return res->GetPromise();
 }
 

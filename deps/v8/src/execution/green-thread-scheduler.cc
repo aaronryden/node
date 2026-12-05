@@ -6,6 +6,7 @@
 
 #include <sys/mman.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <pthread.h>
@@ -501,7 +502,29 @@ bool GreenScheduler::DrainReactivations() {
 // re-check; the predicate decides whether it actually returns.
 void GreenScheduler::WaitForReactivationWithPred(const std::function<bool()>& pred) {
   std::unique_lock<std::mutex> lk(react_mutex_);
-  react_cv_.wait(lk, [&] { return stopping_ || pred(); });
+  // Lost-wakeup hardening (B5c pattern, see EmbRpcRoundTrip in
+  // src/green_threads.cc): the (react_mutex_, react_cv_, react_pending)
+  // protocol is textbook-correct, yet under multi-worker contention this
+  // platform was observed to drop a notify to a REGISTERED waiter. A dropped
+  // notify strands a parked drive worker permanently: the predicate is only
+  // re-evaluated on a wakeup, and the ReactivateGreenThread react_pending dedup
+  // gate then suppresses every re-notify -- the gate clears only in
+  // DrainReactivations, which runs once the worker loops, which it cannot while
+  // parked. The bounded timed re-check self-heals within one tick: the 50ms
+  // timeout re-evaluates the predicate even if the notify was dropped, while
+  // the normal path still wakes immediately on notify. The predicate is
+  // atomics-only (evaluated under react_mutex_ as all cv.wait predicates are),
+  // so the periodic re-check takes no other lock and an idle worker just
+  // re-parks. Timed waits on platform cvs are proven safe under load (the
+  // 1ms window/pump waits in src/green_threads.cc run the same paths); the
+  // earlier gt_parallel_proxy EINVAL aborts were traced to reactivating the
+  // worker's OWN non-blocked wake GT from inside its pass (fixed at the
+  // registration sites), not to this bounded wait.
+  while (!(stopping_ || pred())) {
+    if (react_cv_.wait_for(lk, std::chrono::milliseconds(50),
+                           [&] { return stopping_ || pred(); }))
+      break;
+  }
 }
 
 int64_t GreenScheduler::blocked_count() const {
