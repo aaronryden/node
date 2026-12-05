@@ -66,18 +66,18 @@ The foundation is built. Commit chain (newest first), all verified by the coordi
 37f957e8939  feat: RPC bridge
 ```
 
-- **Acceptance:** `tests/green-threads-conduit/conduit_acceptance.sh` → ALL_GREEN 18/18 (run from that dir with `GT_SHARED_HEAP=1 SUITE_DIR="$(pwd)"`).
+- **Acceptance:** `tests/green-threads-conduit/conduit_acceptance.sh` → ALL_GREEN 19/19 (settle:error-fidelity gate added; run from that dir with `GT_SHARED_HEAP=1 SUITE_DIR="$(pwd)"`).
 - **Gates:** proxy (parallel fetch + integrity + backpressure + faithful errors, per-owner inbox), hardening (R9/R10/unsub/close-hook), object bridge, live objects, conduit require, interference, worker drive, message channel ×2, SAB, spawn-arg shape, and the standalone matrix — all green, env-free.
 - **Serial-mode (GT_SHARED_HEAP=0)** emb routing remains by design; the serial-mode `SetupAndRunAsyncBody` branch is kept deliberately.
-- **Known residuals (documented, in the campaign queue below):** `test-green-threads-concurrency.js` rc=1 (BigInt `{}` class), `h_conduit_spawn` H2/H3 flake (~2/14), second-drive settled-slot wedge.
+- **Known residuals (documented, in the campaign queue below):** `h_conduit_spawn` H2/H3 flake (~2/14), second-drive settled-slot wedge. RESOLVED since the settle-fidelity commit: `test-green-threads-concurrency.js` and `test-green-threads-closure.js` rc=1 → rc=0 (both were the Error→{} settle-bug family).
 
 ## 5. Open Work — the campaign queue (drive in order unless evidence says otherwise)
 
-1. **Settle-boundary fidelity (highest priority — it is the visible product defect).** IN PROGRESS (delegated, mission cycle 1):
+1. **Settle-boundary fidelity (highest priority — it is the visible product defect).** SHIPPED (settle-fidelity commit; coordinator-verified matrix):
    - CONFIRMED bug: Green-side thrown `Error`s marshal as `{}` at the one-shot settle boundary (Error props are non-enumerable; the structural copy drops them). Plain objects cross faithfully. The persist path already has faithful recon (`settle_err_recon/_name/_msg` → `ReconstructError`); the one-shot path needs the same honesty.
    - RETRACTED: the `BigInt` "Do not know how to serialize a BigInt" rejection was a PROBE ARTIFACT — `/tmp/settle_probe.js`'s own success-path `JSON.stringify(v)` threw on BigInt and its try/catch mislabeled the probe's error as a spawn rejection. BigInt values cross fine, in order and after rejections, with no contamination (`/tmp/e5_after_plain.js`). Product-bar item 5's BigInt clause is already satisfied.
-   - Probes: `/tmp/settle_probe.js` (contains the JSON.stringify artifact), `/tmp/freevar_probe.js`, `/tmp/e5_after_plain.js`. Regression target: `test/parallel/test-green-threads-concurrency.js` (currently rc=1, `UnhandledPromiseRejection reason '#<Object>'` — hypothesis: the Error→{} bug; must go green).
-2. **Free-variable lift visibility.** `LiftCapturedValues` lifts one level only; a re-parsed body's own module-scope free vars resolve against green globals → `ReferenceError` → `{}`. Fix the lift or fail honestly and loudly with a named missing global.
+   - Probes: `/tmp/settle_probe.js` (contains the JSON.stringify artifact), `/tmp/freevar_probe.js`, `/tmp/e5_after_plain.js`. Regression target: `test/parallel/test-green-threads-concurrency.js` (rc=1 → rc=0 VERIFIED — hypothesis held: the `{}` unhandled rejection WAS the Error→{} bug).
+2. **Free-variable lift visibility.** SHIPPED by the settle-fidelity work (same commit): depth-gated one-level recursive lift + `node -e` global-scope mention lift + per-body binding shell. `/tmp/freevar_probe.js` I1–I5 all OK on the final binary (`typeof NN` → "number"; `return NN` → 9; `CFG.a` → 1). Documented residual: two-level helper chains break at the inner helper (in-code note).
 3. **`h_conduit_spawn` H2/H3 flake** (~2/14, pre-existing wake-timing class — gate bodies never touch routing). Root-cause the strand or the wake; the gate must be deterministic.
 4. **Second-drive settled-slot wedge.** A second one-shot drive in one process wedges on the settled-slot promise bridge (confirmed via `/tmp/r9_min.js`). Fix or honestly document the single-drive contract if fixing is unsound.
 5. **Hygiene sweep + final matrix.** Dead code, stale comments, vestigial symbols, doc/example alignment; then the full verification matrix one last time.

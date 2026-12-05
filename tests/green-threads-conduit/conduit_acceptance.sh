@@ -138,6 +138,16 @@ run_one "hardening:r9-r10-unsub-close-hook" "$SUITE_DIR/gt_green_hardening.js" "
 # resolve to VALUES, not Promise rows). Suite grows to 18 harnesses.
 run_one "spawn-arg-shape:array-vs-conduit+spawnall-values" "$SUITE_DIR/gt_spawn_arg_shape.js" "GT_SPAWN_ARG_SHAPE_OK"
 
+# Settle-boundary Error fidelity: a green-side thrown Error crosses the
+# one-shot settle boundary with its exact class + name + message (the copy
+# site rebuilds via ReconstructError -- the persist path's faithful pattern --
+# instead of the structural copy that dropped the non-enumerable fields into
+# {}); non-Error reasons (plain objects/strings) keep crossing structurally;
+# resolve VALUES (BigInt/undefined/null/nested objects) stay exact; and
+# interleaved resolve/reject spawn sequences never cross-contaminate rows.
+# Suite grows to 19 harnesses.
+run_one "settle:error-fidelity" "$SUITE_DIR/gt_settle_fidelity.js" "GT_SETTLE_FIDELITY_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

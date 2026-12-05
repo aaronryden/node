@@ -90,8 +90,12 @@ std::vector<std::string> CaptureGreenClosureVars(v8::Isolate* emb_isolate,
 
 // Read the current values of the free variables
 // discovered for the green body `emb_fn` -- by those exact names -- from the
-// embedding closure-context chain, invoking `yield(name, value)` for each as a
-// public `v8::Local<v8::Value>` on the embedding isolate.
+// embedding closure-context chain, invoking `yield(name, value, depth)` for
+// each as a public `v8::Local<v8::Value>` on the embedding isolate. `depth` is
+// the context-chain level the name was yielded from (0 = emb_fn's own
+// creation context; every level walked counts, including levels without
+// inlined names), letting the caller scope behavior (e.g. the one-level nested
+// lift in LiftCapturedValues) to the outermost frame.
 //
 // A closure's free variables are the inlined locals of its context; the slot
 // index `var` of such a name (ScopeInfo::ContextInlinedLocalName) is exactly the
@@ -105,7 +109,8 @@ std::vector<std::string> CaptureGreenClosureVars(v8::Isolate* emb_isolate,
 // the isolate boundary.
 void CaptureGreenClosureValues(
     v8::Isolate* emb_isolate, v8::Local<v8::Function> emb_fn,
-    const std::function<void(const std::string&, v8::Local<v8::Value>)>& yield);
+    const std::function<void(const std::string&, v8::Local<v8::Value>,
+                             int)>& yield);
 
 // Whether `emb_fn` is a JavaScript async function (async fn / async arrow /
 // async generator / async concise method). Reads the SharedFunctionInfo's

@@ -227,11 +227,15 @@ std::vector<std::string> CaptureGreenClosureVars(v8::Isolate* emb_isolate,
 // returned to the caller's own scope. TheHole slots (a name with no live binding)
 // are skipped. Names, order, and the CommonJS/synthetic/dedup filters match
 // CaptureGreenClosureVars, so a value is yielded for every name that helper
-// returned. This TU owns every V8-internal operation, so the caller (which stays
-// on the public API) just receives (name, value) pairs.
+// returned. The third callback argument is the context-chain DEPTH of the yield
+// (0 = emb_fn's own creation context, counting every level walked -- including
+// levels without inlined names), so the caller can scope behavior to the
+// outermost frame. This TU owns every V8-internal operation, so the caller (which stays
+// on the public API) just receives (name, value, depth) triples.
 void CaptureGreenClosureValues(
     v8::Isolate* emb_isolate, v8::Local<v8::Function> emb_fn,
-    const std::function<void(const std::string&, v8::Local<v8::Value>)>& yield) {
+    const std::function<void(const std::string&, v8::Local<v8::Value>,
+                             int)>& yield) {
   auto is_commonjs_builtin = [](const std::string& n) {
     return n == "__dirname" || n == "__filename" || n == "__paths" ||
            n == "exports" || n == "module" || n == "require";
@@ -245,6 +249,7 @@ void CaptureGreenClosureValues(
     vi::Tagged<vi::JSFunction> fn_tag =
         vi::Cast<vi::JSFunction>(*v8::Utils::OpenHandle(emb_fn_ptr));
     vi::Tagged<vi::Context> ctx = fn_tag->context();
+    int level = 0;  // context-chain depth: 0 = emb_fn's own creation context.
     while (!ctx.is_null()) {
       vi::Tagged<vi::ScopeInfo> si = ctx->scope_info();
       if (!vi::Is<vi::ScopeInfo>(si)) break;
@@ -273,10 +278,11 @@ void CaptureGreenClosureValues(
           if (vi::IsTheHole(*value_dh)) continue;  // no live binding at this slot.
           v8::Local<v8::Value> value =
               v8::Utils::Convert<vi::Object, v8::Value>(value_dh);
-          yield(name, value);
+          yield(name, value, level);
         }
       }
       ctx = ctx->previous();
+      level++;
     }
   }
 }

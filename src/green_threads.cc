@@ -154,6 +154,13 @@ namespace node {
 // lives here in node scope to match the definition's linkage/scope.
 static void InstallGreenGlobalsShell(v8::Local<v8::Context> green_ctx);
 
+// Forward declaration of the green native-binding shell installer (the
+// `g`/`green_threads`/`gt` aliases), defined below in node scope. Called by
+// InstallGreenGlobalsShell (shared context) and by the per-body async context
+// setup, which lives in the anonymous namespace -- hence node scope here.
+static void InstallGreenBindingShell(v8::Local<v8::Context> green_ctx,
+                                     v8::Isolate* green_iso);
+
 namespace {
 
 // Forward declaration (anonymous-namespace scope, matching the definition below
@@ -5058,46 +5065,173 @@ static void LiftCapturedValues(Isolate* emb_isolate,
       }
       return false;
     };
-    // CaptureGreenClosureValues yields each captured (name, value) pair while the
-    // value is rooted in the scope above -- GreenCapture consumes it into a
-    // heap-owned GreenIR within the callback, so no Local escapes this scope.
-    CaptureGreenClosureValues(emb_isolate, emb_fn,
-                              [&](const std::string& name, Local<Value> value) {
-                                if (value->IsFunction()) {
-                                  // A plain captured JSFunction carries no embedding
-                                  // handle to move, so rather than skip it we re-parse
-                                  // its source into fresh green code with its own SFI
-                                  // (the same move LiftEmbeddingGlobals makes for
-                                  // top-level functions). Re-parsing never shares an
-                                  // embedding SFI -- which is what made the old code
-                                  // skip functions in the first place -- so this is both
-                                  // safe and faithful for functions without an external
-                                  // closure. Its free variables resolve against the
-                                  // green globals installed in pass 2.
-                                  HandleScope hs(emb_isolate);
-                                  Local<String> fn_src =
-                                      value->ToString(emb_ctx).ToLocalChecked().As<String>();
-                                  String::Utf8Value utf8(emb_isolate, fn_src);
-                                  specs.push_back(LiftSpec{
-                                      name, nullptr,
-                                      std::string(*utf8, utf8.length()), true});
-                                  return;
-                                }
-                                if (contains_function(value)) {
-                                  // Object/array holding native/function members (the
-                                  // `green_threads` binding, an `assert` or
-                                  // `performance` namespace, ...) can't be structurally
-                                  // copied. Resolve the free variable on green via the
-                                  // matching pre-installed global -- the native-binding
-                                  // shell (installed under `g`/`green_threads`/`gt`) or a
-                                  // module shim -- of the same name. Left undefined if no
-                                  // such green global exists: document the limitation.
-                                  return;
-                                }
-                                std::unordered_map<uint64_t, GreenIR*> by_addr;  // fresh per name.
-                                specs.push_back(LiftSpec{
-                                    name, GreenCapture(emb_isolate, emb_ctx, value, by_addr), std::string{}, false});
-                              });
+    // CaptureGreenClosureValues yields each captured (name, value, depth)
+    // triple while the value is rooted in the scope above -- GreenCapture
+    // consumes it into a heap-owned GreenIR within the callback, so no Local
+    // escapes this scope. Names lifted so far: the dedup set spans the OUTER
+    // walk and the nested walk below, so a name is captured once.
+    std::unordered_set<std::string> lifted_names;
+    // GLOBAL-SCOPE mention fallback state. `node -e` / `--eval` evaluates the
+    // main script WITHOUT a CommonJS wrapper function: top-level declarations
+    // become globalThis properties instead of context-allocated locals, so the
+    // closure walk sees NOTHING for them (a global-declared function's own
+    // context is the empty global scope). A body that references such a name
+    // (e.g. a top-level `fib` under -e) would throw ReferenceError on green.
+    // Recovery: the embedding realm's global own names are enumerated once
+    // (cached here) and, for every reparsed function, the names its source
+    // textually mentions are lifted through this same handler. Dedup
+    // (lifted_names) bounds repeats; a pre-installed green global check below
+    // keeps the shell (`g`/`green_threads`/`gt`) and the async bridge
+    // (require/__rpcLive/gtRead/conduit) authoritative over a re-parse.
+    std::vector<std::string> global_names;
+    bool global_names_cached = false;
+    auto mentions_identifier = [](const std::string& src,
+                                  const std::string& name) {
+      if (name.empty()) return false;
+      auto is_ident_part = [](char c) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        return (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+               (uc >= '0' && uc <= '9') || uc == '_' || uc == '$' ||
+               uc >= 0x80;  // conservative: UTF-8 bytes bound a token
+      };
+      size_t pos = 0;
+      while ((pos = src.find(name, pos)) != std::string::npos) {
+        size_t end = pos + name.length();
+        bool left_ok = pos == 0 || !is_ident_part(src[pos - 1]);
+        bool right_ok = end == src.size() || !is_ident_part(src[end]);
+        if (left_ok && right_ok) return true;
+        pos = end;
+      }
+      return false;
+    };
+    std::function<void(const std::string&, Local<Value>, bool)> handle_capture;
+    handle_capture = [&](const std::string& name, Local<Value> value,
+                         bool allow_nested_walk) {
+      if (lifted_names.count(name)) return;
+      lifted_names.insert(name);
+      if (value->IsFunction()) {
+        // A plain captured JSFunction carries no embedding
+        // handle to move, so rather than skip it we re-parse
+        // its source into fresh green code with its own SFI
+        // (the same move LiftEmbeddingGlobals makes for
+        // top-level functions). Re-parsing never shares an
+        // embedding SFI -- which is what made the old code
+        // skip functions in the first place -- so this is both
+        // safe and faithful. Its free variables resolve against the
+        // green globals installed in pass 2 -- so lift THOSE too
+        // (see allow_nested_walk below).
+        HandleScope hs(emb_isolate);
+        Local<String> fn_src =
+            value->ToString(emb_ctx).ToLocalChecked().As<String>();
+        String::Utf8Value utf8(emb_isolate, fn_src);
+        std::string fn_src_str(*utf8, utf8.length());
+        // A native-function source ("function x() { [native code] }") is not
+        // re-parseable JS -- the same guard LiftEmbeddingGlobals applies to
+        // its top-level function lift. The name stays uninstalled: a body
+        // resolving it on green finds the pre-installed shell binding if one
+        // exists (documented limitation of the re-parse lift).
+        if (fn_src_str.find("[native code]") != std::string::npos) return;
+        // Copy (not move): the mention fallback below scans this source.
+        specs.push_back(LiftSpec{name, nullptr, fn_src_str, true});
+        if (allow_nested_walk) {
+          // ONE-LEVEL nested lift: walk the captured function's OWN closure
+          // chain and feed every name through this same handler with the nested
+          // walk DISABLED. Without it a body wrapped by the driver's auto-park
+          // wrapper (greenBody) loses its own chain: the outer walk only sees
+          // the WRAPPER's frame + the lib module scope (which is linked into
+          // every user chain), so a helper the body calls (e.g. a top-level
+          // `fib`) or a captured `const` was never installed as a green global
+          // and the body threw ReferenceError inside green. The nested walk is
+          // deliberately ONE level deep: walking further would descend into
+          // Node's INTERNAL module frames (stream classes, error klasses,
+          // native bindings) whose sources cannot re-parse ("[native code]") or
+          // execute standalone ("class X extends Base" -> ReferenceError), and
+          // which would install broken half-resolved globals. Documented
+          // limitation: free variables of functions a lifted helper ITSELF
+          // captures are not lifted (a two-level helper chain breaks at the
+          // inner helper); name dedup bounds the walk (each name once;
+          // self-binding cycles re-yield visited names only).
+          CaptureGreenClosureValues(
+              emb_isolate, value.As<v8::Function>(),
+              [&](const std::string& nested_name, Local<Value> nested_value,
+                  int) {
+                handle_capture(nested_name, nested_value, false);
+              });
+        }
+        // Global-scope mention fallback (see global_names above): lift every
+        // embedding global this function's source mentions as a whole token.
+        // A global-declared function's free variables resolve against
+        // globalThis on the embedding realm, so they must be re-established
+        // as green globals here or the re-parsed copy throws ReferenceError.
+        if (!global_names_cached) {
+          global_names_cached = true;
+          Local<Array> gkeys =
+              emb_ctx->Global()->GetPropertyNames(emb_ctx).ToLocalChecked();
+          for (uint32_t gi = 0; gi < gkeys->Length(); gi++) {
+            Local<String> gk =
+                Local<String>::Cast(gkeys->Get(emb_ctx, gi).ToLocalChecked());
+            String::Utf8Value gku(emb_isolate, gk);
+            global_names.emplace_back(*gku, gku.length());
+          }
+        }
+        for (const std::string& gname : global_names) {
+          if (lifted_names.count(gname)) continue;
+          if (!mentions_identifier(fn_src_str, gname)) continue;
+          // A pre-installed green global is authoritative: the shell and the
+          // async bridge (RPC require, __rpcLive, gtRead, conduit) were built
+          // for green; a re-parse of the embedding same-name function would
+          // cross isolates unsafely. Fail closed: skip the candidate. The
+          // lookup runs under RelocateFunction's existing green scopes (it
+          // entered green_iso and opened its HandleScope for the whole lift)
+          // -- re-entering them here is NOT safe under the green-thread
+          // execution-state arming and crashes Isolate::Enter.
+          bool preinstalled = false;
+          {
+            Local<String> gkey = String::NewFromUtf8(
+                green_iso, gname.c_str(), v8::NewStringType::kNormal,
+                gname.length()).ToLocalChecked();
+            preinstalled =
+                green_ctx->Global()->Has(green_ctx, gkey).FromMaybe(false);
+          }
+          if (preinstalled) continue;
+          Local<String> ekey = String::NewFromUtf8(
+              emb_isolate, gname.c_str(), v8::NewStringType::kNormal,
+              gname.length()).ToLocalChecked();
+          Local<Value> gvalue;
+          if (!emb_ctx->Global()->Get(emb_ctx, ekey).ToLocal(&gvalue)) {
+            continue;
+          }
+          handle_capture(gname, gvalue, true);
+        }
+        return;
+      }
+      if (contains_function(value)) {
+        // Object/array holding native/function members (the
+        // `green_threads` binding, an `assert` or
+        // `performance` namespace, ...) can't be structurally
+        // copied. Resolve the free variable on green via the
+        // matching pre-installed global -- the native-binding
+        // shell (installed under `g`/`green_threads`/`gt`) or a
+        // module shim -- of the same name. Left undefined if no
+        // such green global exists: document the limitation.
+        return;
+      }
+      std::unordered_map<uint64_t, GreenIR*> by_addr;  // fresh per name.
+      specs.push_back(LiftSpec{
+          name, GreenCapture(emb_isolate, emb_ctx, value, by_addr), std::string{}, false});
+    };
+    CaptureGreenClosureValues(
+        emb_isolate, emb_fn,
+        [&](const std::string& name, Local<Value> value, int depth) {
+          // The nested walk fires ONLY for a function yielded from emb_fn's
+          // OWN creation frame (depth 0): for the driver's auto-park wrapper
+          // that is the greenBody frame whose `fn` slot holds the user's body
+          // -- the one function whose chain carries the body's free variables.
+          // Deeper frames belong to the lib/module machinery -- their function
+          // values keep the pre-fix behavior (re-parse from source, no chain
+          // walk), so internal frames stay unreached.
+          handle_capture(name, value, depth == 0);
+        });
   }
   //
   // Pass 2 -- green isolate current (RelocateFunction installed it inside its
@@ -5126,6 +5260,12 @@ static void LiftCapturedValues(Isolate* emb_isolate,
     for (const LiftSpec& spec : specs) {
       if (!spec.is_fn) continue;
       std::string program = "(function(){ return " + spec.fn_src + "; })();";
+      // A failed Compile/Run leaves its exception PENDING on the isolate, and a
+      // pending exception resurfaces as a spurious "Uncaught ..." report at the
+      // next boundary. The TryCatch captures it so the skip stays silent: the
+      // name is simply left uninstalled (a body resolving it on green finds
+      // the pre-installed shell binding if one exists).
+      v8::TryCatch tc(green_iso);
       MaybeLocal<Script> compiled = Script::Compile(
           green_ctx, String::NewFromUtf8(green_iso, program.c_str(),
                                          v8::NewStringType::kNormal)
@@ -5632,6 +5772,11 @@ static GreenCallData* SetupAndRunGreenAsyncBody(Isolate* emb, Local<Context> emb
   // context first, then this). gtRead is installed so the body's `await
   // gtRead(...)` free variable resolves; embedding globals like setTimeout are
   // intentionally NOT lifted -- a green-async body bridges I/O through gtRead.
+  // The green native-binding shell (`g`/`green_threads`/`gt`) IS installed
+  // here: it is green-native (not an embedding global), and the closure lift
+  // skips function-bearing captured values like the binding's exports object,
+  // so a body referencing `g` as a free variable resolves it against the
+  // shell -- without this, an async body's `g` would be a ReferenceError.
   std::unique_ptr<Persistent<Function>> relocated;
   {
     v8::Isolate::Scope iso_scope(green);
@@ -5648,6 +5793,7 @@ static GreenCallData* SetupAndRunGreenAsyncBody(Isolate* emb, Local<Context> emb
         v8::MicrotaskQueue::New(green, v8::MicrotasksPolicy::kExplicit);
     body_ctx->SetMicrotaskQueue(data->body_mq_p.get());
     InstallGreenAsyncGlobals(body_ctx, green);
+    InstallGreenBindingShell(body_ctx, green);
     data->context_p.Reset(green, body_ctx);
     // Relocate the function onto THIS body's context and lift its captured free
     // variables there, so the body runs green with its own lift + gtRead.
@@ -7303,47 +7449,103 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       // valid realm.
       Local<Promise::Resolver> resolver =
           Local<Promise::Resolver>::New(isolate, datas[i]->caller_resolver_p);
-      std::unique_ptr<Persistent<Value>> emb_val;
       if (!datas[i]->settle_value_p.IsEmpty()) {
-        GreenValueCopier copier;
-        copier.src = green_isolate_ret;
-        copier.dst = isolate;
-        // Root green_val in a handle scope held ACROSS the copy. green_val is a
-        // Local backed by a handle-stack slot; once that scope closes, the slot is
-        // free and CopyValueAcross's own nested HandleScope reclaims it, clobbering
-        // the value mid-copy (observed: a green number rebuilt into an embedding
-        // object). Keep green_scope/green_hs live through CopyValueAcross so the
-        // source handle stays valid.
-        v8::Isolate::Scope green_scope(green_isolate_ret);
-        HandleScope green_hs(green_isolate_ret);
-        Local<Value> green_val =
-            Local<Value>::New(green_isolate_ret, datas[i]->settle_value_p);
-        emb_val = CopyValueAcross(copier, green_val);
-        // Only resolve once the settle value was captured. If the drive loop
-        // stalled (returned false before this body settled), leave the caller
-        // promise pending -- the documented "valid, unsettled" outcome -- and
-        // avoid dereferencing an empty emb_val (a null read).
-        Local<Context> rctx = Local<Context>::New(isolate, datas[i]->caller_ctx_p);
-        Local<Value> resolved_val = Local<Value>::New(isolate, *emb_val);
-        // Reject the caller Promise when the body REJECTED (not merely resolved
-        // with its error): a thrown body must surface as a rejection so the JS
-        // caller's await throws the real error instead of resolving with it. The
-        // body promise is rooted on the body's own green isolate (a per-worker
-        // isolate under GT_ASYNC_WORKER_ISOLATES), so read its state there.
+        // Read the settle state and the Error recon metadata ON THE GREEN
+        // ISOLATE first: the body promise's state and the rejection reason's
+        // non-enumerable name/message live only on the green heap, and the
+        // structural copy below drops an Error's name/message -- the caller
+        // would reject with {}. An Error-like reason is instead rebuilt on the
+        // embedding isolate via ReconstructError: the same faithful pattern as
+        // the persist path (drive-hand-off settle capture ->
+        // PersistResolveCallerFromIR). Non-Error reasons (plain objects,
+        // arrays, strings, primitives) keep crossing structurally, exactly as
+        // before.
         bool rejected = false;
         {
           v8::Isolate::Scope iso_scope(datas[i]->isolate);
           HandleScope hs(datas[i]->isolate);
           if (!datas[i]->async_promise_p.IsEmpty()) {
+            // The body promise is rooted on the body's own green isolate (a
+            // per-worker isolate under GT_ASYNC_WORKER_ISOLATES), so read its
+            // state there.
             Local<Promise> body_p =
                 Local<Promise>::New(datas[i]->isolate, datas[i]->async_promise_p);
             rejected = body_p->State() == v8::Promise::PromiseState::kRejected;
           }
+          if (rejected && !datas[i]->context_p.IsEmpty()) {
+            // Error-like heuristic IDENTICAL to the persist settle capture: a
+            // non-array object carrying string name/message. Read on the
+            // body's own green context (the one the body ran in), entered as
+            // current so the Utf8Value reads below resolve it. Limitation
+            // (same as the persist path): the reconstruction carries name +
+            // message only -- a cross-isolate stack is not faithful and is
+            // never fabricated here, and own enumerable properties of a thrown
+            // Error do not cross the recon.
+            Local<Value> gval =
+                Local<Value>::New(datas[i]->isolate, datas[i]->settle_value_p);
+            if (gval->IsObject() && !gval->IsArray()) {
+              Local<Context> gctx =
+                  Local<Context>::New(datas[i]->isolate, datas[i]->context_p);
+              v8::Context::Scope ctx_scope(gctx);
+              Local<String> name_key = String::NewFromUtf8(
+                  datas[i]->isolate, "name",
+                  v8::NewStringType::kNormal).ToLocalChecked();
+              Local<String> msg_key = String::NewFromUtf8(
+                  datas[i]->isolate, "message",
+                  v8::NewStringType::kNormal).ToLocalChecked();
+              Local<Value> name_v, msg_v;
+              if (Local<Object>::Cast(gval)->Get(gctx, name_key).ToLocal(&name_v) &&
+                  name_v->IsString() &&
+                  Local<Object>::Cast(gval)->Get(gctx, msg_key).ToLocal(&msg_v) &&
+                  msg_v->IsString()) {
+                String::Utf8Value nv(datas[i]->isolate, name_v);
+                datas[i]->settle_err_name.assign(*nv, nv.length());
+                String::Utf8Value mv(datas[i]->isolate, msg_v);
+                datas[i]->settle_err_msg.assign(*mv, mv.length());
+                datas[i]->settle_err_recon = true;
+              }
+            }
+          }
         }
-        if (rejected)
-          resolver->Reject(rctx, resolved_val);
-        else
-          resolver->Resolve(rctx, resolved_val);
+        // Only resolve once the settle value was captured. If the drive loop
+        // stalled (returned false before this body settled), leave the caller
+        // promise pending -- the documented "valid, unsettled" outcome.
+        Local<Context> rctx = Local<Context>::New(isolate, datas[i]->caller_ctx_p);
+        if (rejected && datas[i]->settle_err_recon) {
+          // Error-like rejection: rebuild the exact class from the name/message
+          // read on the green isolate above. Enter rctx so the single-arg
+          // Exception constructors resolve the embedding context (the rule
+          // PersistResolveCallerFromIR follows).
+          v8::Context::Scope rctx_scope(rctx);
+          resolver->Reject(rctx,
+                           ReconstructError(isolate, datas[i]->settle_err_name,
+                                            datas[i]->settle_err_msg));
+        } else {
+          GreenValueCopier copier;
+          copier.src = green_isolate_ret;
+          copier.dst = isolate;
+          // Root green_val in a handle scope held ACROSS the copy. green_val is a
+          // Local backed by a handle-stack slot; once that scope closes, the slot is
+          // free and CopyValueAcross's own nested HandleScope reclaims it, clobbering
+          // the value mid-copy (observed: a green number rebuilt into an embedding
+          // object). Keep green_scope/green_hs live through CopyValueAcross so the
+          // source handle stays valid.
+          v8::Isolate::Scope green_scope(green_isolate_ret);
+          HandleScope green_hs(green_isolate_ret);
+          Local<Value> green_val =
+              Local<Value>::New(green_isolate_ret, datas[i]->settle_value_p);
+          std::unique_ptr<Persistent<Value>> emb_val =
+              CopyValueAcross(copier, green_val);
+          Local<Value> resolved_val = Local<Value>::New(isolate, *emb_val);
+          // Reject the caller Promise when the body REJECTED (not merely
+          // resolved with its error): a thrown body must surface as a rejection
+          // so the JS caller's await throws the real error instead of
+          // resolving with it.
+          if (rejected)
+            resolver->Reject(rctx, resolved_val);
+          else
+            resolver->Resolve(rctx, resolved_val);
+        }
       }
       results->Set(ctx, i, resolver->GetPromise()).Check();
     }
@@ -9448,21 +9650,33 @@ static void GreenAssertNotEqual(const FunctionCallbackInfo<Value>& args) {
   }
 }
 
-static void InstallGreenGlobalsShell(Local<Context> green_ctx) {
-  v8::Isolate::Scope isolate_scope(g_green_isolate);
-  HandleScope scope(g_green_isolate);
+// Install the green native-binding shell (spawn/spawnAll/yield/addrOf/
+// cowCloneOf/version) under the `g`/`green_threads`/`gt` aliases on green_ctx.
+// A body that references the binding as a free variable resolves it against
+// these green globals: the closure lift re-parses function-bearing captured
+// values into fresh green code that never carries their native methods and
+// must not share an embedding SFI (an F1 cross-heap hazard) -- so the binding
+// itself has to exist as a green global. Green-async
+// bodies run in their OWN realm (SetupAndRunGreenAsyncBody), so this is called
+// for the shared green context (via InstallGreenGlobalsShell) AND for every
+// per-body async context -- the shared context alone would leave an async
+// body's `g` free variable unresolvable.
+static void InstallGreenBindingShell(Local<Context> green_ctx,
+                                     Isolate* green_iso) {
+  v8::Isolate::Scope isolate_scope(green_iso);
+  HandleScope scope(green_iso);
   // Suspend green-isolate marking across the allocate + install window so GC
   // cannot move the freshly-created object and its functions while we root them.
-  GreenGCPause gc(g_green_isolate);
+  GreenGCPause gc(green_iso);
   Context::Scope ctx_scope(green_ctx);
-  Local<Object> g_shell = Object::New(g_green_isolate);
+  Local<Object> g_shell = Object::New(green_iso);
   auto set_method = [&](const char* name,
                         void (*cb)(const FunctionCallbackInfo<Value>&)) {
     Local<Function> f =
-        FunctionTemplate::New(g_green_isolate, cb)
+        FunctionTemplate::New(green_iso, cb)
             ->GetFunction(green_ctx)
             .ToLocalChecked();
-    Local<String> key = String::NewFromUtf8(g_green_isolate, name,
+    Local<String> key = String::NewFromUtf8(green_iso, name,
                                             v8::NewStringType::kNormal)
                             .ToLocalChecked();
     g_shell->Set(green_ctx, key, f).Check();
@@ -9475,19 +9689,40 @@ static void InstallGreenGlobalsShell(Local<Context> green_ctx) {
 
   g_shell->Set(
       green_ctx,
-      String::NewFromUtf8(g_green_isolate, "version",
+      String::NewFromUtf8(green_iso, "version",
                           v8::NewStringType::kNormal)
           .ToLocalChecked(),
-      String::NewFromUtf8(g_green_isolate, "1",
+      String::NewFromUtf8(green_iso, "1",
                           v8::NewStringType::kNormal)
           .ToLocalChecked())
       .Check();
-  // A body that references the green_threads binding as a free variable resolves
-  // it against a green global. The captured name is arbitrary (here `g`, but
-  // examples name it `green_threads`), so install the shell under every alias;
-  // the closure lift deliberately skips function-bearing captured values because
-  // their native methods can't be copied into green without reusing an embedding
-  // SFI (an F1 hazard). The shell provides working green implementations.
+  // The captured name is arbitrary (here `g`, but examples name it
+  // `green_threads`), so install the shell under every alias.
+  auto set_global = [&](const char* gname, Local<Object> gobj) {
+    green_ctx->Global()->Set(
+        green_ctx,
+        String::NewFromUtf8(green_iso, gname,
+                            v8::NewStringType::kNormal)
+            .ToLocalChecked(),
+        gobj).Check();
+  };
+  set_global("g", g_shell);
+  set_global("green_threads", g_shell);
+  set_global("gt", g_shell);
+}
+
+static void InstallGreenGlobalsShell(Local<Context> green_ctx) {
+  v8::Isolate::Scope isolate_scope(g_green_isolate);
+  HandleScope scope(g_green_isolate);
+  // Suspend green-isolate marking across the allocate + install window so GC
+  // cannot move the freshly-created object and its functions while we root them.
+  GreenGCPause gc(g_green_isolate);
+  Context::Scope ctx_scope(green_ctx);
+  // Provide the green `g` shell so a body that references the native binding as
+  // a free variable resolves it (native/function-bearing bindings are skipped by
+  // the closure lift -- see LiftCapturedValues -- because moving them across
+  // isolates would share an embedding SFI, an F1 cross-heap hazard).
+  InstallGreenBindingShell(green_ctx, g_green_isolate);
   auto set_global = [&](const char* gname, Local<Object> gobj) {
     green_ctx->Global()->Set(
         green_ctx,
@@ -9496,9 +9731,6 @@ static void InstallGreenGlobalsShell(Local<Context> green_ctx) {
             .ToLocalChecked(),
         gobj).Check();
   };
-  set_global("g", g_shell);
-  set_global("green_threads", g_shell);
-  set_global("gt", g_shell);
   // Green `require(name)` global (sync bodies share this context). Async bodies
   // also get it via InstallGreenAsyncGlobals. Loads a Node module on the
   // embedding realm and returns its exports as a green proxy.
