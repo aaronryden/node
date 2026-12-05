@@ -4,9 +4,9 @@
 // plans/conduit-pump-worker-unification-plan.md).
 //
 // Before Batch 3 a conduit (__drive_persist) body had NO pump: its require()
-// fell back to GreenBridgeLegacy, a drive worker entering the embedding
-// isolate directly -> the GetRootForNonJSReceiver FATAL. Batch 3 arms a
-// detached-mode RPC service: g_emb_rpc_service_active is the union of
+// fell back to a legacy direct-entry path, a drive worker entering the
+// embedding isolate directly -> the GetRootForNonJSReceiver FATAL. Batch 3
+// arms a detached-mode RPC service: g_emb_rpc_service_active is the union of
 // (one-shot pump running) OR (>=1 persistent set live), and an UNREF'd
 // uv_async on uv_default_loop services the queue ON THE MAIN THREAD while
 // sets are live. Conduit bodies run green BY DEFAULT (Batch 6 flip removed
@@ -43,13 +43,15 @@
 //                contexts in one process (g_emb_rpc_service_mtx serializes).
 //   hazard-5     a sync one-shot body requiring while a conduit set is live
 //                (driven through __m2_probe -- the JS-reachable no-pump
-//                surface; GreenThreadPool workers carry the same guard) fails
-//                honestly with the "no embedding service thread" error: the
-//                RPC path there would enqueue with no servicer (main blocked,
-//                detached cb cannot fire, no pump) and hang, and legacy emb
-//                entry from a green-armed worker FATALs (the pre-existing
-//                GetRootForNonJSReceiver class, reproduced even with the
-//                service flag false). See the WINDOW NOTE in block 4.
+//                surface) fails honestly with the "no embedding service
+//                thread" error: the RPC path there would enqueue with no
+//                servicer (main blocked, detached cb cannot fire, no pump) and
+//                hang. §8 endgame kept this guard + check: the M2Probe
+//                fan-out workers are still servicer-less one-shot body runners
+//                (main blocked in the probe), so removing the guard would turn
+//                the honest error into a hang. (The GreenThreadPool sync-pool
+//                workers that also carried the guard are gone with the pool;
+//                M2Probe is the only remaining setter.) See block 4.
 //
 // Routing (Batch 6 flip): the ONE-SHOT body below requires fs/os and runs
 // green BY DEFAULT -- the RPC bridge services it via the pump; no opt-in env
@@ -125,9 +127,9 @@ async function main() {
       // fs.promises.stat of the existing file resolves with the stat values
       // (the wire carries the Stats object's own enumerable properties).
       // Before P2 this call threw the honest P1 error ("promise bridging for
-      // persist bodies lands in P2"); the RPC surface is still the only place
-      // this happens (the legacy bridge serves sync-pool bodies, not this
-      // green path).
+      // persist bodies lands in P2"); the RPC surface is the only place this
+      // happens (the legacy bridge is gone -- §8 endgame -- and never served
+      // this green path anyway).
       const st = await fs.promises.stat(path);
       out.statSize = st && st.size;
       out.statMode = st && st.mode;
@@ -284,17 +286,18 @@ async function main() {
 
   // Hazard-5 guard: a SYNC one-shot body requiring while a conduit set is
   // live must fail honestly and deterministically -- the RPC path there
-  // enqueues with NO servicer (main is blocked in the drive, the detached cb
-  // cannot fire, no pump exists for a sync pool) and would hang, and the
-  // legacy emb entry is not a sound fallback from a green-armed worker
-  // (GetRootForNonJSReceiver FATAL -- pre-existing, the class the RPC bridge
-  // exists to avoid). The guard throws the no-service error instead: the body
-  // catches it, so the probe completes with the honest message. __m2_probe is
-  // the JS-reachable surface whose workers run one-shot bodies with no pump
-  // (GreenThreadPool workers carry the same guard); GT_M2_WARMUP=1 (set at
-  // the top) keeps the body off the main-thread warmup -- the guard lives on
-  // the workers -- and n=1 avoids concurrent-compile concerns. The watchdog
-  // covers a regression to hang.
+  // enqueues with NO servicer (main is blocked in the probe, the detached cb
+  // cannot fire, no pump exists) and would hang. The guard throws the
+  // no-service error instead: the body catches it, so the probe completes with
+  // the honest message. __m2_probe is the JS-reachable surface whose fan-out
+  // workers run one-shot bodies with no pump; those workers carry the guard
+  // (§8 endgame: the GreenThreadPool sync-pool workers that also carried it are
+  // gone with the pool, M2Probe is the only remaining setter -- the guard stays
+  // because these workers are still servicer-less, and removing it would turn
+  // this honest error into a hang). GT_M2_WARMUP=1 (set at the top) keeps the
+  // body off the main-thread warmup -- the guard lives on the workers -- and
+  // n=1 avoids concurrent-compile concerns. The watchdog covers a regression to
+  // hang.
   {
     // Keep a conduit set LIVE across the probe: persist_set_count > 0 makes
     // service_active true even though no pump exists for this drive.

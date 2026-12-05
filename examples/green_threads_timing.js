@@ -35,9 +35,12 @@ const NUM_THREADS = Number(process.env.GT_TIMING_THREADS || '12');
 const CHUNKS = Number(process.env.GT_TIMING_CHUNKS || '6');
 const FIB_PER_CHUNK = Number(process.env.GT_TIMING_FIB_PER_CHUNK || '4000');
 const YIELD_EVERY = Number(process.env.GT_TIMING_YIELD_EVERY || '1');
-// Resolved OS-worker count mirrors RunTasks in src/green_threads.cc: use
-// GT_NUM_WORKERS when set (> 0), else the host core count. GreenThreadPool caps
+// Resolved OS-worker count mirrors the async drive in src/green_threads.cc:
+// use GT_NUM_WORKERS when set (> 0), else the host core count. The drive caps
 // this at the number of bodies, so it is a true upper bound on parallelism.
+// NOTE (§8 endgame): the sync pool + cooperative yield() interleave are gone;
+// bodies run async on the drive workers and yield() is now a no-op, so this
+// harness measures async-drive parallelism, not cooperative nesting.
 const os = require('node:os');
 const numWorkers = (Number(process.env.GT_NUM_WORKERS) || 0) > 0
   ? Number(process.env.GT_NUM_WORKERS)

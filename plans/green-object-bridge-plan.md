@@ -552,9 +552,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
     arm-test / H3 inbound-feed — gate bodies are conduit-shaped with no
     require in bodies, never touch routing → not flip-related; residual for
     §8-endgame hardening).
-- **§8 endgame (later)**: sync-pool service/routing decision → delete
-  GreenBridgeRequireLegacy + the sync pool.Run emb-entry window → the
-  single require path is complete (user's "everything unified").
+- **§8 endgame — SHIPPED (verified + committed)**: the sync spawn path was DELETED outright, not serviced (user chose Option B, "remove syncSpawn"). Deleted: GreenThreadPool (class/WorkerEntry/Run/g_current_pool_scheduler/PrimeBody) + the GT_TRUE_PARALLEL pre-pool block; the RunTasks sync dispatch (has_sync/has_async → `any_body = n > 0`; non-async bodies at the native boundary now get an honest TypeError "each body must be an async function" — no public sync-spawn JS API ever existed: every surface wraps async via greenBody/greenConduitBody); the legacy require path (GreenBridgeRequireLegacy, GreenEmbWrapValue, GreenBridgeMethod/GreenBridgeMethodCallback, GreenEmbPromiseReaction) → **RPC is the ONLY require path** (dispatcher: service-active → hazard-5 guard | RPC; service-inactive → honest "no embedding service thread" error). KEPT with reasons: hazard-5 guard g_green_no_rpc_servicer_thread (M2Probe fan-out setter live — probe workers are servicer-less; deleting → cv hang); vestigial GreenEmbReact/pending_emb cluster (no producer remains; drains inert; removal deferred — touches 6 core-drive sites); SetupAndRunAsyncBody serial-mode branch (GT_SHARED_HEAP=0, by design); GreenHandleWindowOpen/Close handshake. Reachability proof: all public JS spawns wrap async; __m2_probe is diagnostic-only (test-green-threads-forced-gc.js + parallel-disjoint.js depend on it). Verification: acceptance ALL_GREEN 18/18 rc=0; 13 standalone gates env-free failures=0; p0 RESOLVED; proxy 5/5; h_conduit_spawn 3/3 (flake did not reproduce); spawnall-n2 rc=0; greps: legacy symbols comment-only hits, GT_FORCE_GREEN_REQUIRE 0, traces 0. Residuals after endgame: vestigial-cluster cleanup, second-drive settled-slot wedge, h_conduit_spawn H2/H3 flake, BigInt {} rejection.
 
 - **B5d as-built (SHIPPED — verified + committed)**:
   - Item 1 (R9): dead-handler registry (EmbRpcDeadHandlerIds + EmbRpcMarkHandlersDead, leaf mutex) + drive wake-intent accounting (g_emb_rpc_drive_wake_intents atomic; publish checks intents/retired gts before the one-shot ReactivateGreenThread) + settle-capture ONE-WAY UNSUBSCRIBES: settled bodies' handlers/instances marked dead emb-side (late events neither publish nor wake; registry growth bounded).
@@ -667,8 +665,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
       require()-ing async bodies green by default; SetupAndRunAsyncBody kept for
       serial mode; legacy bridge = §8 endgame; h_conduit_spawn pre-existing
       low-rate H2/H3 flake documented as residual).
-- [ ] §8 endgame: sync-pool service → legacy bridge deletion (single
-      require path complete).
+- [x] §8 endgame: SHIPPED — sync path deleted, legacy bridge deleted, RPC is the single require path (see endgame block above; user chose B "remove syncSpawn").
 
 
 ## Chores (post-flip) — SHIPPED

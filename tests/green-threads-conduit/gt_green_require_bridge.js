@@ -3,7 +3,8 @@
 // pump-thread RPC bridge (GreenBridgeRequireRpc).
 //
 // The crash this replaces: a drive worker entering the embedding isolate
-// directly (GreenBridgeRequireLegacy) while the pump thread concurrently owned
+// directly (the legacy direct-entry require fallback, since deleted in the
+// §8 endgame) while the pump thread concurrently owned
 // emb -> shared thread_local_top_ corruption -> GetRootForNonJSReceiver FATAL.
 // The RPC bridge keeps the worker OUT of emb entirely: module loads and method
 // calls are serviced by the pump (the sole legitimate emb owner during the
@@ -56,8 +57,9 @@ async function main() {
   // workers -- the path where the RPC bridge services require() calls.
   // (Conduit mode (__drive_persist) resumes bodies on the main thread with no
   // pump; its require() calls ride the detached-mode RPC service instead --
-  // proven by gt_conduit_require.js. The legacy bridge serves only sync-pool
-  // bodies; the sync-pool service decision is the §8 endgame.)
+  // proven by gt_conduit_require.js. §8 endgame: the RPC bridge is now the
+  // ONLY require path -- the legacy bridge and the sync-pool that were its
+  // last consumers are deleted.)
   const promise = g.spawn(
     async function requireBody() {
       const out = {};

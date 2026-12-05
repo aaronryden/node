@@ -202,6 +202,15 @@ struct GreenCallData;
 // green resolve + marshal to green happen on the drive worker, matching the
 // gtRead model (GreenIoWork stores buf/err on a libuv pool thread and the
 // owning drive worker reads + resolves it after Reactivate).
+//
+// §8 ENDGAME NOTE -- VESTIGIAL: this react + the GreenCallData::pending_emb
+// vector were the LEGACY bridge's promise machinery (populated only by the now
+// deleted GreenBridgeMethodCallback / GreenEmbPromiseReaction). The RPC surface
+// uses its own EmbRpcPromiseSlot + g_emb_rpc_settled_queue path instead, so
+// pending_emb is never populated and the drive-worker drains / teardown releases
+// that walk it are inert no-ops. Kept (not removed) because they are woven into
+// the core drive worker + both teardowns; removing them is a separate cleanup
+// with no functional effect. See the pending_emb field comment below.
 struct GreenEmbReact {
   // Owning body. MAY be freed (RunTasks teardown, on the async-drive stall path)
   // before the bridged emb-Promise settles, so GreenEmbPromiseReaction must NOT
@@ -283,11 +292,11 @@ struct GreenCallData {
   // needs no lock. Kept alive on data (freeing it also frees the reads) until
   // the async teardown loop below clears it.
   std::vector<std::unique_ptr<GreenIoWork>> pending_reads;
-  // Outstanding bridged emb-Promise settles (GreenEmbReact), submitted by this
-  // body when a bridged method returns an emb Promise (e.g. fs.promises.*). The
-  // owning drive worker resolves each settled GP into the body's green queue;
-  // like pending_reads, appended only by the setup/green-thread that owns the
-  // body and drained only by its owning drive worker -- never concurrently.
+  // Outstanding bridged emb-Promise settles (GreenEmbReact). §8 ENDGAME --
+  // VESTIGIAL: only the deleted legacy bridge (GreenBridgeMethodCallback) ever
+  // populated this; the RPC surface uses pending_bridges + EmbRpcPromiseSlot
+  // instead, so this vector is always empty and its drain/teardown walks are
+  // inert no-ops. Kept for the same reason as the GreenEmbReact struct note.
   std::vector<std::unique_ptr<GreenEmbReact>> pending_emb;
   // Batch 4 P1: outstanding promise-bridge calls this body issued through the
   // RPC surface and has NOT yet been delivered (or explicitly dropped). The
@@ -421,8 +430,10 @@ struct GreenCallData {
   // a bare GreenThread* descriptor (created in SetupAndRunGreenAsyncBody) used
   // ONLY by the cooperative block/resume primitives to free the OS core while
   // parked on I/O -- NOT a runnable green thread and no COW view. `awaiting`
-  // stays true so the pool never creates a runnable green thread / COW view for
-  // one and the sync teardown loop skips it.
+  // marks this body for the async result-collection path (its caller row is the
+  // caller-facing Promise); no runnable green thread / COW view is ever created
+  // for it (§8 endgame: the sync pool that used to run+tear-down non-awaiting
+  // bodies is gone).
   bool async_green = false;
   // Rooted on data->isolate (the green isolate): the body's pending promise,
   // held from fn->Call until the drive phase settles it.
@@ -446,10 +457,11 @@ struct GreenCallData {
   // Scheduler bound at body creation (SetupAndRunGreenAsyncBody's drive_sched
   // param): the one-shot drive scheduler during a RunTasks round, the global
   // persistent-drive scheduler on the __drive_persist path. gtRead submissions
-  // (GreenGtRead) and bridged-promise reactions (GreenBridgeMethodCallback)
-  // capture THIS pointer instead of the g_async_drive_scheduler global, so a
-  // one-shot round and the persistent worker can run concurrently (the
-  // interference gate's shapes) without cross-binding wakes.
+  // (GreenGtRead) and the RPC promise-bridge reactions (EmbRpcPromiseSlot, bound
+  // via spawn_affinity) capture THIS pointer instead of the
+  // g_async_drive_scheduler global, so a one-shot round and the persistent
+  // worker can run concurrently (the interference gate's shapes) without
+  // cross-binding wakes.
   vi::GreenScheduler* drive_sched = nullptr;
   // Written by the persistent worker at settle hand-off (green side, while the
   // body's isolate scope is live), read by the main loop's settle callback
@@ -699,73 +711,6 @@ static std::mutex g_persist_worker_mtx;
 static std::vector<GreenResumeSet*> g_persist_sets_worker;
 static std::once_flag g_persist_worker_once;
 
-// Embedding-promise settle reaction. Fires ON the embedding realm (the emb
-// Promise lives there, so its reactions run there when its event loop progresses
-// it). Records the settle value (args[0]) into an emb-rooted Persistent and flags
-// settlement, then Reactivates the owning body's drive worker so the drive loop
-// can resolve the GREEN promise GP the body awaited. Like GreenIoExecute handing
-// buf/err back from a libuv pool thread, this only touches emb state + the
-// reactivation signal -- all green work happens later on the owning drive worker.
-//
-// UAF-safety: a stranded react (its emb-Promise has not settled when the drive
-// stalls) is deliberately NOT freed by RunTasks teardown -- ownership is
-// transferred to this reaction (see RunTasks's async teardown). So r is valid
-// here on both paths. On the normal path (drive active) the worker owns r; on
-// the late path (drive gone) this reaction is the last owner and frees r.
-static void GreenEmbPromiseReaction(const FunctionCallbackInfo<Value>& args) {
-  GreenEmbReact* r = static_cast<GreenEmbReact*>(
-      v8::External::Cast(*args.Data())->Value());
-  v8::Isolate* emb = args.GetIsolate();
-  v8::HandleScope hs(emb);
-  r->settle_val_p.Reset(emb, args[0]);
-  // Capture the scheduler pointer BEFORE flagging settlement: once emb_settled
-  // is visible, the observing drive worker may free this react (released-guard),
-  // so no field of r may be read after the store. The persistent path only
-  // needs sched + the process-lifetime wake descriptor; the one-shot path's
-  // r->data read stays safe because body data outlives the one-shot drive.
-  vi::GreenScheduler* sched = r->sched;
-  r->emb_settled.store(true, std::memory_order_release);
-  if (g_async_drive_active.load(std::memory_order_acquire)) {
-    // Drive still running: the react is still in the body's pending_emb and a
-    // drive worker will drain it, resolve GP with settle_val_p, and free r.
-    // Hand off -- leave r owned by the worker and do NOT touch data/sched once
-    // the drive is gone (they dangle after RunTasks).
-    if (sched != nullptr && r->data != nullptr && r->data->gt != nullptr)
-      sched->ReactivateGreenThread(r->data->gt);
-    return;
-  }
-  if (g_persistent_drive_active.load(std::memory_order_acquire) &&
-      sched == g_persistent_drive_scheduler && sched != nullptr) {
-    // Persistent drive (Batch 2): the global worker owns this body's data and
-    // may free it any tick after observing emb_settled -- so NEVER touch
-    // r->data here. Wake the worker through the dedicated process-lifetime
-    // wake descriptor + the lock-free predicate flag; the worker frees this
-    // react (released-guarded) once it sees emb_settled in its stranded watch.
-    g_persist_wake.store(true, std::memory_order_release);
-    sched->ReactivateGreenThread(g_persist_wake_gt);
-    return;
-  }
-  // Drive already torn down (stall path): no worker will drain this react, and
-  // RunTasks transferred its ownership to the reaction (teardown did NOT free
-  // it), so this late reaction -- which runs on the embedding realm after
-  // RunTasks returned -- is the last reference. Only r->settle_val_p (emb-rooted)
-  // and the atomic flag are touched; r's green Persistents are disposed by the
-  // delete on the same emb/RunTasks thread path that already resets them at
-  // teardown. Free it exactly once (released guards a race with a worker free).
-  if (!r->released.exchange(true)) delete r;
-}
-
-// One bridged embedding method, exposed to green as a plain JS function. Its
-// callback marshals args green->emb, calls the real emb method, and marshals the
-// result emb->green. A Promise result is bridged to a fresh GREEN promise (GP)
-// the body awaits (see GreenBridgeRequire/GreenEmbReact): the body suspends on GP
-// while the emb Promise runs its async I/O on emb, and the drive loop resolves GP
-// + Reactivates the body once the emb reaction settles.
-struct GreenBridgeMethod {
-  Persistent<Value> method_p;    // emb: the function to call.
-  Persistent<Value> receiver_p;  // emb: the object it is a property of (this).
-};
-
   // Per-OS-thread pointer to the green-async body whose continuation is currently
   // being driven on this thread. GreenGtRead installs each read here so the body's
   // owning worker can find and resolve it in the body's own queue. Set by the
@@ -809,288 +754,17 @@ struct GreenValueCopier {
   Isolate* dst;  // Isolate to rebuild the value on.
 };
 
-// Forward declaration: defined below; GreenBridgeMethodCallback (just after)
-// uses it to marshal args/results across the green/embedding isolate boundary.
+// Forward declaration: defined below; the green/embedding value marshaling
+// helpers use it to copy values across the isolate boundary.
 static std::unique_ptr<Persistent<Value>> CopyValueAcross(
     const GreenValueCopier& copier, Local<Value> value);
-
-static void GreenBridgeMethodCallback(const FunctionCallbackInfo<Value>& args) {
-  GreenBridgeMethod* m =
-      static_cast<GreenBridgeMethod*>(v8::External::Cast(*args.Data())->Value());
-  v8::Isolate* green = args.GetIsolate();
-  v8::HandleScope hs(green);
-  Local<Context> gctx = green->GetCurrentContext();
-  const int argc = args.Length();
-
-  Isolate* emb = g_green_emb_loader_isolate;
-  Local<Context> emb_ctx = Local<Context>::New(emb, g_green_emb_ctx_p);
-
-  // Marshal each green arg to embedding and unbox into emb Locals held in
-  // emb_scope (below) so they stay rooted for the whole Call. CopyValueAcross
-  // manages its own isolate/handle scopes internally and returns a durable
-  // emb-rooted Persistent; we unbox it here while emb_scope is live.
-  v8::TryCatch tc(emb);
-  {
-    v8::Isolate::Scope iso_scope(emb);
-    HandleScope emb_hs(emb);
-    v8::Context::Scope emb_ctx_scope(emb_ctx);
-
-    std::vector<Local<Value>> emb_argv;
-    emb_argv.reserve(argc);
-    for (int i = 0; i < argc; i++) {
-      GreenValueCopier copier{green, emb};
-      auto cp = CopyValueAcross(copier, args[i]);
-      emb_argv.push_back(Local<Value>::New(emb, *cp));
-    }
-
-    Local<Function> meth =
-        Local<Function>::Cast(Local<Value>::New(emb, m->method_p));
-    Local<Value> recv = Local<Value>::New(emb, m->receiver_p);
-    Local<Value> result;
-    if (!meth->Call(emb_ctx, recv, argc, emb_argv.data()).ToLocal(&result)) {
-      // Embedding method threw: copy the exception back and rethrow on green.
-      Local<Value> exc = tc.HasCaught() ? tc.Exception() : v8::Undefined(emb);
-      {
-        GreenValueCopier copier{emb, green};
-        auto ep = CopyValueAcross(copier, exc);
-        v8::Isolate::Scope green_scope(green);
-        green->ThrowException(Local<Value>::New(green, *ep));
-        args.GetReturnValue().SetUndefined();
-        return;
-      }
-    }
-
-    // Promise result: bridge GP (green) to the body's await via a pending emb
-    // settle. The body suspends on GP; the drive loop resolves it once the emb
-    // Promise settles.
-    if (result->IsPromise()) {
-      Local<Context> bctx = gctx;
-      Local<Promise::Resolver> gp_res;
-      if (!Promise::Resolver::New(bctx).ToLocal(&gp_res)) {
-        green->ThrowException(v8::Exception::Error(
-            String::NewFromUtf8(green,
-                "green_threads: cannot create green promise resolver",
-                v8::NewStringType::kNormal).ToLocalChecked()));
-        args.GetReturnValue().SetUndefined();
-        return;
-      }
-      Local<Promise> gp = gp_res->GetPromise();
-      Local<Promise> emb_p = Local<Promise>::Cast(result);
-      const bool is_async = (g_green_driving_body != nullptr);
-      if (!is_async) {
-        // No body driving -- cannot suspend an await on GP. Fail clearly rather
-        // than silently drop the async result.
-        Local<Value> e = v8::Exception::Error(String::NewFromUtf8(
-            green, "green_threads: async bridge called without a driving body",
-            v8::NewStringType::kNormal).ToLocalChecked());
-        green->ThrowException(e);
-        args.GetReturnValue().SetUndefined();
-        return;
-      }
-      GreenCallData* data = g_green_driving_body;
-      // Bind the reaction to the BODY's drive scheduler (one-shot round vs the
-      // global persistent worker), not the g_async_drive_scheduler global: a
-      // persistent body's reaction must Reactivate through the persistent
-      // scheduler even while a one-shot round owns that global (or null).
-      vi::GreenScheduler* sched = data->drive_sched;
-      auto make_react = [&](bool is_err) {
-        GreenEmbReact* r = new GreenEmbReact();
-        r->data = data;
-        r->sched = sched;
-        r->is_error = is_err;
-        r->green_ctx_p.Reset(green, bctx);
-        r->gp_res_p.Reset(green, gp_res);
-        return r;
-      };
-      GreenEmbReact* ful = make_react(false);
-      GreenEmbReact* rej = make_react(true);
-      Local<v8::External> ef = v8::External::New(green, ful);
-      Local<v8::External> er = v8::External::New(green, rej);
-      Local<Function> fulfillFn =
-          Function::New(emb_ctx, GreenEmbPromiseReaction, ef).ToLocalChecked();
-      Local<Function> rejectFn =
-          Function::New(emb_ctx, GreenEmbPromiseReaction, er).ToLocalChecked();
-      (void)emb_p->Then(emb_ctx, fulfillFn, rejectFn).ToLocalChecked();
-      data->pending_emb.push_back(
-          std::unique_ptr<GreenEmbReact>(ful));
-      data->pending_emb.push_back(
-          std::unique_ptr<GreenEmbReact>(rej));
-      args.GetReturnValue().Set(gp);
-      return;
-    }
-
-    // Sync result: marshal emb -> green within a green scope, then return it.
-    Local<Value> gres;
-    {
-      GreenValueCopier copier{emb, green};
-      auto cp = CopyValueAcross(copier, result);
-      v8::Isolate::Scope green_scope(green);
-      HandleScope green_hs(green);
-      gres = Local<Value>::New(green, *cp);
-    }
-    args.GetReturnValue().Set(gres);
-    return;
-  }
-}
-
-// Wrap an embedding-isolate value into a green proxy so a green body sees a
-// working Node API. Functions become GreenBridgeMethod-backed green functions
-// (each call round-trips through the embedding isolate); plain objects recurse
-// (so nested namespaces like fs.promises.readFile resolve lazily); everything
-// else (strings/numbers/arrays/primitive objects) copies via CopyValueAcross.
-// `receiver` is the embedding object `v` is a property of and is used as `this`
-// when `v` is a function.
-static Local<Value> GreenEmbWrapValue(Isolate* green, Local<Context> gctx,
-                                      Isolate* emb, Local<Context> emb_ctx,
-                                      Local<Value> v, Local<Value> receiver) {
-  // One green HandleScope roots every handle created in this call and in any
-  // recursion below (including the green proxies returned), so nested results
-  // survive until they are Set into their parent object.
-  HandleScope top(green);
-  v8::Isolate::Scope green_iso(green);
-  v8::Context::Scope gc(gctx);
-  if (v->IsFunction()) {
-    GreenBridgeMethod* m = new GreenBridgeMethod();
-    {
-      v8::Isolate::Scope emb_iso(emb);
-      HandleScope ehe(emb);
-      v8::Context::Scope ecs(emb_ctx);
-      m->method_p.Reset(emb, v);
-      m->receiver_p.Reset(emb, receiver);
-    }
-    Local<v8::External> ext = v8::External::New(green, m);
-    return v8::FunctionTemplate::New(green, GreenBridgeMethodCallback, ext)
-        ->GetFunction(gctx).ToLocalChecked();
-  }
-  // Plain JS object: enumerate on emb, wrapping each child and building the
-  // green object. A method child uses `v` as `this`; a nested object child is
-  // wrapped recursively so its own methods use itself as `this`.
-  if (v->IsObject() && !v->IsArray() && !v->IsDate() && !v->IsRegExp() &&
-      !v->IsMap() && !v->IsSet() && !v->IsTypedArray() &&
-      !v->IsArrayBuffer() && !v->IsPromise()) {
-    Local<Object> gobj = Object::New(green);
-    {
-      v8::Isolate::Scope emb_iso(emb);
-      HandleScope ehe(emb);
-      v8::Context::Scope ecs(emb_ctx);
-      Local<Object> vobj = v.As<Object>();
-      Local<Array> keys = Local<Array>::Cast(
-          vobj->GetPropertyNames(emb_ctx)
-              .ToLocalChecked());
-      for (uint32_t i = 0; i < keys->Length(); i++) {
-        Local<String> key =
-            Local<String>::Cast(keys->Get(emb_ctx, i).ToLocalChecked());
-        Local<Value> child = vobj->Get(emb_ctx, key).ToLocalChecked();
-        Local<Value> wrapped;
-        if (child->IsFunction()) {
-          wrapped = GreenEmbWrapValue(green, gctx, emb, emb_ctx, child, v);
-        } else if (child->IsObject() && !child->IsArray() &&
-                   !child->IsDate() && !child->IsRegExp() && !child->IsMap() &&
-                   !child->IsSet() && !child->IsTypedArray() &&
-                   !child->IsArrayBuffer() && !child->IsPromise()) {
-          wrapped = GreenEmbWrapValue(green, gctx, emb, emb_ctx, child, child);
-        } else {
-          GreenValueCopier copier;
-          copier.src = emb;
-          copier.dst = green;
-          auto p = CopyValueAcross(copier, child);
-          v8::Isolate::Scope green_scope(green);
-          wrapped = Local<Value>::New(green, *p);
-        }
-        gobj->Set(gctx, key, wrapped).Check();
-      }
-    }
-    return gobj;
-  }
-  // Non-function value: copy to green.
-  GreenValueCopier copier;
-  copier.src = emb;
-  copier.dst = green;
-  auto p = CopyValueAcross(copier, v);
-  v8::Isolate::Scope green_scope(green);
-  return Local<Value>::New(green, *p);
-}
-
-// Green global `require(specifier)` -- LEGACY direct-entry path. Loads a Node
-// module by ENTERING the embedding isolate from the calling (green) thread and
-// wrapping the exports with emb persistents (GreenBridgeMethod::method_p) on
-// the green heap.
-//
-// TRANSITIONAL FALLBACK ONLY: it is sound when emb access is exclusive to the
-// calling thread (sync pool bodies: no pump runs, the main thread is blocked in
-// pool.Run) but UNSOUND during an async drive -- a drive worker entering emb
-// there races the pump thread's own emb ownership (shared thread_local_top_)
-// and corrupts it (the GetRootForNonJSReceiver FATAL). The RPC bridge below
-// (GreenBridgeRequireRpc) is the sound path for async drives; this legacy body
-// survives for the sync-pool and __drive_persist/conduit paths, which have no
-// pump to service RPCs, until those get a service or routing of their own. Its
-// method_p-on-green-heap persistents remain the documented GC-FATAL hazard
-// class -- removal is a later phase.
-static void GreenBridgeRequireLegacy(const FunctionCallbackInfo<Value>& args) {
-  Isolate* green = args.GetIsolate();
-  HandleScope hs(green);
-  Local<Context> gctx = green->GetCurrentContext();
-
-  std::string name;
-  if (args[0]->IsString()) {
-    v8::String::Utf8Value u(green, args[0]);
-    name.assign(*u, u.length());
-  } else {
-    args.GetReturnValue().Set(
-        v8::Exception::TypeError(
-            String::NewFromUtf8(green,
-                "green_threads.require(specifier): specifier must be a string",
-                v8::NewStringType::kNormal).ToLocalChecked()));
-    return;
-  }
-
-  Isolate* emb = g_green_emb_loader_isolate;
-  if (emb == nullptr || g_green_emb_loader_p.IsEmpty()) {
-    // No working loader: the eager capture in RunTasks (FIX A) populates it from
-    // the embedding realm, so there is nothing to retry here. Do NOT fall back
-    // to capturing on the green realm -- the green async context has no `process`
-    // (no working require), so this would capture a broken loader and make every
-    // require() silently wrong. Fail with a clear error instead.
-    args.GetReturnValue().Set(v8::Exception::Error(String::NewFromUtf8(
-        green, "green_threads.require: embedding loader unavailable",
-        v8::NewStringType::kNormal).ToLocalChecked()));
-    return;
-  }
-  Local<Context> emb_ctx = Local<Context>::New(emb, g_green_emb_ctx_p);
-
-  Local<Value> mod;
-  v8::TryCatch tc(emb);
-  {
-    v8::Isolate::Scope iso_scope(emb);
-    HandleScope he(emb);
-    v8::Context::Scope ecs(emb_ctx);
-    Local<Function> loader =
-        Local<Function>::Cast(Local<Value>::New(emb, g_green_emb_loader_p));
-    Local<String> nameLocal = String::NewFromUtf8(
-        emb, name.c_str(), v8::NewStringType::kNormal).ToLocalChecked();
-    Local<Value> argv[1] = {nameLocal};
-    if (!loader->Call(emb_ctx, emb_ctx->Global(), 1, argv).ToLocal(&mod)) {
-      Local<Value> exc = tc.HasCaught() ? tc.Exception() : v8::Undefined(emb);
-      {
-        GreenValueCopier copier{emb, green};
-        auto ep = CopyValueAcross(copier, exc);
-        v8::Isolate::Scope green_scope(green);
-        green->ThrowException(Local<Value>::New(green, *ep));
-        args.GetReturnValue().SetUndefined();
-        return;
-      }
-    }
-  }
-
-  args.GetReturnValue().Set(
-      GreenEmbWrapValue(green, gctx, emb, emb_ctx, mod, mod));
-}
 
 // ============================================================================
 // Green require RPC bridge (lever-1).
 //
 // Problem: a drive worker running a require()-ing green body used to ENTER the
-// embedding isolate directly (GreenBridgeRequireLegacy) while the pump thread
+// embedding isolate directly (the legacy direct-entry require fallback, since
+// removed in the §8 endgame) while the pump thread
 // concurrently owned emb under its own Isolate::Scope (uv_run of the emb loop).
 // Two threads in one isolate share emb's single thread_local_top_ -> corrupted
 // state -> the GetRootForNonJSReceiver FATAL. V8 isolates are strictly
@@ -1267,23 +941,23 @@ static std::atomic<bool> g_emb_rpc_detached_armed{false};
 static thread_local bool g_emb_rpc_on_main_thread = false;
 
 // Hazard-5 guard (Batch 3 fix): true on OS threads that run one-shot bodies
-// with NO RPC servicer reachable -- GreenThreadPool sync-pool workers and
-// M2Probe fan-out workers. Both run while main is blocked inside RunTasks /
-// M2Probe, so the detached cb cannot fire and the drive pump is not armed (it
-// only exists inside DriveGreenAsyncBodiesParallel, after pool.Run). Batch 3's
-// service-active UNION (g_emb_rpc_persist_set_count) makes service_active true
-// during those phases whenever a persistent set is live -- an enqueue from
-// such a thread would block on req->cv with nobody left to answer it (the
-// pre-Batch-3 pump-only flag was false there, so those bodies never reached
-// the RPC path). The legacy path is NOT a sound fallback for them either:
-// entering emb from a green-armed worker thread trips the shared emb
-// thread_local_top_ / x25 execution-state mismatch and FATALs in
-// GetRootForNonJSReceiver (pre-existing, reproduced with the service flag
-// false -- the same class that motivated the RPC bridge). So the RPC entry
-// points check this marker and fail honestly instead (the same "no embedding
-// service thread" error the no-service branch throws): no hang, no crash,
-// catchable in the body. Set for the worker's whole lifetime: a pool/probe
-// worker only ever runs one-shot bodies.
+// with NO RPC servicer reachable -- the M2Probe fan-out workers (§8 endgame:
+// the sync-pool workers that also set this are gone). They run
+// while main is blocked inside M2Probe, so the detached cb cannot fire and the
+// drive pump is not armed (it only exists inside DriveGreenAsyncBodiesParallel).
+// Batch 3's service-active UNION (g_emb_rpc_persist_set_count) makes
+// service_active true during that phase whenever a persistent set is live -- an
+// enqueue from such a thread would block on req->cv with nobody left to answer
+// it (the pre-Batch-3 pump-only flag was false there, so those bodies never
+// reached the RPC path). The legacy direct-entry fallback is gone too (§8
+// endgame), and it was never a sound option for these threads: entering emb
+// from a green-armed worker thread trips the shared emb thread_local_top_ / x25
+// execution-state mismatch and FATALs in GetRootForNonJSReceiver (pre-existing,
+// reproduced with the service flag false -- the same class that motivated the
+// RPC bridge). So the RPC entry points check this marker and fail honestly
+// instead (the same "no embedding service thread" error the no-service branch
+// throws): no hang, no crash, catchable in the body. Set for the worker's whole
+// lifetime: a probe worker only ever runs one-shot bodies.
 static thread_local bool g_green_no_rpc_servicer_thread = false;
 
 // Batch 4 P1: the CURRENT BODY's RPC affinity on this OS thread -- set by the
@@ -1458,7 +1132,7 @@ static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
 //
 // A bridged method that returns an emb Promise: the service side attaches a
 // settle reaction (the fork's single idiom: Promise::Then + Function::New +
-// External, see GreenBridgeMethodCallback) to a heap EmbRpcPromiseSlot and
+// External) to a heap EmbRpcPromiseSlot and
 // marks the request done IMMEDIATELY with the promise-pending marker -- no
 // worker cv.wait spans the settle. The reaction runs wherever the emb promise
 // settles (emb-owner threads only: the one-shot pump, main in detached mode,
@@ -4302,10 +3976,10 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   v8::Isolate* green = args.GetIsolate();
   v8::HandleScope hs(green);
   v8::Local<v8::Context> gctx = green->GetCurrentContext();
-  // Hazard-5 guard: a no-servicer one-shot worker (sync pool / M2Probe
-  // fan-out) has no path to an answer while main is blocked in the drive --
-  // treat it exactly like the no-service case (the pre-Batch-3 routing, when
-  // the pump-only flag was false there). See g_green_no_rpc_servicer_thread.
+  // Hazard-5 guard: a no-servicer one-shot worker (M2Probe fan-out) has no
+  // path to an answer while main is blocked in the probe -- treat it exactly
+  // like the no-service case (the pre-Batch-3 routing, when the pump-only flag
+  // was false there). See g_green_no_rpc_servicer_thread.
   if (!g_emb_rpc_service_active.load(std::memory_order_acquire) ||
       g_green_no_rpc_servicer_thread) {
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
@@ -4372,7 +4046,8 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   // Batch 4 P1: promise-pending round-trip. The service attached the emb
   // settle reaction and marked the request done immediately; create the green
   // promise the body awaits HERE (on the body's own green ctx, this worker
-  // thread -- the GreenBridgeMethodCallback resolver idiom), register it in
+  // thread -- the fork's Promise::Then + Function::New + External resolver
+  // idiom), register it in
   // the worker-local bridge table, and return it. The body's await parks via
   // the existing scheduler machinery; the one-shot drain step resolves this
   // resolver when the settle lands on the settled queue. No cv.wait spans the
@@ -4586,26 +4261,20 @@ static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
   args.GetReturnValue().Set(exports);
 }
 
-// Green global `require(specifier)` -- dispatch: RPC bridge while a service
-// context is armed (one-shot pump OR a live persistent set -- Batch 3 adds
-// main-thread detached service, so conduit bodies ride the RPC path too),
-// legacy direct-entry otherwise (sound only on threads that are not green-armed
-// -- see the legacy comment). Hazard-5 guard: a no-servicer one-shot worker
-// (sync pool / M2Probe fan-out) that reaches here while service_active is true
-// (Batch 3's union made it true via g_emb_rpc_persist_set_count) fails
-// honestly: the RPC path would enqueue with nobody left to answer it (main is
-// blocked in pool.Run / M2Probe, the detached cb cannot fire, no pump exists)
-// and hang on req->cv, and the legacy path is NOT a sound fallback there --
-// entering emb from a green-armed worker thread trips the shared emb
-// thread_local_top_ / x25 execution-state mismatch and FATALs in
-// GetRootForNonJSReceiver (the pre-existing class that motivated the RPC
-// bridge; reproduced with service_active false, so it is independent of
-// Batch 3). Same honest error as the trampoline's no-service branch. See
-// g_green_no_rpc_servicer_thread.
+// Green global `require(specifier)` -- dispatch: the RPC bridge is the ONLY
+// require path (§8 endgame -- the legacy direct-entry fallback is deleted).
+// A service context must be armed (one-shot pump OR a live persistent set --
+// Batch 3's main-thread detached service, so conduit bodies ride the RPC path
+// too). Hazard-5 guard: a no-servicer one-shot worker (M2Probe fan-out) that
+// reaches here while service_active is true (Batch 3's union made it true via
+// g_emb_rpc_persist_set_count) fails honestly: the RPC path would enqueue with
+// nobody left to answer it (main is blocked in the probe, the detached cb
+// cannot fire, no pump exists) and hang on req->cv. Same honest error as the
+// trampoline's no-service branch. See g_green_no_rpc_servicer_thread.
 static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* green = args.GetIsolate();
   if (g_emb_rpc_service_active.load(std::memory_order_acquire)) {
     if (g_green_no_rpc_servicer_thread) {
-      v8::Isolate* green = args.GetIsolate();
       green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
           green,
           "green require RPC: no embedding service thread for this body "
@@ -4618,7 +4287,17 @@ static void GreenBridgeRequire(const FunctionCallbackInfo<Value>& args) {
     GreenBridgeRequireRpc(args);
     return;
   }
-  GreenBridgeRequireLegacy(args);
+  // No service context armed at all: nobody can answer an RPC, and the legacy
+  // direct-entry fallback is gone -- entering emb from a green-armed worker
+  // thread trips the shared emb thread_local_top_ / x25 execution-state
+  // mismatch and FATALs in GetRootForNonJSReceiver (the pre-existing class
+  // that motivated the RPC bridge). Fail honestly instead.
+  green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+      green,
+      "green require RPC: no embedding service thread (require is served "
+      "only inside an async drive or while a persistent set is live)",
+      v8::NewStringType::kNormal).ToLocalChecked()));
+  args.GetReturnValue().SetUndefined();
 }
 
 // Set (per-OS-thread) while a green body executes inside GreenJSEntry, so the
@@ -5513,31 +5192,6 @@ static void LiftCapturedValues(Isolate* emb_isolate,
   }
 }
 
-// Prime ONE body's maglev -> optimized OSR on the green isolate WITHOUT going
-// through the scheduler entry point (GreenJSEntry) or its iteration_count_ state
-// machine. GreenJSEntry drives the recursive Model-A entry and bumps the pool
-// gt's non-atomic iteration_count_, which corrupted dispatch. Direct fn->Call
-// primes compilation for the shared SFI without touching any pool gt.
-static void PrimeBody(GreenCallData* data) {
-  if (data == nullptr) return;
-  v8::Isolate::Scope isolate_scope(data->isolate);
-  HandleScope scope(data->isolate);
-  Local<Context> ctx = Local<Context>::New(data->isolate, data->context_p);
-  Context::Scope context_scope(ctx);
-  Local<Function> fn = Local<Function>::New(data->fn_isolate, data->fn_p);
-  Local<Value> recv = ctx->Global();
-
-  std::vector<Local<Value>> argv;
-  argv.reserve(data->args_p.size());
-  for (auto& arg : data->args_p)
-    argv.push_back(Local<Value>::New(data->isolate, *arg));
-  v8::TryCatch tc(data->isolate);
-  const bool was_in_body = g_in_green_body;
-  g_in_green_body = true;
-  fn->Call(ctx, recv, argv.size(), argv.data());
-  g_in_green_body = was_in_body;
-}
-
 // ====================================================================
 // Async green bodies (await): run on the embedding isolate, Promise bridge
 // --------------------------------------------------------------------
@@ -6241,8 +5895,8 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
   // uses to free the OS core while the body is parked on I/O -- the descriptor
   // is NOT a runnable green thread; its continuations run in this drive loop,
   // blocked via GreenScheduler::BlockGreenThread and woken via
-  // ReactivateGreenThread. Sync bodies (awaiting) are driven by the pool and
-  // have no reads/queue to drive.
+  // ReactivateGreenThread. (§8 endgame: every body is async_green -- the sync
+  // bodies that the pool used to drive are gone.)
   std::vector<GreenCallData*> async_bodies;
   async_bodies.reserve(datas.size());
   for (GreenCallData* d : datas)
@@ -7315,87 +6969,13 @@ vi::GreenThread* CreateGreenThread(vi::Isolate* isolate) {
   return gt;
 }
 
-// Scheduler bound to the OS thread running a pool worker. Read by Yield() to
-// drive that worker's recursive interleave. Null outside a pool worker (so
-// yield() from the embedding thread is a no-op, matching the pre-pool contract).
-static thread_local vi::GreenScheduler* g_current_pool_scheduler = nullptr;
-
-// Real-OS-thread worker pool. Each worker owns its own GreenScheduler (per
-// worker global runqueue + processor), so bodies are pinned to a worker and
-// the recursive interleave that implements yield() never crosses an OS-thread
-// boundary -- a body's continuation lives on the stack of the worker that
-// started it. Bodies are distributed round-robin; a body that never yields runs
-// straight through, so N workers give N-way parallelism for independent bodies.
-class GreenThreadPool {
- public:
-  void Run(std::vector<vi::GreenThread*> gts, vi::Isolate* vi_isolate_for_gt,
-           int num_workers);
- private:
-  static void WorkerEntry(GreenThreadPool* self, int worker_id);
-
-  std::vector<std::unique_ptr<vi::GreenScheduler>> schedulers_;
-  std::vector<std::thread> workers_;
-};
-
-void GreenThreadPool::WorkerEntry(GreenThreadPool* self, int worker_id) {
-  // Hazard-5 guard: this worker only ever runs sync-pool bodies while main is
-  // blocked in pool.Run -- no RPC servicer exists (the detached cb needs the
-  // loop, the pump is not armed). Mark the thread so require()/bridged calls
-  // fail honestly even while a persistent set is live (the RPC path would
-  // hang; legacy emb entry from a green-armed worker FATALs); see
-  // g_green_no_rpc_servicer_thread.
-  g_green_no_rpc_servicer_thread = true;
-  vi::GreenScheduler* sched = self->schedulers_[worker_id].get();
-  // Serialized guards (CoW writer scope, one body at a time) never set
-  // ParallelBodyDispatchActive, so no scope is held here and the shared-global
-  // slot is exactly what the CoW machinery relies on -- that path stays
-  // byte-for-byte the pre-pool behavior.
-  // Serialized guards (CoW writer scope, one body at a time) never set
-  // ParallelBodyDispatchActive, so no scope is held here and the shared-global
-  // slot is exactly what the CoW machinery relies on -- that path stays
-  // byte-for-byte the pre-pool behavior.
-  const bool hold_scope = vi::GreenThreadCow::ParallelBodyDispatchActive();
-  g_current_pool_scheduler = sched;
-  if (hold_scope && g_green_isolate != nullptr) {
-    v8::Isolate::Scope iso_scope(g_green_isolate);
-    sched->ScheduleLoop();
-  } else {
-    sched->ScheduleLoop();
-  }
-  g_current_pool_scheduler = nullptr;
-}
-
-void GreenThreadPool::Run(std::vector<vi::GreenThread*> gts,
-                          vi::Isolate* vi_isolate_for_gt, int num_workers) {
-  if (num_workers < 1) num_workers = 1;
-  if (static_cast<int>(gts.size()) < num_workers)
-    num_workers = static_cast<int>(gts.size());
-
-  // One GreenScheduler per worker, each initialized to a single processor.
-  schedulers_.reserve(num_workers);
-  for (int i = 0; i < num_workers; i++) {
-    schedulers_.push_back(std::make_unique<vi::GreenScheduler>(vi_isolate_for_gt));
-    schedulers_.back()->Initialize(1);
-  }
-
-  // Round-robin partition: body i runs on worker (i % num_workers).
-  for (uint32_t i = 0; i < gts.size(); i++) {
-    schedulers_[i % num_workers]->EnqueueGlobal(gts[i]);
-  }
-
-  for (int i = 0; i < num_workers; i++)
-    workers_.emplace_back(&GreenThreadPool::WorkerEntry, this, i);
-  for (std::thread& w : workers_) w.join();
-
-  for (auto& s : schedulers_) s->Shutdown();
-}
-
-// Shared core: schedule every task in `tasks` ([[fn, ...args]]) and run all of
-// their green threads to completion. Returns the per-task results array.
-//
-// If a body throws, its exception is left pending on the isolate and *threw_out
-// is set so the caller avoids returning a value and lets that exception surface.
-// A malformed `tasks` argument throws before any green thread is scheduled.
+// Shared core: set up every task in `tasks` ([[fn, ...args]]) and return the
+// per-task results array (each row is the body's caller-facing Promise). §8
+// endgame: every body must be async (Phase 1 rejects a non-async body with an
+// honest TypeError, leaving it pending on the isolate and setting *threw_out so
+// the caller lets it surface); a malformed `tasks` argument does the same. A
+// body that throws or rejects surfaces through its caller Promise (rejected),
+// not as a pending-exception re-throw at this boundary.
 Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
                       bool* threw_out) {
   EscapableHandleScope scope(isolate);
@@ -7439,18 +7019,37 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
                                    "task[0] must be a function");
       return scope.Escape(Array::New(isolate, 0));
     }
+    // §8 endgame: RPC is the ONLY require path for every reachable body and
+    // the sync-pool dispatch is gone -- every body runs green and async
+    // (SetupAndRunGreenAsyncBody / SetupAndRunAsyncBody), so a non-async body
+    // gets an honest TypeError at the boundary, before any per-thread state is
+    // allocated. Same discipline as __drive_persist's GTIsAsyncFunction check.
+    // The public JS surface always wraps bodies async (greenBody /
+    // greenConduitBody inject a leading await), so this fires only on raw
+    // native.spawn / native.spawnAll calls. Routing such a body into the
+    // drive instead was rejected as UNSOUND for the throw shape: it would
+    // run to completion on the main thread during prime (side effects land
+    // before the rejection) and a throwing body would leave a pending
+    // exception on the persistent shared green isolate.
+    if (!GTIsAsyncFunction(isolate, fn)) {
+      *threw_out = true;
+      ThrowTypeError(isolate, "green_threads.spawnAll(tasks): "
+                                   "each body must be an async function");
+      return scope.Escape(Array::New(isolate, 0));
+    }
     fns.push_back(fn);
     task_arrays.push_back(task);
   }
 
   // Phase 2: allocate per-thread state for the now-known-valid tasks. datas[i]
-  // maps to task i so the results array keeps task order. In shared-heap mode a
-  // green async body runs GREEN on the green isolate (Option C) -- its control
-  // flow stays green and `await` parks it cooperatively -- so it is set up by
-  // SetupAndRunGreenAsyncBody and driven by the async drive loop; a sync body
-  // also runs green here for parallelism. In serial mode there is no green
-  // isolate, so an async body runs on the embedding isolate (SetupAndRunAsyncBody)
-  // where Node's async bindings live.
+  // maps to task i so the results array keeps task order. Phase 1 above
+  // guarantees every body is async, so every body routes through the async
+  // path: in shared-heap mode a green async body runs GREEN on the green
+  // isolate (Option C) -- its control flow stays green and `await` parks it
+  // cooperatively -- set up by SetupAndRunGreenAsyncBody and driven by the
+  // async drive loop; in serial mode there is no green isolate, so the async
+  // body runs on the embedding isolate (SetupAndRunAsyncBody) where Node's
+  // async bindings live.
   //
   // Handle-scope window handshake (Batch 3 fix) -- opened BEFORE any green-heap
   // work below, not just before the routing flag. Two hazards share one fix:
@@ -7479,26 +7078,18 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   GreenHandleWindowOpen(isolate);
   std::vector<GreenCallData*> datas(n);
   const bool shared_heap = GreenHeapEnabled();
-  // Whether any task is a sync body. The green isolate and the always-allocation
-  // (GC-free) window are only meaningful when a sync body will run on it; an
-  // all-async dispatch runs purely on the embedding isolate and must not touch
-  // the green heap or arm always-allocation on the embedding isolate.
-  bool has_sync = false;
-  bool has_async = false;
-  for (uint32_t i = 0; i < n; i++) {
-    if (GTIsAsyncFunction(isolate, fns[i]))
-      has_async = true;
-    else
-      has_sync = true;
-  }
+  // §8 endgame: Phase 1 above guarantees every body is async (a non-async body
+  // was rejected with an honest TypeError), so the old has_sync/has_async
+  // classification is gone -- the green isolate, the GC-free window, and the
+  // async drive are needed for EVERY dispatch with at least one body. The only
+  // degenerate shape left is an empty task list (n == 0), which touches no
+  // green state at all.
+  const bool any_body = n > 0;
   if (shared_heap) {
-    // Create the green isolate + context when a sync body OR an async body
-    // needs it. An async body runs green (Option C) and needs the green context
-    // -- which hosts the gtRead I/O bridge global -- and its heap; a body that
-    // is purely async still routes onto the green isolate. Sync bodies and
-    // their argument copies each root their outputs in a Persistent, so nothing
-    // dangles across the isolate switch.
-    if (has_sync || has_async) {
+    // Create the green isolate + context for the dispatch. Every body runs
+    // green (Option C): the green context hosts the gtRead I/O bridge global
+    // and the body heap; the async drive below runs on it.
+    if (any_body) {
       green_isolate_ret = GetGreenIsolate(isolate);
       vi_isolate_for_gt = reinterpret_cast<vi::Isolate*>(green_isolate_ret);
       // Arm the GC-free (AlwaysAllocate) window BEFORE any green-heap context
@@ -7523,140 +7114,73 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     // It must exist before any SetupAndRunGreenAsyncBody runs -- a body's first
     // gtRead is submitted during setup and binds this scheduler as its Reactivate
     // target. Live for the whole RunTasks; destroyed once the drive completes.
-    g_async_drive_scheduler = new vi::GreenScheduler(vi_isolate_for_gt);
+    // An empty dispatch (n == 0) has no bodies to bind, so it creates nothing
+    // (the teardown below is gated on the same flag -- no stale scheduler).
+    if (any_body) g_async_drive_scheduler = new vi::GreenScheduler(vi_isolate_for_gt);
 
     // FIX A (eager embedding-loader capture): capture ONE working embedding
     // loader from the EMBEDDING realm (isolate+ctx are the embedding realm here,
     // where `process.mainModule.require` exists) up front. The green `require`
-    // bridge (GreenBridgeRequire) and GreenEmbWrapValue read this on every call,
-    // so a body that bridges `require('os'|'fs'|'path'|'crypto')` always finds a
-    // working loader. This is the ONLY capture site -- GreenBridgeRequire no
-    // longer falls back to the (process-less) green realm (FIX A, step 2).
+    // RPC bridge (GreenBridgeRequire -> GreenBridgeRequireRpc) reads this on
+    // every call, so a body that bridges `require('os'|'fs'|'path'|'crypto')`
+    // always finds a working loader. This is the ONLY capture site -- the RPC
+    // bridge never falls back to the (process-less) green realm (FIX A, step 2).
     GreenCaptureEmbLoader(isolate, ctx);
 
-    GreenValueCopier args_copier;
-    args_copier.src = isolate;
-    args_copier.dst = green_isolate_ret;
+    // §8 endgame: every body is async (Phase 1 rejected the rest at the
+    // boundary), so every body routes through SetupAndRunGreenAsyncBody --
+    // the sync relocate/copy branch is gone.
     for (uint32_t i = 0; i < n; i++) {
-      if (GTIsAsyncFunction(isolate, fns[i])) {
-        // Async body runs GREEN on the green isolate (Option C): its control
-        // flow stays green and `await` parks it cooperatively; the async drive
-        // loop below resumes it. Arguments are copied green (like sync bodies)
-        // so the body touches only the green heap.
-        // Batch 6 flip: require()-ing async bodies are green BY DEFAULT too --
-        // the RPC bridge (GreenBridgeRequireRpc, serviced by the pump thread)
-        // services require()/bridled-module calls through the eagerly captured
-        // embedding loader above, so no emb-realm routing remains on this path.
-        // Stage 1 per-worker isolates: with GT_ASYNC_WORKER_ISOLATES, round-robin
-        // body i onto its owning worker isolate so the drive loop processes each
-        // isolate's bodies in one partition (see DriveGreenAsyncBodiesParallel).
-        // Without the flag, g_worker_isolate_count == 0 and bodies run on the
-        // shared green isolate (baseline).
-        Isolate* body_green = green_isolate_ret;
-        if (g_worker_isolate_count > 0) {
-          int idx = static_cast<int>(i) % g_worker_isolate_count;
-          body_green =
-              g_worker_isolates[idx < 0 ? idx + g_worker_isolate_count : idx];
-        }
-        datas[i] = SetupAndRunGreenAsyncBody(isolate, ctx, body_green,
-                                             fns[i], task_arrays[i],
-                                             g_async_drive_scheduler);
-        continue;
+      // Async body runs GREEN on the green isolate (Option C): its control
+      // flow stays green and `await` parks it cooperatively; the async drive
+      // loop below resumes it. Arguments are copied green (RPC-classified
+      // inside the setup) so the body touches only the green heap.
+      // Batch 6 flip: require()-ing async bodies are green BY DEFAULT --
+      // the RPC bridge (GreenBridgeRequireRpc, serviced by the pump thread)
+      // services require()/bridged-module calls through the eagerly captured
+      // embedding loader above, so no emb-realm routing remains on this path.
+      // Stage 1 per-worker isolates: with GT_ASYNC_WORKER_ISOLATES, round-robin
+      // body i onto its owning worker isolate so the drive loop processes each
+      // isolate's bodies in one partition (see DriveGreenAsyncBodiesParallel).
+      // Without the flag, g_worker_isolate_count == 0 and bodies run on the
+      // shared green isolate (baseline).
+      Isolate* body_green = green_isolate_ret;
+      if (g_worker_isolate_count > 0) {
+        int idx = static_cast<int>(i) % g_worker_isolate_count;
+        body_green =
+            g_worker_isolates[idx < 0 ? idx + g_worker_isolate_count : idx];
       }
-      // A green body: relocate the embedding Function onto the green isolate
-      // (kept rooted on the embedding isolate so its captured closure survives)
-      // and copy its arguments so bodies mutate private copies and the shared
-      // `parent` in the harness is never corrupted. COW clones land on the
-      // green heap too.
-      Local<Array> task = task_arrays[i];
-      GreenCallData* data = new GreenCallData();
-      data->isolate = green_isolate_ret;
-      // context_p is rooted from the durable persistent g_green_ctx -- no green
-      // handle scope is needed.
-      data->context_p.Reset(green_isolate_ret, g_green_ctx);
-      // RelocateFunction returns a durable Persistent rooted inside itself, so
-      // no caller handle scope is needed; Reset copies that handle into
-      // data->fn_p. fn_isolate is green, so GreenJSEntry recovers the handle on
-      // the green isolate.
-      // RelocateFunction wants the green body context as a Local. Construct it
-      // inside a green Isolate::Scope + HandleScope: at this point the embedding
-      // thread holds no active HandleScope on the green isolate (EnsureGreenContext's
-      // local HandleScope ended on return), so an unrooted Local<Context>::New(green)
-      // would hit V8's "Cannot create a handle without a HandleScope" fatal -- this
-      // was introduced when RelocateFunction's context argument was changed from a
-      // context it created internally to one the caller builds. RelocateFunction
-      // switches to green again internally; the returned Persistent is durable.
-      std::unique_ptr<Persistent<Function>> relocated;
-      {
-        v8::Isolate::Scope green_iso_scope(green_isolate_ret);
-        HandleScope green_scope(green_isolate_ret);
-        relocated = RelocateFunction(
-            isolate, fns[i],
-            Local<Context>::New(green_isolate_ret, g_green_ctx),
-             green_isolate_ret);
-      }
-      data->fn_isolate = green_isolate_ret;
-      data->fn_p.Reset(green_isolate_ret, *relocated);
-      const uint32_t argc = task->Length();
-      for (uint32_t a = 1; a < argc; a++) {
-        // The argument is read on the embedding isolate; its Local is rooted in
-        // RunTasks's embedding scope, which stays open for the whole call.
-        Local<Value> arg = task->Get(ctx, a).ToLocalChecked();
-        // CopyValueAcross returns a durable Persistent rooted on the green
-        // isolate; move that handle into the argument vector.
-        data->args_p.push_back(CopyValueAcross(args_copier, arg));
-      }
-      datas[i] = data;
+      datas[i] = SetupAndRunGreenAsyncBody(isolate, ctx, body_green,
+                                           fns[i], task_arrays[i],
+                                           g_async_drive_scheduler);
     }
   } else {
+    // Serial mode (GT_SHARED_HEAP=0): no green isolate exists, so every async
+    // body runs on the embedding isolate (SetupAndRunAsyncBody), bridged to
+    // the caller Promise by its own reaction. Phase 1 already rejected
+    // non-async bodies, so there is no sync branch here either.
     for (uint32_t i = 0; i < n; i++) {
-      if (GTIsAsyncFunction(isolate, fns[i])) {
-        // Async body: runs on the embedding isolate (no green isolate in this
-        // mode), bridged to the caller Promise.
-        datas[i] = SetupAndRunAsyncBody(isolate, ctx, fns[i], task_arrays[i]);
-        continue;
-      }
-      Local<Array> task = task_arrays[i];
-      GreenCallData* data = new GreenCallData();
-      data->isolate = isolate;
-      data->fn_isolate = isolate;
-      data->context_p.Reset(isolate, ctx);
-      data->fn_p.Reset(isolate, fns[i]);
-      const uint32_t argc = task->Length();
-      for (uint32_t a = 1; a < argc; a++) {
-        data->args_p.push_back(
-            std::make_unique<Persistent<Value>>(isolate, task->Get(ctx, a).ToLocalChecked()));
-      }
-      datas[i] = data;
+      datas[i] = SetupAndRunAsyncBody(isolate, ctx, fns[i], task_arrays[i]);
     }
   }
 
   const uint32_t m = datas.size();
 
-  // Create a green thread for each SYNC body only. Async bodies (data->awaiting)
-  // hold no RUNNABLE green thread -- in serial mode they run on the embedding
-  // isolate via SetupAndRunAsyncBody; in shared-heap mode they run GREEN via
-  // SetupAndRunGreenAsyncBody and are driven by the async drive loop below. They
-  // DO hold a bare GreenThread* descriptor (created in SetupAndRunGreenAsyncBody)
-  // used only for cooperative block/resume, never scheduled by this pool. Gating
-  // CreateGreenThread on !awaiting keeps g_gt_registry, the worker pool, and the
-  // teardown loop below green-only.
-  std::vector<vi::GreenThread*> gts;
-  gts.reserve(datas.size());
-  for (GreenCallData* data : datas) {
-    if (data->awaiting) continue;
-    vi::GreenThread* gt = CreateGreenThread(vi_isolate_for_gt);
-    data->gt = gt;
-    g_gt_registry[gt] = data;
-    gts.push_back(gt);
-  }
+  // §8 endgame: every body is an async green body (data->awaiting) -- the sync
+  // pool path (the gts vector + the sync worker pool) is gone. Async bodies hold no
+  // RUNNABLE green thread: in serial mode they run on the embedding isolate via
+  // SetupAndRunAsyncBody; in shared-heap mode they run GREEN via
+  // SetupAndRunGreenAsyncBody and are driven by the async drive loop below.
+  // They DO hold a bare GreenThread* descriptor (created in
+  // SetupAndRunGreenAsyncBody) used only for cooperative block/resume, never
+  // scheduled by a pool.
 
-  // Drive every green thread to completion on the real-OS-thread worker pool.
+  // Drive every body to settlement on the async drive worker pool.
   //
   // Per-OS-thread attribution: CurrentGreenThread() routes to each worker's
   // PerIsolateThreadData only in green-thread mode; in serial mode it falls
-  // back to the process-global slot. Bodies here are driven by the real OS
-  // worker pool: off-CoW (ActiveCount()==0, i.e. the serial path) no CoW
+  // back to the process-global slot. Bodies here are driven by the async drive
+  // workers: off-CoW (ActiveCount()==0, i.e. the serial path) no CoW
   // write-barrier ever reads CurrentGreenThread, so one worker-at-a-time
   // attribution slot is sufficient and no flip is required. When a CoW view is
   // active (shared-heap) the GreenThreadCowSharedWriterScope body lock serializes
@@ -7671,7 +7195,7 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // write (which would hand two workers the same address). Restored to the
   // serial fast path once the workers join; the single-threaded result
   // copy-back + teardown below must not pay CAS overhead.
-  const bool enable_cas = shared_heap && (has_sync || has_async);
+  const bool enable_cas = shared_heap && any_body;
   // GC-free allocation window armed BEFORE the workers spawn so thread creation
   // and every body's first allocation happen-before any collection. While the
   // count is non-zero the heap grows instead of collecting (young scavenger,
@@ -7683,12 +7207,10 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // torn-context class the __m2_probe dispatcher fixes by holding this window
   // around its own concurrent fan-out. Held only in shared-heap mode, where
   // bodies run on the green isolate concurrently; serial Model-A execution never
-  // needs it. The `(has_sync || has_async)` gate means an all-async dispatch
-  // (no green threads, but N workers still allocating + checkpointing parked
-  // async bodies on the shared green heap) gets this same GC-free window -- its
-  // parked closures, gtRead resolvers, and settle values must be protected just
-  // as sync bodies' are.
-  const bool gt_shared = shared_heap && (has_sync || has_async);
+  // needs it. The N drive workers still allocate + checkpoint parked async
+  // bodies on the shared green heap, so the window protects their parked
+  // closures, gtRead resolvers, and settle values.
+  const bool gt_shared = shared_heap && any_body;
   // The CAS bump-pointer flag stays here: it only matters once the N workers
   // allocate concurrently (after AlwaysAllocate is armed above).
   if (enable_cas) vi::GreenThreadCow::SetGreenHeapConcurrentAllocationEnabled(working_isolate, true);
@@ -7702,75 +7224,12 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // ON -- see GreenHandleWindowOpen.
   vi::SetIsolateHandleScopePerWorker(reinterpret_cast<vi::Isolate*>(working_isolate), true);
 
-  {
-    // Pin the green-thread worker pool to GT_NUM_WORKERS (default 2) to control
-    // parallelism regardless of the host core count. Raise it to force more
-    // workers (e.g. GT_NUM_WORKERS=4) for deterministic multi-core GT runs.
-    int num_workers = GTNumWorkers(static_cast<int>(std::thread::hardware_concurrency()));
-    if (num_workers < 1) num_workers = 1;
-    // A concurrent pool drive (num_workers > 1) on the SHARED green heap runs N
-    // bodies' first baseline/OSR compilation at once. That compilation mutates
-    // process-global compile state (map tiering, feedback vectors, the
-    // JSDispatchTable) off the whole-body CoW writer scope -- which only guards
-    // CoW heap writes, not V8's shared JIT tables -- so workers racing Compile
-    // clobber a shared Map and the green isolate's native_context reads a torn
-    // map (MapWord 0xffffffffffffffff) -> SIGSEGV in RunTasks (test-green-
-    // threads-concurrency, ~13% of runs under GT_SHARED_HEAP=1). The same two
-    // protections the GT_TRUE_PARALLEL path takes -- suspend concurrent
-    // compilation and prime ONE body on the embedding thread so every worker
-    // reads already-optimized Code instead of compiling -- apply here too, but
-    // WITHOUT ParallelBodyDispatchActive() so the whole-body writer scope stays
-    // engaged for bodies that write shared captured objects (unlike GT_TRUE_
-    // PARALLEL, whose un-serialized writer path is unsafe for those).
-    const bool true_parallel = ::getenv("GT_TRUE_PARALLEL") != nullptr;
-    const bool concurrent_drive = num_workers > 1;
-    if (true_parallel) {
-      vi::GreenThreadCow::SetParallelBodyDispatchActive(true);
-      // M2Probe's parallel path keeps every body entry serial with respect to
-      // shared compile state by warming each body up ONCE on this embedding
-      // thread (with concurrent compilation suspended) before any worker runs.
-      // Doing the same here means the N OS workers never trigger Compile ->
-      // Code/Map/feedback-vector mutation concurrently; by the pool runs the
-      // optimized Code already exists and workers only READ it. Without this the
-      // first concurrent body entry compiles on N workers at once, corrupting
-      // shared compile state and tearing the JS-entry execution state (the
-      // StackFrame::iteration_depth(this=0) / InterruptsScope SEGVs seen here).
-      vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
-      // All bodies of this dispatch share the same JS functions (the
-      // discriminator hands every green thread the identical `body`/`work`),
-      // whose SharedFunctionInfos live on the green isolate's compile cache.
-      // Warm up ONE body: it runs work() past its maglev tier-up budget, which
-      // triggers the maglev->optimized OSR compilation synchronously (compilation
-      // is suspended here, so it runs inline on this embedding thread) and leaves
-      // work() optimized for every worker -- so the pool run never compiles and
-      // the concurrent-OSR frame-iterator race that SEGV'd here cannot occur.
-      // Re-running all N bodies would cost a full serial baseline inside
-      // green_ms and destroy the speedup metric, so prime just the first.
-      if (!g_gt_registry.empty())
-        PrimeBody(g_gt_registry.begin()->second);
-    } else if (concurrent_drive) {
-      vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
-      if (!g_gt_registry.empty())
-        PrimeBody(g_gt_registry.begin()->second);
-    }
-
-    GreenThreadPool pool;
-    if (!gts.empty()) pool.Run(gts, vi_isolate_for_gt, num_workers);
-
-    if (true_parallel) {
-      vi::GreenThreadCow::SetParallelBodyDispatchActive(false);
-      vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
-    } else if (concurrent_drive) {
-      vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
-    }
-  }
-
   // Drive every green-async body to settlement INSIDE the AlwaysAllocate+CAS+
   // handle-scope-per-worker window (still armed above; released just below).
   // Their caller-facing Promises must be resolved (by the green settle reaction)
   // before results are gathered. Runs on the green isolate; a no-op when there
-  // are no green-async bodies. N OS workers fan the bodies out across the pool,
-  // so the window -- AlwaysAllocate (GC-free) + the CAS bump pointer (disjoint
+  // are no green-async bodies. N OS drive workers fan the bodies out across
+  // the drive pool, so the window -- AlwaysAllocate (GC-free) + the CAS bump pointer (disjoint
   // concurrent allocation) + per-worker handle-scope routing -- must still be
   // held here. Concurrent compilation is suspended so the workers never compile
   // the green isolate's code paths at once; each async body has its own relocated
@@ -7778,7 +7237,7 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // unoptimized -- a documented perf note; warming them up is impractical since
   // each awaits I/O). The drive's own GreenGCPause is the belt-and-suspenders GC
   // guard for the parked bodies' promises and resolvers.
-  if (shared_heap && has_async) {
+  if (shared_heap && any_body) {
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
     // B5c: fresh per-owner green-call inbox registry per drive -- gt addresses
     // are only stable within one drive, and a stale pointer from a previous
@@ -7900,7 +7359,7 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // settle can never read a freed react -- see that loop and the reaction. Tear
   // the shared scheduler down so any later Reactivate hits stopping_ rather than a
   // freed object, matching Shutdown's guard elsewhere.
-  if (has_async && g_async_drive_scheduler != nullptr) {
+  if (any_body && g_async_drive_scheduler != nullptr) {
     g_async_drive_scheduler->Shutdown();
     delete g_async_drive_scheduler;
     g_async_drive_scheduler = nullptr;
@@ -7909,12 +7368,12 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   vi::SetIsolateHandleScopePerWorker(reinterpret_cast<vi::Isolate*>(working_isolate), false);
   if (enable_cas) vi::GreenThreadCow::SetGreenHeapConcurrentAllocationEnabled(working_isolate, false);
 
-  // Gather results. A body that threw had its exception captured and cleared
-  // by GreenJSEntry (see there); we stop populating as soon as we notice so the
-  // caller can propagate the original exception rather than construct a
-  // replacement. Because we must not Set a return value once an exception is
-  // pending, we surface the fact through *threw_out and, at the end, re-throw
-  // the captured exception on this isolate.
+  // Gather results. §8 endgame: every body is async (awaiting) -- its caller
+  // row IS the caller-facing Promise, settled during the drive (shared-heap) or
+  // by its own embedding-isolate reaction (serial). A body that threw surfaces
+  // as a Promise REJECTION (the settle path rebuilds the exact error class via
+  // ReconstructError), never as a pending-exception re-throw at this boundary,
+  // so the old sync-body threw/exc copy + re-throw machinery is gone.
   //
   // The GC-free (AlwaysAllocate) window is still held here (armed above and
   // released only just before return, below). The green-heap copy path runs
@@ -7928,37 +7387,23 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // disarms only after gathering all results. Not armed off-CT mode, where
   // bodies never share the green heap and nothing here allocates on it.
   Local<Array> results = Array::New(isolate, m);
-  bool threw = false;
-  // The first thrown body's exception, copied onto the embedding isolate so it
-  // survives the per-task teardown below and can be re-thrown at the API
-  // boundary. Copied here (before teardown disposes the green exc_p), not in
-  // GreenJSEntry, so it is rooted on the embedding isolate RunTasks already
-  // owns. When the body threw an Error-like value, ReconstructError instead
-  // rebuilds the exact error class from the name/message captured in
-  // GreenJSEntry; recon_error flags that case and recon_name/recon_msg hold the
-  // captured values.
-  std::unique_ptr<Persistent<Value>> thrown_exc;
-  bool recon_error = false;
-  std::string recon_name;
-  std::string recon_msg;
   if (GreenHeapEnabled()) {
-    // Set the async rows first: their caller-facing Promises live on the
-    // embedding isolate, so they must be built OUTSIDE the green Isolate::Scope
-    // below. A green async body settled during the drive loop and captured its
-    // settle value on the green heap; copy that value in here (on the embedding
-    // isolate, whose context is current) into the caller resolver and resolve
-    // it, so GetPromise() then returns the settled caller Promise to the JS
-    // caller. A serial-mode async body's resolver was created in
-    // SetupAndRunAsyncBody and is already resolved by its own reaction.
+    // Every body is async: its caller row is the caller-facing Promise. It
+    // lives on the embedding isolate, so it is built here (the embedding
+    // isolate's context is current). A green async body settled during the
+    // drive loop and captured its settle value on the green heap; copy that
+    // value in here into the caller resolver and resolve it, so GetPromise()
+    // returns the settled caller Promise to the JS caller. A serial-mode
+    // async body's resolver was created in SetupAndRunAsyncBody and is already
+    // resolved by its own reaction.
     for (uint32_t i = 0; i < m; i++) {
       if (!datas[i]->awaiting) continue;
       // The green async body settled during the drive loop; its reaction
       // captured the settle value as a green Persistent. Copy it to the
       // embedding isolate and resolve the caller-facing Promise so GetPromise()
       // returns a settled promise to the JS caller. Runs on the embedding
-      // isolate with its context current (the JS context) -- exactly like the
-      // sync result copy below -- so GreenRebuild lands objects in a valid
-      // realm.
+      // isolate with its context current -- so GreenRebuild lands objects in a
+      // valid realm.
       Local<Promise::Resolver> resolver =
           Local<Promise::Resolver>::New(isolate, datas[i]->caller_resolver_p);
       std::unique_ptr<Persistent<Value>> emb_val;
@@ -8005,106 +7450,26 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       }
       results->Set(ctx, i, resolver->GetPromise()).Check();
     }
-    // Results live on the green heap. Hold the green Isolate::Scope +
-    // HandleScope for the whole loop so green result handles can be created;
-    // CopyValueAcross moves each one into the embedding isolate. The copied
-    // value is rooted in a Persistent on the embedding isolate so it survives
-    // the green scope's teardown before it is Set on results.
-    v8::Isolate::Scope green_scope(green_isolate_ret);
-    HandleScope green_handle_scope(green_isolate_ret);
-    GreenValueCopier out_copier;
-    out_copier.src = green_isolate_ret;
-    out_copier.dst = isolate;
-    for (uint32_t i = 0; i < m; i++) {
-      // Async bodies' caller Promises were already Set outside the green scope
-      // above; skip them here (they hold no green result_p).
-      if (datas[i]->awaiting) continue;
-      if (datas[i]->threw) {
-        threw = true;
-        if (datas[i]->exc_is_error) {
-          // Error-like throw: rebuild the exact class on the embedding isolate
-          // from the captured name/message (the structured copy cannot carry an
-          // Error's prototype or its non-enumerable message). No cross-isolate
-          // copy is needed.
-          recon_error = true;
-          recon_name = datas[i]->exc_name;
-          recon_msg = datas[i]->exc_msg;
-        } else {
-          // Carry the captured exception onto the embedding isolate before
-          // teardown below disposes the green exc_p.
-          Local<Value> green_exc =
-              Local<Value>::New(green_isolate_ret, datas[i]->exc_p);
-          if (!green_exc.IsEmpty()) {
-            thrown_exc = CopyValueAcross(out_copier, green_exc);
-          }
-        }
-        break;
-      }
-      Local<Value> green_result =
-          Local<Value>::New(green_isolate_ret, datas[i]->result_p);
-      // CopyValueAcross returns a durable Persistent rooted on the embedding
-      // isolate; root the result row directly from it.
-      std::unique_ptr<Persistent<Value>> emb_result_p =
-          CopyValueAcross(out_copier, green_result);
-      results->Set(ctx, i, Local<Value>::New(isolate, *emb_result_p)).Check();
-    }
   } else {
     for (uint32_t i = 0; i < m; i++) {
-      // Async bodies' caller Promises are Set below inline (embedding isolate).
-      if (datas[i]->awaiting) {
-        Local<Promise::Resolver> resolver =
-            Local<Promise::Resolver>::New(isolate, datas[i]->caller_resolver_p);
-        results->Set(ctx, i, resolver->GetPromise()).Check();
-        continue;
-      }
-      if (datas[i]->threw) {
-        threw = true;
-        if (datas[i]->exc_is_error) {
-          recon_error = true;
-          recon_name = datas[i]->exc_name;
-          recon_msg = datas[i]->exc_msg;
-        } else {
-          // exc_p is already rooted on the embedding isolate in this mode.
-          Local<Value> emb_exc = Local<Value>::New(isolate, datas[i]->exc_p);
-          if (!emb_exc.IsEmpty()) {
-            thrown_exc = std::make_unique<Persistent<Value>>(isolate, emb_exc);
-          }
-        }
-        break;
-      }
-      results->Set(ctx, i, Local<Value>::New(isolate, datas[i]->result_p)).Check();
+      // Every body is async: its caller row is the caller-facing Promise,
+      // already resolved by its own embedding-isolate reaction.
+      Local<Promise::Resolver> resolver =
+          Local<Promise::Resolver>::New(isolate, datas[i]->caller_resolver_p);
+      results->Set(ctx, i, resolver->GetPromise()).Check();
     }
   }
-  if (threw) {
-    *threw_out = true;
-  }
 
-  // Release green threads and call data.
-  for (GreenCallData* data : datas) {
-    // Async bodies are owned by their own settle reaction (GreenAsyncResolveFulfilled/
-    // Rejected), which disposes the call data once the caller Promise settles;
-    // deleting them here would use-after-free that pointer. Sync bodies always have
-    // a green thread (shared and serial models alike) to tear down below.
-    if (data->awaiting) continue;
-    vi::GreenThreadCow::Teardown(data->gt);
-    delete data->gt;
-    // clear() destroys each unique_ptr, which Disposes its rooted Persistent.
-    data->args_p.clear();
-    data->result_p.Reset();
-    data->fn_p.Reset();
-    g_gt_registry.erase(data->gt);
-    delete data;
-  }
-
-  // Teardown green-async bodies. The pool never created a RUNNABLE green thread
-  // for them -- only a bare GreenThread* descriptor (created in
-  // SetupAndRunGreenAsyncBody, freed below) used for cooperative block/resume.
-  // The green settle reaction (GreenGreenCaptureSettle) only captured the body's
-  // settle value on the green heap; RunTasks copied it into the embedding caller
-  // resolver in the results loop above. So dispose the green body promise, the
-  // captured settle value, the embedding caller resolvers, the bare descriptor,
-  // and the copied green args/fn here. This runs after results gathered the
-  // (now settled) caller Promises above.
+  // Teardown green-async bodies (§8 endgame: every body is one -- the sync
+  // body teardown loop is gone with the sync dispatch). No RUNNABLE green
+  // thread was ever created for them -- only a bare GreenThread* descriptor
+  // (created in SetupAndRunGreenAsyncBody, freed below) used for cooperative
+  // block/resume. The green settle reaction (GreenGreenCaptureSettle) only
+  // captured the body's settle value on the green heap; RunTasks copied it
+  // into the embedding caller resolver in the results loop above. So dispose
+  // the green body promise, the captured settle value, the embedding caller
+  // resolvers, the bare descriptor, and the copied green args/fn here. This
+  // runs after results gathered the (now settled) caller Promises above.
   for (GreenCallData* data : datas) {
     if (!data->async_green) continue;
     data->async_promise_p.Reset();
@@ -8113,22 +7478,15 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     data->caller_ctx_p.Reset();
     data->args_p.clear();
     data->fn_p.Reset();
-    // Hand any STILL-PENDING bridged emb-Promise reactions out of data's
-    // ownership BEFORE deleting data below. On the normal path pending_emb is
-    // already empty (the drive worker drained + freed each settled react), so
-    // this is a no-op. On the drive-stall path the body never settled and its
-    // bridged emb-Promise (emb_p) may settle on the embedding realm's loop AFTER
-    // RunTasks returns -- firing GreenEmbPromiseReaction, which reads this
-    // GreenEmbReact. If teardown freed it here, that late reaction would be a
-    // use-after-free. Transferring ownership to the reaction (its emb-Promise
-    // reaction job holds the External wrapping the react) keeps the react valid
-    // until that reaction fires and frees it, so no reaction outlives a freed
-    // react and nothing leaks. re.release() drops the unique_ptr without deleting
-    // (the react is owned by the reaction from here on).
+    // §8 endgame -- VESTIGIAL no-op: pending_emb was only ever populated by the
+    // deleted legacy bridge (GreenBridgeMethodCallback), so it is always empty
+    // and this release loop frees nothing. Kept for symmetry with the (also
+    // inert) drain sites in the drive worker; see the GreenEmbReact struct note.
     for (std::unique_ptr<GreenEmbReact>& re : data->pending_emb) re.release();
-    // The pool never ran this descriptor through RunGreenThread/COW, so it needs
-    // no GreenThreadCow::Teardown -- just free the bare GreenThread* created in
-    // SetupAndRunGreenAsyncBody (its destructor is a no-op: no stack, no COW view).
+    // No RUNNABLE green thread was ever created for this descriptor (the sync
+    // pool is gone), so it needs no GreenThreadCow::Teardown -- just free the
+    // bare GreenThread* created in SetupAndRunGreenAsyncBody (its destructor is
+    // a no-op: no stack, no COW view).
     if (data->gt != nullptr) {
       delete data->gt;
       data->gt = nullptr;
@@ -8136,20 +7494,6 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     delete data;
   }
 
-  // Re-throw the first thrown body's exception on the embedding isolate so it
-  // reaches the JS caller's try/catch. ThrowException leaves it pending;
-  // Spawn/SpawnAll return without Set-ing a return value once *threw_out is
-  // true, surfacing the exception verbatim instead of the swallowed undefined a
-  // thrown body previously yielded. recon_error rebuilds a faithful Error
-  // (recon_name/recon_msg captured in GreenJSEntry); thrown_exc was copied here
-  // (before the teardown loop above disposed the green exc_p) for the
-  // non-error copy path.
-  if (recon_error) {
-    isolate->ThrowException(
-        ReconstructError(isolate, recon_name, recon_msg));
-  } else if (thrown_exc) {
-    isolate->ThrowException(Local<Value>::New(isolate, *thrown_exc));
-  }
   if (gt_shared) node::GreenLeaveAlwaysAllocation(working_isolate);
   // Stage 1 per-worker isolates: release their GC-free windows so GC re-enables
   // and the previous round's garbage on a reused isolate is reclaimable (the
@@ -10107,17 +9451,13 @@ void M2Probe(const FunctionCallbackInfo<Value>& args) {
                Boolean::New(isolate, post_gc_consistent)).Check();
   args.GetReturnValue().Set(report);
 }
-// Cooperative checkpoint: hands control to the next green thread and returns
-// when scheduling returns here. No-op when called outside a running green
-// thread (there is nothing to yield to).
+// Cooperative checkpoint. §8 endgame: the sync pool was the only thing that
+// ever bound a per-worker interleave scheduler (g_current_pool_scheduler), and
+// it is gone -- every reachable body is async and parks/resumes through
+// gtRead + the drive, never through cooperative yield. yield() was already a
+// no-op for every async/conduit/M2Probe body (the slot was null outside pool
+// workers), so it stays an honest no-op here for API compatibility.
 void Yield(const FunctionCallbackInfo<Value>& args) {
-  vi::GreenThread* gt = vi::CurrentGreenThread();
-  if (gt == nullptr) return;  // Not inside a green thread; nothing to yield.
-  // Cooperative interleave runs on the same OS worker that the body is pinned
-  // to; g_current_pool_scheduler is null outside a pool worker.
-  vi::GreenScheduler* scheduler = g_current_pool_scheduler;
-  if (scheduler == nullptr) return;
-  scheduler->Yield();
   args.GetReturnValue().SetUndefined();
 }
 
