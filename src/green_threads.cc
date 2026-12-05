@@ -1644,7 +1644,8 @@ static void EmbRpcReclaimDeadPersistSlots() {
 
 // ============================================================================
 // Batch 5a: the green object bridge -- construct dispatch, the emb instance
-// registry, green proxy objects, handler marshaling, and the green-calls queue.
+// registry, green proxy objects, handler marshaling, and the B5c per-owner
+// green-call inboxes.
 //
 // SURFACE MODEL (plan §2): a green body constructs a real emb object
 // (`new events.EventEmitter()`), gets back a green PROXY (internal-field
@@ -1653,10 +1654,11 @@ static void EmbRpcReclaimDeadPersistSlots() {
 // passed as RPC args (proxy.on('x', greenFn)) become HANDLER MARKERS: the
 // service post-binds an emb wrapper Function carrying ONLY the handler id;
 // when the emb event fires (main or pump -- both emb owners) the wrapper
-// serializes the event args on emb and queues a work entry on the
-// green-calls queue; the owning drive worker drains it, deserializes in the
-// body's green ctx, and invokes the green fn (its promise reactions run at
-// the existing checkpoint).
+// serializes the event args on emb and routes a work entry DIRECTLY into the
+// owning body's private FIFO inbox (B5c per-owner ordered routing); the
+// owning drive worker drains its inboxes, deserializes in the body's green
+// ctx, and invokes the green fn (its promise reactions run at the existing
+// checkpoint).
 //
 // LOCK DISCIPLINE (hazards §5):
 //   g_emb_rpc_service_mtx -> g_emb_rpc_queue_mtx (pop only) -> req->mtx
@@ -1668,8 +1670,11 @@ static void EmbRpcReclaimDeadPersistSlots() {
 //     no other g_emb_rpc lock is ever taken under it and the captured
 //     surfaces are plain method objects (accessor surfaces that emit mid-Get
 //     are out of scope, R6).
-//   g_emb_green_calls_mtx -- LEAF (settled_mtx discipline): never held across
-//     a V8 call, a uv_async_send, or any other lock. Wakes happen OUTSIDE it.
+//   The B5c green-call inbox locks (g_emb_rpc_green_inbox_mtx registry +
+//     each EmbRpcGreenInbox::mtx + g_emb_rpc_persist_inbox_mtx) -- ALL LEAF
+//     (settled_mtx discipline): never held across a V8 call, a uv_async_send,
+//     or any other lock (the registry is never held while taking an inbox
+//     lock and vice versa). Wakes happen OUTSIDE them.
 //   Handler / instance-method / instance-cache tables are worker-local
 //   thread_locals (green-heap Persistents only on their OWNING worker --
 //   EmbRpcBridgeTable discipline). Emb objects live ONLY in the emb-heap
@@ -1693,6 +1698,16 @@ struct GreenEmbRpcObject {
   bool has_pending_error = false;
   std::string pending_error_wire;
   std::vector<std::shared_ptr<v8::BackingStore>> pending_error_sabs;
+  // B5c pending-'end' buffer: the same registration race covers the OTHER
+  // terminal event. 'end' fires once, with no args -- but a fully buffered
+  // response drains within the ~1ms window between the green .on('data') RPC
+  // (which starts flowing) and the .on('end') RPC landing, so 'end' can fire
+  // with no listener yet: the resolve is silently dropped and the green await
+  // strands forever (the multi-worker gate HANG signature). The auto 'end'
+  // notify listener sets this flag (emb thread); a later .on('end', cb) for
+  // this instance replays it to cb as a kHandler (empty argv). Cleared on
+  // first replay.
+  bool has_pending_end = false;
 };
 
 static std::mutex g_emb_rpc_object_mtx;
@@ -1867,10 +1882,11 @@ struct GreenEmbRpcNotifyBinding {
   uint64_t instance_id;
   std::string ctor;
   bool is_error;  // true = 'error' listener, false = 'close'
+  bool is_end = false;  // B5c: true = 'end' listener (terminal-event snapshot)
   GreenEmbRpcBodyCtx affinity;
 };
 
-// --- the green-calls queue (emb -> green event marshaling) ------------------
+// --- the green-call inboxes (emb -> green event marshaling) -----------------
 
 struct GreenEmbRpcCallWork {
   enum Kind : uint8_t {
@@ -1890,43 +1906,78 @@ struct GreenEmbRpcCallWork {
   GreenEmbRpcBodyCtx affinity;  // stamped at registration / post-bind
 };
 
-// LEAF lock (settled_mtx discipline): the wrapper pushes under it and
-// reactivates OUTSIDE it; the drainers pop into a local vector under it and
-// do all V8 work outside. It lives outside the service_mtx lock order (a
-// servicer never takes it while holding service_mtx).
-static std::mutex g_emb_green_calls_mtx;
-static std::deque<GreenEmbRpcCallWork*> g_emb_rpc_green_calls;
-static std::atomic<size_t> g_emb_green_calls_len{0};
-// Outstanding QUEUED persist-affinity work entries -- the lock-free proxy the
-// persistent worker's park predicate needs (the predicate runs under
-// react_mutex_ and may touch ONLY atomics). Incremented at push (persist
-// affinity only, under the leaf lock BEFORE the len release-store, so a
-// reader that sees len>0 also sees the counter); decremented EXACTLY ONCE per
-// entry's terminal event: delivery at the pass drain, dead-id free, or the
-// worker-loop reclaim sweep.
-static std::atomic<int> g_emb_rpc_persist_green_calls{0};
+// B5c: PER-OWNER ORDERED INBOXES replace the legacy global green-calls
+// queue. The legacy design had every drain worker pop the ENTIRE global
+// deque and push_front-requeue entries whose owner was not one of its
+// bodies -- which REVERSED the relative order of same-owner entries (a
+// batch [A(owner X), B(owner Y), C(owner X)] drained by Y's worker ended
+// [C, A]): X's 'end' kHandler could overtake X's own earlier 'data'
+// kHandlers, so the green body's on('end', resolve) fired on a PARTIAL
+// buffer (fetch truncation). Each one-shot body now owns a private FIFO
+// inbox; publish routes DIRECTLY to the owner's inbox, so no cross-worker
+// pop, no requeue, no churn and NO reordering is possible. The registry is
+// repopulated at drive start (gt addresses are only stable within one
+// drive; a stale pointer could false-match a reused address) and a publish
+// to an unknown/retired gt frees at source -- the retired-gt drop, now a
+// registry miss.
+struct EmbRpcGreenInbox {
+  // LEAF lock (settled_mtx discipline): the publisher pushes under it and
+  // reactivates OUTSIDE it; the owner drains into a local vector under it
+  // and does all V8 work outside. Never held across another lock, a V8
+  // call, or a uv_async_send. Outside the service_mtx lock order (a
+  // servicer never takes it while holding service_mtx).
+  std::mutex mtx;
+  std::deque<GreenEmbRpcCallWork*> q;
+  // Queued-entry count -- the lock-free proxy the owner's park predicate
+  // needs (the predicate runs under react_mutex_ and may touch ONLY
+  // atomics; the worker caches the inbox shared_ptr at drive start, so the
+  // predicate reads THIS atomic without the registry or the leaf lock).
+  std::atomic<size_t> len{0};
+};
+
+// gt -> inbox registry (LEAF; values are shared_ptr so a publisher that
+// copied the pointer outlives registry removal -- the inbox object cannot
+// be freed under it). One-way lock order: the registry mutex is NEVER held
+// while taking an inbox mutex and vice versa (a publisher takes the
+// registry, releases, then takes ONE inbox lock; the drive-end teardown
+// erases under the registry, releases, then drains each inbox).
+static std::mutex g_emb_rpc_green_inbox_mtx;
+static std::unordered_map<vi::GreenThread*, std::shared_ptr<EmbRpcGreenInbox>>
+    g_emb_rpc_green_inboxes;
+
+// The PERSIST inbox: a single global FIFO drained ONLY by the persistent
+// worker (its worker-local handler table owns every persist bridge id), so
+// a concurrent one-shot drain never touches persist entries -- they route
+// here by affinity and stay here. Same leaf-lock discipline as an inbox.
+static std::mutex g_emb_rpc_persist_inbox_mtx;
+static std::deque<GreenEmbRpcCallWork*> g_emb_rpc_persist_inbox;
+// Queued persist-affinity entry count -- the lock-free proxy the persistent
+// worker's park predicate needs (atomics-only under react_mutex_). Moved at
+// push, at the pass-drain pop, and at the worker-loop reclaim sweep.
+static std::atomic<size_t> g_emb_rpc_persist_inbox_len{0};
 
 // Common publish: stale-gate one-shot entries (the drive is gone -> free,
-// mirrors the settled-slot discipline), enqueue under the leaf lock, then wake
-// OUTSIDE it. Runs on an emb-owner thread; takes NO mutator lock and touches
-// NO green V8 handle (wire bytes only).
+// mirrors the settled-slot discipline), route the entry DIRECTLY into its
+// owner's private FIFO inbox (B5c per-owner ordered routing -- no shared
+// queue, no requeue, no reordering possible), then wake OUTSIDE every lock.
+// Runs on an emb-owner thread; takes NO mutator lock and touches NO green
+// V8 handle (wire bytes only). Lock discipline: the registry mutex and ONE
+// inbox mutex are taken one at a time (never nested); wakes happen outside.
 static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
   const bool is_persist = w->affinity.is_persist;
   if (!is_persist &&
       !g_async_drive_active.load(std::memory_order_acquire)) {
     // Stale discipline: the one-shot drive already ended -- nothing will ever
-    // drain the queue. Free here (the firing thread is the last owner).
+    // drain the inbox. Free here (the firing thread is the last owner).
     delete w;
     return;
   }
-  {
-    std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-    if (is_persist)
-      g_emb_rpc_persist_green_calls.fetch_add(1, std::memory_order_relaxed);
-    g_emb_rpc_green_calls.push_back(w);
-    g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
-  }
   if (is_persist) {
+    {
+      std::lock_guard<std::mutex> lk(g_emb_rpc_persist_inbox_mtx);
+      g_emb_rpc_persist_inbox.push_back(w);
+      g_emb_rpc_persist_inbox_len.fetch_add(1, std::memory_order_release);
+    }
     // Persist wake: NEVER touch body-derived fields, take NO mutator lock --
     // the process-lifetime wake descriptor + the lock-free flag (the settled-
     // slot persist branch idiom). Null checks cover the process-teardown
@@ -1935,6 +1986,31 @@ static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
     if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
       g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
     return;
+  }
+  // One-shot: look up the owner's inbox under the registry leaf lock, copy
+  // the shared_ptr, RELEASE, then take the inbox lock. An unknown gt (the
+  // drive ended, the owner worker deregistered at its drive end, or the body
+  // never registered) is UNDELIVERABLE -- free at source: the owner body
+  // settled (the settle drop already removed its handler ids) or its drive
+  // stalled and no worker will ever drive that body again. The shared_ptr
+  // copy outlives registry removal, so the inbox object cannot be freed
+  // under the push; an entry pushed into an inbox the owner already drained
+  // and freed leaks in an orphan inbox -- bounded, race-window only, the
+  // same tolerated class as the legacy drive-end window.
+  std::shared_ptr<EmbRpcGreenInbox> inbox;
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_green_inbox_mtx);
+    auto it = g_emb_rpc_green_inboxes.find(w->affinity.gt);
+    if (it != g_emb_rpc_green_inboxes.end()) inbox = it->second;
+  }
+  if (inbox == nullptr) {
+    delete w;
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(inbox->mtx);
+    inbox->q.push_back(w);
+    inbox->len.fetch_add(1, std::memory_order_release);
   }
   // One-shot wake: the owning body's gt (stamped at handler registration /
   // post-bind; valid under the g_async_drive_active contract -- same
@@ -1959,29 +2035,27 @@ static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
 // the handler will never be invoked). Instance notifications have no handler
 // id: they are dead when NO persistent set is live (no pass will ever run to
 // drain them). Runs on the persistent worker only (the handler table is
-// worker-local), mirroring EmbRpcReclaimDeadPersistSlots.
+// worker-local), mirroring EmbRpcReclaimDeadPersistSlots. B5c: sweeps the
+// PERSIST inbox -- every entry there carries persist affinity by construction
+// (publish routes on is_persist), so the sweep needs no affinity check.
 static void EmbRpcReclaimDeadGreenCallSlots() {
-  std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
+  std::lock_guard<std::mutex> lk(g_emb_rpc_persist_inbox_mtx);
   auto& table = EmbRpcHandlerTable();
   const bool no_live_sets =
       g_emb_rpc_persist_set_count.load(std::memory_order_acquire) == 0;
-  for (auto it = g_emb_rpc_green_calls.begin();
-       it != g_emb_rpc_green_calls.end();) {
+  for (auto it = g_emb_rpc_persist_inbox.begin();
+       it != g_emb_rpc_persist_inbox.end();) {
     GreenEmbRpcCallWork* w = *it;
     bool dead = false;
-    if (w->affinity.is_persist) {
-      if (w->kind == GreenEmbRpcCallWork::kHandler ||
-          w->kind == GreenEmbRpcCallWork::kSerializeError) {
-        dead = table.find(w->handler_id) == table.end();
-      } else {
-        dead = no_live_sets;
-      }
+    if (w->kind == GreenEmbRpcCallWork::kHandler ||
+        w->kind == GreenEmbRpcCallWork::kSerializeError) {
+      dead = table.find(w->handler_id) == table.end();
+    } else {
+      dead = no_live_sets;
     }
     if (dead) {
-      it = g_emb_rpc_green_calls.erase(it);
-      g_emb_green_calls_len.fetch_sub(1, std::memory_order_release);
-      if (w->affinity.is_persist)
-        g_emb_rpc_persist_green_calls.fetch_sub(1, std::memory_order_release);
+      it = g_emb_rpc_persist_inbox.erase(it);
+      g_emb_rpc_persist_inbox_len.fetch_sub(1, std::memory_order_release);
       delete w;
     } else {
       ++it;
@@ -2126,6 +2200,16 @@ static void GreenEmbRpcInstanceNotifyCb(const FunctionCallbackInfo<Value>& args)
     args.GetReturnValue().SetUndefined();
     return;
   }
+  if (b->is_end) {
+    // B5c: 'end' fired with no args -- record the terminal event so a LATE
+    // .on('end') subscriber (its registration RPC still in flight when the
+    // buffered response drained) can replay it. Flag-only: no wire, no
+    // publish (the replay at the .on('end') bind is the delivery; 'end' does
+    // not inert-ify the instance -- 'close' does, via its own binding).
+    std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+    auto it = EmbRpcObjectRegistry().find(b->instance_id);
+    if (it != EmbRpcObjectRegistry().end()) it->second->has_pending_end = true;
+  }
   if (b->is_error) {
     // B5b T3: snapshot the error-event args so a LATE .on('error') subscriber
     // can replay them. Serialize on the emb thread (outside any lock), store
@@ -2156,6 +2240,14 @@ static void GreenEmbRpcInstanceNotifyCb(const FunctionCallbackInfo<Value>& args)
       }
     }
   }
+  if (b->is_end) {
+    // Flag-only terminal snapshot: the delivery is the replay at the late
+    // .on('end') bind (kHandler). No publish here -- 'end' must not inert-ify
+    // the instance ('close' does, via its own binding) and there is no queued
+    // work for an entry that has no handler yet.
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
   auto* w = new GreenEmbRpcCallWork();
   w->kind = b->is_error ? GreenEmbRpcCallWork::kInstanceError
                         : GreenEmbRpcCallWork::kInstanceClosed;
@@ -2182,9 +2274,13 @@ struct GreenEmbRpcRegisterOpts {
 // emb-heap Global, best-effort subscribe the auto 'close' (and opt-in
 // 'error') notify wrapper. IDENTITY HIT: return the existing id (no
 // re-registration, no duplicate listeners -- proxy identity stays stable).
-// Runs on an emb-owner thread (service drain or handler wrapper); NEVER on a
-// green worker (hazard 5). *names_out/*ctor_out are filled only on a NEW
-// registration; *registered_new_out reports which path ran.
+// Runs on an emb-owner thread (service drain, handler wrapper, or the main
+// thread during spawn-arg setup before the drive); NEVER on a green worker
+// (hazard 5). *registered_new_out reports which path ran; B5c: *names_out /
+// *ctor_out are filled on BOTH paths -- the spawn-arg classifier builds a
+// FULL-surface marker for every body of a shared-object fan-out (each drive
+// worker builds its own local proxy), while the result-classification path
+// (EmbRpcClassifyLiveValue) keeps its id-only marker on an identity hit.
 static uint64_t EmbRpcRegisterObject(
     v8::Isolate* emb, v8::Local<v8::Context> ctx, v8::Local<v8::Object> obj,
     const GreenEmbRpcRegisterOpts& opts, std::vector<std::string>* names_out,
@@ -2199,9 +2295,15 @@ static uint64_t EmbRpcRegisterObject(
     auto& reg = EmbRpcObjectRegistry();
     // Identity walk: the same emb object must never get two ids (construct +
     // event-payload registration of one emitter would split its proxy).
+    // B5c: an identity hit ALSO hands back the captured surface -- the
+    // spawn-arg classifier needs a FULL-surface marker for every body of a
+    // shared-object fan-out; result classification ignores the outs.
     for (auto& kv : reg) {
-      if (v8::Local<v8::Object>::New(emb, kv.second->obj) == obj)
+      if (v8::Local<v8::Object>::New(emb, kv.second->obj) == obj) {
+        *names_out = kv.second->names;
+        *ctor_out = kv.second->ctor;
         return kv.first;
+      }
     }
     id = g_emb_rpc_next_object_id.fetch_add(1, std::memory_order_relaxed);
     auto entry = std::make_unique<GreenEmbRpcObject>();
@@ -2230,11 +2332,12 @@ static uint64_t EmbRpcRegisterObject(
   if (obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "on"))
           .ToLocal(&on_v) &&
       on_v->IsFunction()) {
-    auto subscribe = [&](const char* event, bool is_error) {
+    auto subscribe = [&](const char* event, bool is_error, bool is_end) {
       auto* nb = new GreenEmbRpcNotifyBinding();
       nb->instance_id = id;
       nb->ctor = ctor_s;
       nb->is_error = is_error;
+      nb->is_end = is_end;
       nb->affinity = opts.affinity;
       v8::Local<v8::External> ext =
           v8::External::New(emb, reinterpret_cast<void*>(nb));
@@ -2253,8 +2356,15 @@ static uint64_t EmbRpcRegisterObject(
       // documented). The scoped TryCatch keeps a throwing 'on' from leaking
       // a pending exception into the registration path.
     };
-    subscribe("close", false);
-    if (opts.auto_error_listener) subscribe("error", true);
+    subscribe("close", false, false);
+    if (opts.auto_error_listener) {
+      // Stream-shaped opt-in covers BOTH terminal events: 'error' snapshots
+      // its args (B5b T3), 'end' snapshots the fact (B5c -- a buffered
+      // response can drain 'end' inside the .on('data')->.on('end') RPC
+      // window, stranding the green await forever without the replay).
+      subscribe("error", true, false);
+      subscribe("end", false, true);
+    }
   }
   return id;
 }
@@ -2326,6 +2436,62 @@ static bool EmbRpcClassifyLiveValue(v8::Isolate* emb,
       &registered_new);
   *marker_out =
       EmbRpcMakeInstanceMarker(emb, ctx, id, ctor, names, registered_new);
+  return true;
+}
+
+// B5c: classify ONE emb spawn arg for the green-async boundary. A spawn arg
+// that is an emb FUNCTION becomes a {kind:'fn'} RPC marker (registered in the
+// process-lifetime method registry -- the body calls it through the method-id
+// trampoline); an emb duck-LIVE object (callable 'on' -- a live Node handle
+// such as the shared ServerResponse of a proxy fan-out) becomes a {kind:
+// 'instance'} marker that ALWAYS carries the full method surface, because the
+// fan-out bodies land on DIFFERENT drive workers and each worker builds its
+// own local proxy from the marker (the instance cache is worker-local; an
+// id-only marker would be the R5 cross-worker honest error). The marker is
+// plain data and crosses the boundary through the same structured copy the
+// other args use; the body resolves it with __rpcLive on its own worker.
+// Everything else returns false (the caller keeps today's CopyValueAcross).
+// Call context: SetupAndRunGreenAsyncBody on the MAIN thread before the drive
+// -- the caller holds g_emb_rpc_service_mtx (the documented one-way order
+// nests the object mutex under it); no other service context is live yet (the
+// pump answers no request and the detached cb cannot fire while main is
+// blocked in RunTasks). An exotic custom 'on' that re-enters registration
+// from the auto-listener subscribe is out of scope (R6 spirit): standard
+// Node event-emitting objects never re-enter.
+static bool EmbRpcClassifySpawnArg(
+    v8::Isolate* emb, v8::Local<v8::Context> ctx, v8::Local<v8::Value> value,
+    const GreenEmbRpcBodyCtx& affinity, v8::Local<v8::Object>* marker_out) {
+  if (value.IsEmpty()) return false;
+  if (value->IsFunction()) {
+    // recv stays UNSET: the service invokes a spawn-arg function with an
+    // undefined receiver -- correct for standalone functions (http.get); a
+    // detached method value loses its `this` (honest v1 limitation).
+    const uint32_t id =
+        EmbRpcRegisterFunction(emb, value, v8::Undefined(emb));
+    v8::Local<v8::Object> marker = v8::Object::New(emb);
+    marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+                v8::String::NewFromUtf8Literal(emb, "fn"));
+    marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
+                v8::Number::New(emb, static_cast<double>(id)));
+    *marker_out = marker;
+    return true;
+  }
+  if (!value->IsObject()) return false;
+  v8::Local<v8::Object> obj = value.As<v8::Object>();
+  v8::Local<v8::Value> on_v;
+  if (!obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "on"))
+           .ToLocal(&on_v) ||
+      !on_v->IsFunction())
+    return false;
+  std::vector<std::string> names;
+  std::string ctor;
+  bool registered_new = false;
+  const uint64_t id = EmbRpcRegisterObject(
+      emb, ctx, obj, GreenEmbRpcRegisterOpts{true, affinity}, &names, &ctor,
+      &registered_new);
+  // FULL surface always (registered_new may be false on an identity hit --
+  // EmbRpcRegisterObject hands the captured surface back on that path too).
+  *marker_out = EmbRpcMakeInstanceMarker(emb, ctx, id, ctor, names, true);
   return true;
 }
 
@@ -2730,7 +2896,7 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   v8::Local<v8::Array> argv_arr = v8::Local<v8::Array>::Cast(argv_v);
   // Batch 5a: post-bind the RPC markers (handler/instance) onto real emb
   // values BEFORE the call -- {kind:'handler',id} -> the emb wrapper Function
-  // (the green fn fires later through the green-calls queue), {kind:'
+  // (the green fn fires later through its owner's green-call inbox), {kind:'
   // instance',id} -> the registry's REAL emb object.
   std::string bind_err;
   if (!EmbRpcPostBindArgs(emb, ctx, argv_arr, EmbRpcRequestAffinity(req),
@@ -2911,14 +3077,18 @@ static void EmbRpcServiceInstanceCall(v8::Isolate* emb,
   // B5b T3: if this is an .on('error', cb) bind, remember cb's handler id so
   // the pending-error snapshot can be replayed to it after the subscription
   // lands (the stream may have emitted 'error' BEFORE this RPC arrived -- see
-  // GreenEmbRpcInstanceNotifyCb). Extract BEFORE PostBindArgs swaps the
+  // GreenEmbRpcInstanceNotifyCb). B5c: same for .on('end', cb) (the pending-
+  // 'end' flag). Extract BEFORE PostBindArgs swaps the
   // {kind:'handler'} marker for the emb wrapper.
   uint64_t error_handler_id = 0;
+  uint64_t end_handler_id = 0;
   if (req->method_name == "on" && argv_arr->Length() >= 2) {
     v8::Local<v8::Value> evt_v;
     if (argv_arr->Get(ctx, 0).ToLocal(&evt_v) && evt_v->IsString()) {
       v8::String::Utf8Value eu(emb, evt_v.As<v8::String>());
-      if (*eu != nullptr && std::string(*eu, eu.length()) == "error") {
+      std::string evt =
+          (*eu != nullptr) ? std::string(*eu, eu.length()) : std::string();
+      if (evt == "error" || evt == "end") {
         v8::Local<v8::Value> cb_v;
         if (argv_arr->Get(ctx, 1).ToLocal(&cb_v) && cb_v->IsObject()) {
           v8::Local<v8::Object> cb_obj = cb_v.As<v8::Object>();
@@ -2930,8 +3100,12 @@ static void EmbRpcServiceInstanceCall(v8::Isolate* emb,
             if (*ku != nullptr && std::string(*ku, ku.length()) == "handler" &&
                 cb_obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "id"))
                     .ToLocal(&id_v)) {
-              error_handler_id =
+              uint64_t hid =
                   static_cast<uint64_t>(id_v->IntegerValue(ctx).ToChecked());
+              if (evt == "error")
+                error_handler_id = hid;
+              else
+                end_handler_id = hid;
             }
           }
         }
@@ -2998,6 +3172,51 @@ static void EmbRpcServiceInstanceCall(v8::Isolate* emb,
       w->sabs = std::move(pend_sabs);
       w->affinity = EmbRpcRequestAffinity(req);
       EmbRpcPublishGreenCall(w);
+    }
+  }
+  // B5c replay: the .on('end', cb) subscription just landed. If the stream
+  // had ALREADY emitted 'end' before this RPC arrived (a fully buffered
+  // response drains inside the .on('data')->.on('end') RPC window), deliver
+  // the terminal event to cb as a kHandler with EMPTY argv -- 'end' fires
+  // with no arguments. Without this the resolve is silently dropped and the
+  // green await strands forever (R8: never a silent drop). One-shot: clear
+  // the pending flag under object_mtx, publish outside it (leaf green-calls).
+  if (end_handler_id != 0) {
+    bool has_pend_end = false;
+    {
+      std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+      auto it = EmbRpcObjectRegistry().find(req->instance_id);
+      if (it != EmbRpcObjectRegistry().end() &&
+          it->second->has_pending_end) {
+        has_pend_end = true;
+        it->second->has_pending_end = false;
+      }
+    }
+    if (has_pend_end) {
+      v8::HandleScope hs(emb);
+      GreenQueuedMessage qm;
+      std::string serr;
+      v8::Local<v8::Array> empty_argv = v8::Array::New(emb, 0);
+      if (GreenSerializeValue(emb, ctx, empty_argv, &qm, &serr)) {
+        auto* w = new GreenEmbRpcCallWork();
+        w->kind = GreenEmbRpcCallWork::kHandler;
+        w->handler_id = end_handler_id;
+        w->wire.assign(reinterpret_cast<const char*>(qm.data.data()),
+                       qm.data.size());
+        w->affinity = EmbRpcRequestAffinity(req);
+        EmbRpcPublishGreenCall(w);
+      } else {
+        // Honest failure (R8): the handler gets a synthetic Error instead of
+        // a silent drop -- the await rejects with the honest message.
+        auto* w = new GreenEmbRpcCallWork();
+        w->kind = GreenEmbRpcCallWork::kSerializeError;
+        w->handler_id = end_handler_id;
+        w->error = "green object RPC: end-event replay wire serialization "
+                   "failed (" +
+                   serr + ")";
+        w->affinity = EmbRpcRequestAffinity(req);
+        EmbRpcPublishGreenCall(w);
+      }
     }
   }
   if (result->IsPromise()) {
@@ -3105,6 +3324,42 @@ static void GreenEmbRpcDetachedCb(uv_async_t* handle) {
   if (emb == nullptr) return;
   v8::Isolate::Scope emb_scope(emb);
   EmbRpcServiceQueue(emb);
+  // B5c (D): drain Node's process.nextTick queue after servicing -- the same
+  // drain the one-shot pump performs after its uv_run (see the pump's B5b
+  // nextTick-drain block). Node drains that queue ONLY from processTimers /
+  // processImmediate; a uv_async service cb is neither, and node::MakeCallback
+  // does not drain it either (verified: the D inversion persisted with a
+  // MakeCallback-wrapped invoke). A serviced method like ClientRequest.destroy
+  // queues process.nextTick(emitErrorCloseNT) (socket 'error' then 'close')
+  // AND closes the handle (libuv cb_uv -> socket 'close'). Without this drain
+  // the tick stays pending until the next timer/immediate phase while libuv
+  // processes the closing handle first: socketCloseListener sees
+  // _hadError=false and emits 'socket hang up' BEFORE the faithful destroy
+  // Error -- inverting the event order the green await rejects on (the
+  // hang-up wins the reject, the faithful Error arrives post-settle and is
+  // dropped). Draining here runs emitErrorNT ('error', sets _hadError) +
+  // emitCloseNT before the cb returns to libuv, matching plain-Node
+  // (timer-phase destroy) ordering. runNextTicks loops until empty, so ticks
+  // queued by the drain itself are covered.
+  if (!g_green_emb_ctx_p.IsEmpty()) {
+    v8::HandleScope nt_hs(emb);
+    v8::Local<v8::Context> nt_ctx =
+        v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
+    v8::Context::Scope nt_cs(nt_ctx);
+    v8::Local<v8::Value> proc_v, tick_v;
+    if (nt_ctx->Global()
+             ->Get(nt_ctx, v8::String::NewFromUtf8Literal(emb, "process"))
+                 .ToLocal(&proc_v) &&
+        proc_v->IsObject() &&
+        proc_v.As<v8::Object>()
+             ->Get(nt_ctx,
+                   v8::String::NewFromUtf8Literal(emb, "_tickCallback"))
+                 .ToLocal(&tick_v) &&
+        tick_v->IsFunction()) {
+      tick_v.As<v8::Function>()->Call(nt_ctx, proc_v.As<v8::Object>(), 0,
+                                      nullptr);
+    }
+  }
 }
 
 // Enqueue one RPC and block until a service context answers it (the one-shot
@@ -3146,7 +3401,20 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   if (g_emb_rpc_detached_armed.load(std::memory_order_acquire))
     uv_async_send(&g_emb_rpc_detached_async);
   std::unique_lock<std::mutex> lk(req->mtx);
-  req->cv.wait(lk, [req] { return req->done; });
+  // Lost-wakeup hardening: the (req->mtx, req->cv, req->done) protocol is
+  // textbook-correct, yet under multi-worker contention this platform was
+  // observed to drop a broadcast to a REGISTERED waiter (~5e-6 of RPCs;
+  // forensics: the servicer set done=true under req->mtx and called
+  // notify_all while the waiter provably held no lock -- it was inside the
+  // condvar wait -- and the waiter recovered ONLY via a timeout predicate
+  // re-check, 5s later). A bare cv.wait turned that rare miss into a
+  // permanent worker hang; the bounded timed re-check self-heals within one
+  // tick with negligible cost (the normal path still wakes on the notify).
+  while (!req->done) {
+    if (req->cv.wait_for(lk, std::chrono::milliseconds(50),
+                         [req] { return req->done; }))
+      break;
+  }
   return req->ok;
 }
 
@@ -5236,6 +5504,62 @@ static void GreenGtRead(const FunctionCallbackInfo<Value>& args) {
 
 // Install the green async I/O globals on the green context's global object so a
 // relocated async body's gtRead(...) free variable resolves here.
+// B5c: __rpcLive(v) -- resolve a spawn-arg RPC marker INSIDE the body, on the
+// body's own worker thread: {kind:'fn'} -> the bridged-call proxy (the
+// method-id trampoline; the method registry it indexes is process-global),
+// {kind:'instance'} -> the worker-local instance proxy (built HERE because
+// the instance method table and proxy cache are worker-local thread_locals --
+// the helper runs inside the body, so the calling thread IS the owning
+// worker). Any other value passes through unchanged, which also makes
+// __rpcLive idempotent on an already-resolved proxy/function.
+static void GreenRpcLive(const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> gctx = green->GetCurrentContext();
+  v8::Local<v8::Value> v = args[0];
+  if (v.IsEmpty() || !v->IsObject()) {
+    args.GetReturnValue().Set(v);
+    return;
+  }
+  v8::Local<v8::Object> obj = v.As<v8::Object>();
+  v8::Local<v8::Value> kind_v;
+  if (!obj->Get(gctx, v8::String::NewFromUtf8Literal(green, "kind"))
+           .ToLocal(&kind_v) ||
+      !kind_v->IsString()) {
+    args.GetReturnValue().Set(v);
+    return;
+  }
+  v8::String::Utf8Value kind(green, kind_v);
+  const std::string kind_s(*kind, kind.length());
+  if (kind_s == "fn") {
+    v8::Local<v8::Value> id_v;
+    if (!obj->Get(gctx, v8::String::NewFromUtf8Literal(green, "id"))
+             .ToLocal(&id_v) ||
+        !id_v->IsNumber()) {
+      green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8Literal(
+          green, "green RPC: fn marker without an id")));
+      return;
+    }
+    const uint32_t method_id =
+        static_cast<uint32_t>(id_v->IntegerValue(gctx).ToChecked());
+    args.GetReturnValue().Set(EmbRpcMakeProxy(green, gctx, method_id));
+    return;
+  }
+  if (kind_s == "instance") {
+    std::string err;
+    v8::Local<v8::Value> out =
+        EmbRpcResolveInstanceMarker(green, gctx, v, &err);
+    if (out.IsEmpty()) {
+      green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+          green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+      return;
+    }
+    args.GetReturnValue().Set(out);
+    return;
+  }
+  args.GetReturnValue().Set(v);
+}
+
 static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_iso) {
   // Install the green async I/O bridge on green_ctx's realm. green_iso is the
    // calling isolate (the shared green isolate baseline, or one of the 
@@ -5261,6 +5585,18 @@ static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_is
     Local<String> req_key = String::NewFromUtf8(
         green_iso, "require", v8::NewStringType::kNormal).ToLocalChecked();
     green_ctx->Global()->Set(green_ctx, req_key, req).Check();
+  }
+  // B5c: __rpcLive(v) -- resolve a spawn-arg RPC marker ({kind:'fn'} /
+  // {kind:'instance'}) into the live handle the body calls; see
+  // GreenRpcLive. Installed on every body ctx / worker isolate / shared ctx
+  // exactly like gtRead + require.
+  {
+    Local<Function> rpc =
+        FunctionTemplate::New(green_iso, GreenRpcLive)->GetFunction(green_ctx)
+            .ToLocalChecked();
+    Local<String> rpc_key = String::NewFromUtf8(
+        green_iso, "__rpcLive", v8::NewStringType::kNormal).ToLocalChecked();
+    green_ctx->Global()->Set(green_ctx, rpc_key, rpc).Check();
   }
   // Green free-variable factory so a body rebuilds its conduit wrapper from an
   // endpoint id (only the id crosses CoW; the endpoint itself is native state
@@ -5353,10 +5689,28 @@ static GreenCallData* SetupAndRunGreenAsyncBody(Isolate* emb, Local<Context> emb
   GreenValueCopier args_copier;
   args_copier.src = emb;
   args_copier.dst = green;
+  // B5c: RPC-aware spawn-arg classification -- an emb function or duck-live
+  // object arg becomes its RPC marker ({kind:'fn'} / {kind:'instance', full
+  // surface}) instead of a structured clone; the body resolves the marker
+  // with __rpcLive on its own worker. Plain data args keep today's copy. The
+  // affinity rides the registration so the auto close/error notify listeners
+  // wake (or inert-mark) THIS body's gt. Setup runs on the main thread before
+  // the drive: the pump answers nothing yet and the detached cb cannot fire
+  // while main is blocked here, so the service mutex is uncontended.
+  const GreenEmbRpcBodyCtx spawn_affinity{
+      data->gt, drive_sched, drive_sched == g_persistent_drive_scheduler,
+      nullptr};
   const uint32_t argc = task->Length();
   for (uint32_t a = 1; a < argc; a++) {
     Local<Value> arg = task->Get(emb_ctx, a).ToLocalChecked();
-    data->args_p.push_back(CopyValueAcross(args_copier, arg));
+    Local<Value> wire_arg = arg;
+    if (arg->IsFunction() || arg->IsObject()) {
+      std::lock_guard<std::mutex> svc(g_emb_rpc_service_mtx);
+      Local<Object> marker;
+      if (EmbRpcClassifySpawnArg(emb, emb_ctx, arg, spawn_affinity, &marker))
+        wire_arg = marker;
+    }
+    data->args_p.push_back(CopyValueAcross(args_copier, wire_arg));
   }
 
   // Run the body green up to its first await (or to completion if it has none).
@@ -5569,6 +5923,24 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     // out (instead of returning mid-body) so the bridge-table teardown below
     // runs on every exit path.
     bool drive_ok = true;
+    // B5c: cache this partition's per-owner green-call inboxes. The registry
+    // was repopulated drive-wide in RunTasks BEFORE g_async_drive_active
+    // flipped, so every body with a gt has an inbox by now; the shared_ptr
+    // keeps each inbox alive for the whole drive (a late publisher that
+    // raced the drive-end deregistration holds its own reference). The
+    // cached len atomics feed the park predicate lock-free (atomics-only
+    // under react_mutex_: no registry, no leaf lock).
+    std::vector<std::pair<GreenCallData*, std::shared_ptr<EmbRpcGreenInbox>>>
+        my_inboxes;
+    {
+      std::lock_guard<std::mutex> lk(g_emb_rpc_green_inbox_mtx);
+      for (GreenCallData* bd : bodies)
+        if (bd->gt != nullptr) {
+          auto it = g_emb_rpc_green_inboxes.find(bd->gt);
+          if (it != g_emb_rpc_green_inboxes.end())
+            my_inboxes.emplace_back(bd, it->second);
+        }
+    }
     for (;;) {
       // Consume Reactivate signals that arrived while we were parked or working,
       // BEFORE re-testing the predicate and re-parking -- otherwise a leftover
@@ -5840,62 +6212,35 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           }
         }
 
-        // Batch 5a: drain the green-calls queue (emb -> green event
-        // marshaling). The handler wrapper (an emb-owner thread -- the pump
-        // during a one-shot drive) serialized the event args on emb, queued
-        // the work entry under the leaf lock and Reactivated the owner gt.
-        // Same pop-into-local / deliver-outside-the-leaf discipline as the
-        // settled-bridge drain above. Delivery is worker-local: a persist
-        // entry is requeued for the persistent worker, and an entry whose
-        // owner gt is NOT one of MY bodies is requeued at the front for its
-        // owner (the wake targets ONE gt, but any worker of the partition may
-        // pop first -- bounded churn, the P1 requeue rule; the RunTasks-level
-        // drive-end drain frees whatever the drive ends with queued).
-        {
+        // Batch 5a / B5c: drain THIS worker's per-owner green-call inboxes
+        // (emb -> green event marshaling). Publish routes each entry
+        // DIRECTLY into its owner's private inbox under that inbox's leaf
+        // lock, so each inbox is a per-owner FIFO with NO cross-worker pops,
+        // NO requeues and NO possible reordering (the legacy global pop-all +
+        // push_front requeue inverted same-owner batches: [A(X), B(Y), C(X)]
+        // drained by Y's worker ended [C, A] -- X's 'end' kHandler could
+        // overtake X's own earlier 'data' kHandlers and resolve a fetch on a
+        // partial buffer). Delivery is owner-local by construction: the
+        // inbox key IS the owner gt, so the paired body is the owner --
+        // persist entries never land here (publish routes them to the persist
+        // inbox) and a foreign-gt entry cannot exist (the registry only
+        // holds this drive's partitioned gts; a publish to a deregistered gt
+        // frees at source). Same pop-into-local / deliver-outside-the-leaf
+        // discipline as the settled-bridge drain above. The handler wrapper
+        // Reactivated the owner gt at publish; the park predicate's inbox-len
+        // clause is the steal-proof backstop.
+        for (auto& pr : my_inboxes) {
+          GreenCallData* owner = pr.first;
           std::vector<GreenEmbRpcCallWork*> local;
           {
-            std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-            while (!g_emb_rpc_green_calls.empty()) {
-              local.push_back(g_emb_rpc_green_calls.front());
-              g_emb_rpc_green_calls.pop_front();
-              g_emb_green_calls_len.fetch_sub(1, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(pr.second->mtx);
+            while (!pr.second->q.empty()) {
+              local.push_back(pr.second->q.front());
+              pr.second->q.pop_front();
+              pr.second->len.fetch_sub(1, std::memory_order_release);
             }
           }
           for (GreenEmbRpcCallWork* w : local) {
-            if (w->affinity.is_persist) {
-              std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-              g_emb_rpc_green_calls.push_front(w);
-              g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
-              continue;
-            }
-            GreenCallData* owner = nullptr;
-            for (GreenCallData* bd : bodies)
-              if (bd->gt == w->affinity.gt) {
-                owner = bd;
-                break;
-              }
-            if (owner == nullptr) {
-              // B5b: the owner body settled (its gt is no longer among the
-              // drive's bodies). An instance notification (kInstanceClosed /
-              // kInstanceError) is inert-marking for a GONE body -- it resumes
-              // no fiber, invokes no handler, and will never be delivered. Free
-              // it instead of requeueing: requeueing churns forever and keeps
-              // the queue non-empty, which perturbs a live sibling body's drain
-              // timing (the backpressure gate) and leaks the entry until drive
-              // end. A kHandler/kSerializeError for a gone body keeps the P1
-              // requeue rule (the drive-end drain frees it) -- it still owns a
-              // handler-id contract.
-              if (w->kind == GreenEmbRpcCallWork::kInstanceClosed ||
-                  w->kind == GreenEmbRpcCallWork::kInstanceError) {
-                delete w;
-                progressed = true;
-                continue;
-              }
-              std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-              g_emb_rpc_green_calls.push_front(w);
-              g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
-              continue;
-            }
             if (w->kind == GreenEmbRpcCallWork::kHandler ||
                 w->kind == GreenEmbRpcCallWork::kSerializeError) {
               auto& htable = EmbRpcHandlerTable();
@@ -5995,7 +6340,9 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         }
         if (d->async_settled) progressed = true;
       }
-      if (all_settled) break;
+      if (all_settled) {
+        break;
+      }
       if (++idle > max_idle) {
         drive_ok = false;
         break;
@@ -6060,23 +6407,57 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                 if (bd->pending_bridges.load(std::memory_order_acquire) > 0)
                   return true;
             }
-            // Batch 5a: a green-calls work entry may be queued for one of THIS
-            // worker's bodies (the handler wrapper Reactivated the owner gt,
-            // but the queued entry is the lock-free proxy: a body with
-            // outstanding handler registrations wakes on ANY queued entry,
-            // delivers its own, and requeues the rest for their owners --
-            // bounded churn, the P1 requeue rule). Atomics-only under
-            // react_mutex_, like every other clause here.
-            if (g_emb_green_calls_len.load(std::memory_order_acquire) > 0) {
-              for (GreenCallData* bd : bodies)
-                if (bd->pending_green_calls.load(std::memory_order_acquire) > 0)
-                  return true;
-            }
           }
+          // Batch 5a / B5c: a green-calls entry queued in one of THIS
+          // worker's OWN per-owner inboxes wakes it (direct routing: an
+          // entry for a body of this worker is ONLY in that body's inbox;
+          // the publish Reactivate is the primary signal, this clause is the
+          // steal-proof backstop). Atomics-only under react_mutex_: the
+          // worker cached the inbox shared_ptrs at drive start, so this
+          // reads plain len atomics -- no registry, no leaf lock.
+          for (const auto& pr : my_inboxes)
+            if (pr.second->len.load(std::memory_order_acquire) > 0)
+              return true;
           return false;
         };
-        if (!any_starved && sched != nullptr)
+        if (!any_starved && sched != nullptr) {
           sched->WaitForReactivationWithPred(park_pred);
+        } else if (any_starved) {
+        }
+      }
+    }
+    // B5c: deregister this worker's bodies' gts at drive end (both exits --
+    // ALL_SETTLED and stall bail converge here) and free their inboxes'
+    // queued entries: they are undeliverable (the body settled or its drive
+    // stalled -- no worker will ever drive that body again). From the erase
+    // on, a late publish for one of these gts misses the registry and frees
+    // at source -- the retired-gt drop, subsumed by the inbox registry. The
+    // registry leaf lock is held across plain map erases only and released
+    // BEFORE the inbox leaf locks are taken (registry -> inbox is NEVER
+    // nested; a racing publisher that copied the shared_ptr keeps the inbox
+    // object alive -- its late entry leaks in an orphan inbox, bounded, the
+    // same tolerated class as the legacy drive-end window). No mutator lock
+    // is held here (the drive loop's per-iteration scope released it).
+    {
+      std::vector<std::shared_ptr<EmbRpcGreenInbox>> freed;
+      {
+        std::lock_guard<std::mutex> rk(g_emb_rpc_green_inbox_mtx);
+        for (GreenCallData* d : bodies)
+          if (d->gt != nullptr) {
+            auto it = g_emb_rpc_green_inboxes.find(d->gt);
+            if (it != g_emb_rpc_green_inboxes.end()) {
+              freed.push_back(std::move(it->second));
+              g_emb_rpc_green_inboxes.erase(it);
+            }
+          }
+      }
+      for (auto& ib : freed) {
+        std::lock_guard<std::mutex> lk(ib->mtx);
+        while (!ib->q.empty()) {
+          delete ib->q.front();
+          ib->q.pop_front();
+          ib->len.fetch_sub(1, std::memory_order_release);
+        }
       }
     }
     // Batch 4 P1 bridge teardown (this worker's drive end): drop every
@@ -6100,8 +6481,8 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
       // Batch 5a: the same teardown for the B5a worker-local tables -- every
       // green-heap Persistent they root dies HERE (on the owning worker, inside
       // the still-live isolate/handle scopes). Queued one-shot green-call
-      // entries are freed by the RunTasks-level drive-end drain after
-      // g_async_drive_active flips false; handler ids and instance ids are DEAD
+      // entries were already freed by the inbox deregistration drain above;
+      // handler ids and instance ids are DEAD
       // after this teardown, so a late green-calls entry is a dead-id drop and
       // a stale proxy method slot finds no entry (honest throw).
       auto& htable = EmbRpcHandlerTable();
@@ -6184,6 +6565,22 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
         // completion latency becomes <= the park bound (1ms) -- immaterial
         // next to the I/O itself.
         uv_run(emloop, UV_RUN_NOWAIT);   // emb async I/O + emb-Promise reactions
+        // RPC drain: covers any enqueue that raced the pump's park check below
+        // (and keeps latency at one iteration while the queue stays non-empty,
+        // since the park predicate skips waiting on len>0). The queue is
+        // mutex-protected, so service calls cannot double-process a request.
+        // B5c ORDERING: service MUST run BEFORE the tick drain below. A
+        // service call that destroys an emb stream (ClientRequest.destroy(err)
+        // -> socket.destroy(err)) queues emitErrorCloseNT through
+        // process.nextTick and schedules the socket handle close; if the tick
+        // drain already ran this iteration, the NEXT uv_run fires the close
+        // callback first (socket 'close' -> ClientRequest 'socket hang up')
+        // before the queued 'error' tick — inverting Node's faithful
+        // error-before-close order (the D-facet root cause). Draining the tick
+        // queue right after service restores it: the destroy's error/close
+        // ticks run before any handle-close callback of the next uv_run.
+        if (g_emb_rpc_service_active.load(std::memory_order_acquire))
+          EmbRpcServiceQueue(emb);
         // B5b: drain Node's process.nextTick queue on emb. Stream-shaped emb
         // operations (zlib.gzip, fs streams) advance their continuation hops
         // through process.nextTick, but Node drains that queue only from
@@ -6225,12 +6622,6 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           v8::Context::Scope ecs(emb_ctx);
           emb_ctx->GetMicrotaskQueue()->PerformCheckpoint(emb);
         }
-        // RPC drain: covers any enqueue that raced the pump's park check below
-        // (and keeps latency at one iteration while the queue stays non-empty,
-        // since the park predicate skips waiting on len>0). The queue is
-        // mutex-protected, so service calls cannot double-process a request.
-        if (g_emb_rpc_service_active.load(std::memory_order_acquire))
-          EmbRpcServiceQueue(emb);
         // Timed park: wake immediately on a new RPC (EmbRpcRoundTrip's
         // notify) or on pump_stop; otherwise re-tick after 1ms. Never blocks
         // on the loops themselves -- that is the whole point of this pump.
@@ -7032,6 +7423,22 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
   // guard for the parked bodies' promises and resolvers.
   if (shared_heap && has_async) {
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(true);
+    // B5c: fresh per-owner green-call inbox registry per drive -- gt addresses
+    // are only stable within one drive, and a stale pointer from a previous
+    // drive could false-match a reused address and misroute a late entry
+    // into a live body's inbox. Every body's gt gets a private inbox BEFORE
+    // g_async_drive_active flips, so the drive's first publish already finds
+    // its owner (a publish before the flip takes the stale path and frees at
+    // source). The owning worker deregisters its gts at its drive end; the
+    // drive-end drain below frees whatever is left.
+    {
+      std::lock_guard<std::mutex> rk(g_emb_rpc_green_inbox_mtx);
+      g_emb_rpc_green_inboxes.clear();
+      for (GreenCallData* d : datas)
+        if (d->gt != nullptr)
+          g_emb_rpc_green_inboxes[d->gt] =
+              std::make_shared<EmbRpcGreenInbox>();
+    }
     // Flag the drive active so bridged emb-Promise reactions (which may settle
     // late, on the embedding realm after this returns) know the workers still
     // own + free their GreenEmbReact and data/sched are valid. Cleared before
@@ -7069,27 +7476,34 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       g_emb_rpc_settled_len.store(
           g_emb_rpc_settled_queue.size(), std::memory_order_release);
     }
-    // Batch 5a: free every remaining ONE-SHOT green-calls entry (drive end:
-    // the worker-local handler tables are torn down, so every queued one-shot
-    // handler id is dead -- a late emit that raced the drive end queued itself
-    // just before the flag flip and is freed here; one-shot emissions from
-    // here on take EmbRpcPublishGreenCall's stale path and free themselves).
-    // PERSIST entries STAY -- the persistent worker owns them (its pass drain
-    // delivers live ids; its worker-loop reclaim sweep frees dead ones). The
-    // leaf lock is held only across plain deletes.
+    // Batch 5a / B5c: free every remaining one-shot green-call inbox entry
+    // (drive end: the worker-local handler tables are gone, so every queued
+    // one-shot handler id is dead -- a late emit that raced the drive end
+    // routed into its owner's inbox just before the flag flip and is freed
+    // here; one-shot emissions from here on take EmbRpcPublishGreenCall's
+    // stale path or miss the registry and free at source). Each owning
+    // worker already deregistered its gts at its own drive end, so what is
+    // LEFT here belongs to a non-async body or raced a deregistration.
+    // Deregister everything, release the registry lock, THEN drain each
+    // inbox under its leaf lock (registry -> inbox is never nested).
+    // PERSIST entries are NOT here -- they live in the process-lifetime
+    // persist inbox, owned by the persistent worker (its pass drain delivers
+    // live ids; its worker-loop reclaim sweep frees dead ones).
     {
-      std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-      auto it = g_emb_rpc_green_calls.begin();
-      while (it != g_emb_rpc_green_calls.end()) {
-        if ((*it)->affinity.is_persist) {
-          ++it;
-          continue;
-        }
-        delete *it;
-        it = g_emb_rpc_green_calls.erase(it);
+      std::vector<std::shared_ptr<EmbRpcGreenInbox>> left;
+      {
+        std::lock_guard<std::mutex> lk(g_emb_rpc_green_inbox_mtx);
+        for (auto& kv : g_emb_rpc_green_inboxes) left.push_back(kv.second);
+        g_emb_rpc_green_inboxes.clear();
       }
-      g_emb_green_calls_len.store(
-          g_emb_rpc_green_calls.size(), std::memory_order_release);
+      for (auto& ib : left) {
+        std::lock_guard<std::mutex> lk(ib->mtx);
+        while (!ib->q.empty()) {
+          delete ib->q.front();
+          ib->q.pop_front();
+          ib->len.fetch_sub(1, std::memory_order_release);
+        }
+      }
     }
     vi::GreenThreadCow::SetConcurrentCompilationSuspended(false);
   }
@@ -7862,38 +8276,33 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         }
       }
 
-      // Batch 5a: drain the green-calls queue (the persist mirror of the
+      // Batch 5a / B5c: drain the PERSIST inbox (the persist mirror of the
       // one-shot drain step; §2.5 fixed order: reads -> inbound -> bridges ->
       // in_msgs -> GREEN_CALLS -> outbound -> checkpoint). This ONE worker
       // drives every persist body, so every live persist handler id is in
-      // THIS worker's table; a one-shot entry (!is_persist) is requeued for
-      // its owner, and a dead persist entry -- whose handler the settle-
-      // capture or set-close drop already removed -- is freed here. Every
-      // terminal event of a persist-affinity entry (delivery OR dead-id free)
-      // decrements g_emb_rpc_persist_green_calls exactly once -- the pass
-      // drain and the worker-loop reclaim sweep are the only two freeing
-      // sites for persist entries, and each deletes its entry exactly once.
-      // Leaf-lock pop, all V8 work outside it: the pass holds the mutator
-      // lock and nothing ever takes the mutator lock under the leaf (the
-      // mutator->green-calls order stays acyclic).
+      // THIS worker's table, and the inbox carries ONLY persist-affinity
+      // entries by construction (publish routes on is_persist) -- no requeue
+      // branch, no foreign entries to hand back. A dead persist entry --
+      // whose handler the settle-capture or set-close drop already removed --
+      // is freed here. The inbox len atomic is the queue count: moved at
+      // push, at this pop, and at the worker-loop reclaim sweep -- exactly
+      // once per entry's journey out of the inbox (the pass drain and the
+      // reclaim sweep are the only two freeing sites, each deleting its
+      // entry exactly once). Leaf-lock pop, all V8 work outside it: the pass
+      // holds the mutator lock and nothing ever takes the mutator lock under
+      // the leaf (the mutator->inbox-leaf order stays acyclic).
       {
         std::vector<GreenEmbRpcCallWork*> local;
         {
-          std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-          while (!g_emb_rpc_green_calls.empty()) {
-            local.push_back(g_emb_rpc_green_calls.front());
-            g_emb_rpc_green_calls.pop_front();
-            g_emb_green_calls_len.fetch_sub(1, std::memory_order_release);
+          std::lock_guard<std::mutex> lk(g_emb_rpc_persist_inbox_mtx);
+          while (!g_emb_rpc_persist_inbox.empty()) {
+            local.push_back(g_emb_rpc_persist_inbox.front());
+            g_emb_rpc_persist_inbox.pop_front();
+            g_emb_rpc_persist_inbox_len.fetch_sub(1,
+                                                  std::memory_order_release);
           }
         }
         for (GreenEmbRpcCallWork* w : local) {
-          if (!w->affinity.is_persist) {
-            // One-shot entry: requeue at the front for its owner.
-            std::lock_guard<std::mutex> lk(g_emb_green_calls_mtx);
-            g_emb_rpc_green_calls.push_front(w);
-            g_emb_green_calls_len.fetch_add(1, std::memory_order_release);
-            continue;
-          }
           if (w->kind == GreenEmbRpcCallWork::kHandler ||
               w->kind == GreenEmbRpcCallWork::kSerializeError) {
             auto& htable = EmbRpcHandlerTable();
@@ -7901,9 +8310,8 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
             if (hit == htable.end()) {
               // Dead persist handler (settle-capture / set-close drop already
               // removed it): free. No body counter move -- pending_green_calls
-              // is the settle drop's to decrement.
-              g_emb_rpc_persist_green_calls.fetch_sub(
-                  1, std::memory_order_release);
+              // is the settle drop's to decrement; the inbox len already moved
+              // at the pop above.
               delete w;
               continue;
             }
@@ -7941,9 +8349,8 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
             auto cit = cache.find(w->instance_id);
             if (cit != cache.end()) cit->second->inert = true;
           }
-          // Terminal event of the queued entry: exactly-once counter down.
-          g_emb_rpc_persist_green_calls.fetch_sub(
-              1, std::memory_order_release);
+          // Terminal event of the queued entry (the inbox len already moved
+          // at the pop above -- no second counter move).
           delete w;
           progressed = true;
         }
@@ -8069,10 +8476,11 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         }
         // Batch 5a: drop this body's undelivered handler registrations (the
         // settle-capture mirror of bridge_ids above). A settled body can
-        // never observe a handler invocation; queued green-calls entries for
+        // never observe a handler invocation; queued persist-inbox entries for
         // the dropped ids are dead-id drops at the pass drain / worker-loop
-        // sweep (which free the work entry and move g_emb_rpc_persist_green_calls
-        // THERE -- that counter counts QUEUED entries, not registrations).
+        // sweep (which free the work entry; the inbox len atomic already moved
+        // at the pop / sweep erase -- it counts QUEUED entries, not
+        // registrations).
         // Each drop is the handler's terminal event -> decrement the body's
         // pending_green_calls exactly once.
         if (!d->green_call_handler_ids.empty()) {
@@ -8372,15 +8780,13 @@ static void PersistentDriveWorkerMain() {
                (g_emb_rpc_settled_len.load(std::memory_order_acquire) > 0 &&
                 g_emb_rpc_persist_bridges.load(std::memory_order_acquire) >
                     0) ||
-               // Batch 5a: a queued green-calls entry with persist affinity
-               // may be waiting for a live set's body (the handler wrapper
-               // fired on an emb owner and woke through g_persist_wake_gt,
-               // but this clause is the steal-proof backstop -- the queued
-               // entry keeps both counters up until the pass drain delivers
-               // or frees it). Atomics-only, like every clause here.
-               (g_emb_green_calls_len.load(std::memory_order_acquire) > 0 &&
-                g_emb_rpc_persist_green_calls.load(std::memory_order_acquire) >
-                    0);
+               // Batch 5a / B5c: a queued persist-affinity entry may be
+               // waiting for a live set's body (the handler wrapper fired on
+               // an emb owner and woke through g_persist_wake_gt, but this
+               // clause is the steal-proof backstop -- the persist inbox len
+               // stays up until the pass drain pops or the reclaim sweep
+               // frees the entry). Atomics-only, like every clause here.
+               g_emb_rpc_persist_inbox_len.load(std::memory_order_acquire) > 0;
       });
   }
   g_persistent_drive_active.store(false, std::memory_order_release);

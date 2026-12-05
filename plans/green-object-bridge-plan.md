@@ -484,10 +484,42 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
     RPC gate w/ hatch, promise gate w/ hatch, p0 RESOLVED); preflight clean (files exactly
     as reported, 0 B5BT traces, binary newer than sources, ninja no-op); no zombies.
 
-- **B5c — proxy harness on the green path (Batch-6 readiness)**: port
+- **B5c — proxy harness on the green path (Batch-6 readiness) — **SHIPPED**: port
   gt_parallel_proxy.js OFF emb routing (delete its emb-realm assumptions;
   it runs WITHOUT the hatch); all §1.6 criteria (a)-(f) verified; existing
   tokens preserved; 5x flake. This gate IS the flip's acceptance test.
+  - As-built: harness rewritten — live emb objects (http.get, res, sockets,
+    servers) passed as SPAWN ARGS; body has no bridged requires → routes GREEN
+    without the hatch; __rpcLive resolves spawn-arg markers on the worker
+    ({kind:'fn'} → handler proxy; {kind:'instance'} → instance proxy). C++:
+    EmbRpcClassifySpawnArg in SetupAndRunAsyncBody-adjacent setup (emb fn →
+    EmbRpcRegisterFunction — recv UNSET, honest v1 limit: detached method loses
+    `this`; duck-live → EmbRpcRegisterObject + FULL-surface marker; else
+    CopyValueAcross), under g_emb_rpc_service_mtx on MAIN before the drive
+    (uncontended); GreenRpcLive/__rpcLive installed in InstallGreenAsyncGlobals.
+  - Delivery-order bug (found by the coordinator's strengthened fetch-truncated
+    check, 2/5 failures): the global green-calls queue's pop-all + push_front
+    requeue REVERSED same-owner entry order → 'end' kHandler jumped ahead of
+    data → early resolve(buf) → fetch truncation. FIX: per-owner ordered
+    inboxes — EmbRpcGreenInbox{mtx,q,len}; gt→shared_ptr registry (leaf
+    g_emb_rpc_green_inbox_mtx); separate persist inbox; publish routes DIRECTLY
+    to the owner inbox, wakes outside leaves; unknown/retired gt → drop at
+    source (FIX1 semantics); g_emb_rpc_green_calls fully gone (0 hits); FIX2
+    requeue wake removed as dead code; FIX3 'end' replay + FIX5 pump ordering
+    STAY.
+  - Hang fix (2/10 GT_PARALLEL_PROXY_HANG): EmbRpcRoundTrip bare cv.wait →
+    bounded timed recheck wait_for(lk, 50ms, pred) — normal path wakes
+    instantly; a rare dropped broadcast self-heals in one tick. Subagent claimed
+    platform dropped-cv forensics (~5e-6 under multi-worker load); coordinator
+    SKEPTICAL of the platform-quirk claim — recorded as defensive hardening
+    either way (integrity checks stayed true throughout).
+  - Harness: numbered upstream UPSTREAM_LINES=6000/body (~1.7MB > ~836KB
+    boundary); fetch-truncated assertion STAYS; slowClient CRUSH phase (B);
+    GT_PROXY_GOOGLE=1 egress opt-in (documented: cannot pass B by design).
+  - Verification (coordinator, independent): gate 10/10 consecutive OK
+    failures=0; acceptance ALL_GREEN 16/16 rc=0; regressions no-hatch 10/10 +
+    hatch 3/3 (p0 RESOLVED); 0 trace residues; ninja no-op (binary current);
+    no zombies.
 - **B5d — hardening (optional, last)**: FinalizationRegistry close hook +
   EmbRpcPostOneWay; settle-capture one-way unsubscribes; getters
   (statusCode-class); high-water auto-pause; docs.
@@ -544,6 +576,9 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
   the proxy harness → it must pass WITHOUT hatch); RPC gate w/ hatch
   failures=0; p0 RESOLVED; MSG_CHANNEL x2; SAB; h_conduit_spawn;
   fa_trivial; interference; worker-drive; conduit-require; promise gate.
+- B5c STATUS: SHIPPED — coordinator gate 10/10 consecutive failures=0;
+  acceptance ALL_GREEN 16/16 rc=0; regressions no-hatch 10/10 + hatch 3/3
+  (p0 RESOLVED); 0 traces; g_emb_rpc_green_calls 0 hits.
 - Batch 6: FULL suite with NO hatch anywhere (GT_FORCE_GREEN_REQUIRE unset
   and unread); proxy harness on green path = liveness acceptance.
 
@@ -586,7 +621,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - [x] USER APPROVED — design accepted ('yes do it'); B5a delegated.
 - [x] B5a shipped + verified + committed (§3 as-built block; §6 STATUS).
 - [x] B5b shipped + verified + committed (§3 as-built block; §6 STATUS; R9/R10 → B5d).
-- [ ] B5c shipped + verified + committed (proxy harness on green path).
+- [x] B5c shipped + verified + committed (proxy harness on green path; per-owner inbox + bounded RPC recheck).
 - [ ] B5d (optional hardening).
 - [ ] Batch 6 flip: hatch removed; no-hatch suite green; committed.
 - [ ] §8 endgame: sync-pool service → legacy bridge deletion (single
