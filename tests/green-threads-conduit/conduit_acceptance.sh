@@ -123,6 +123,19 @@ run_one "object-bridge:construct+proxies+events" "$SUITE_DIR/gt_green_object_bri
 # GT_FORCE_GREEN_REQUIRE itself (like the gates above), so no suite-level hatch
 # export is needed and no skip guard applies -- suite grows to 16 harnesses.
 run_one "live-objects:factories+callbacks+backpressure" "$SUITE_DIR/gt_green_live_objects.js" "GT_GREEN_LIVE_OBJECTS_OK"
+# Batch 5d: safety hardening -- the residual dangling-gt wake window (R9: a
+# kHandler publish while the drive is ACTIVE after a sibling body settled must
+# never wake a freed/settled descriptor -- dead-handler-id void-free at source
+# + inbox retire fence + wake-intent drain), the guarded tick drain (R10: a
+# throwing process.nextTick callback escaping runNextTicks is captured +
+# reported + cleared, the drive survives), the settle-capture one-way
+# unsubscribes (late emits neither publish nor wake; the wrapper stays
+# attached -- listenerCount 1), and the FinalizationRegistry close hook (late
+# 'close'/'data' emits harmless post-retire AND post-drive). NO hatch: the
+# bodies carry no bridged requires -- live emb objects ride as spawn args
+# resolved via __rpcLive -- so no suite-level hatch export is needed and no
+# skip guard applies -- suite grows to 17 harnesses.
+run_one "hardening:r9-r10-unsub-close-hook" "$SUITE_DIR/gt_green_hardening.js" "GT_GREEN_HARDENING_OK"
 
 echo
 echo "--- per-harness results ---"

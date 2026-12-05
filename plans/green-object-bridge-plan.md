@@ -520,7 +520,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
     failures=0; acceptance ALL_GREEN 16/16 rc=0; regressions no-hatch 10/10 +
     hatch 3/3 (p0 RESOLVED); 0 trace residues; ninja no-op (binary current);
     no zombies.
-- **B5d — hardening (optional, last)**: FinalizationRegistry close hook +
+- **B5d — hardening (optional, last) — **SHIPPED**: FinalizationRegistry close hook +
   EmbRpcPostOneWay; settle-capture one-way unsubscribes; getters
   (statusCode-class); high-water auto-pause; docs.
 - **Batch 6 — the flip**: remove hatch (BodyNeedsEmbeddingRealm :4599-4620
@@ -531,6 +531,16 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - **§8 endgame (later)**: sync-pool service/routing decision → delete
   GreenBridgeRequireLegacy + the sync pool.Run emb-entry window → the
   single require path is complete (user's "everything unified").
+
+- **B5d as-built (SHIPPED — verified + committed)**:
+  - Item 1 (R9): dead-handler registry (EmbRpcDeadHandlerIds + EmbRpcMarkHandlersDead, leaf mutex) + drive wake-intent accounting (g_emb_rpc_drive_wake_intents atomic; publish checks intents/retired gts before the one-shot ReactivateGreenThread) + settle-capture ONE-WAY UNSUBSCRIBES: settled bodies' handlers/instances marked dead emb-side (late events neither publish nor wake; registry growth bounded).
+  - Item 2 (R10): EmbRpcInvokeTickCallbackSafely wraps process._tickCallback in TryCatch with the permanent marker "[green-threads] %s: process._tickCallback threw" (:3573); sites: pump (:6982) + detached-cb (:3620).
+  - ROOT-CAUSE FIX (Node lib, required — found by the hardening gate via a single throwing process.nextTick): lib/internal/process/task_queues.js — emitAfter + AsyncContextFrame.set moved INSIDE the finally. A throwing tick used to skip the async-id pop (emitAfter sat after try/finally) → imbalanced aliased async stack → FailWithCorruptedAsyncStack (actual: 9, expected: 1) abort at the next InternalCallbackScope close; the leak drained on the green PUMP thread (uv_run NOWAIT fires timer machinery → runNextTicks). Vanilla uncaught-exception semantics unchanged (throw still propagates); mksnapshot re-snapshots for the lib change.
+  - Item 3 (close hook): EmbRpcFinalizedInstanceIds + green-side FinalizationRegistry/WeakRef auto-inerts dropped instance proxies (this fork has NO Persistent::SetFinalizer — SetWeak/WeakRef only). EmbRpcClearHardeningRegistries at drive teardown.
+  - Gate: gt_green_hardening.js (T-R9 sibling-settle race pairs; T-R10 throwing tick guarded; T-unsub settled-body late event → no publish/wake; T-close-hook GC'd proxy → instance inert) — NO hatch; acceptance → 17 harnesses.
+  - Wedge NOTE verdict: the gate's one-drive design is CORRECT — /tmp/r9_min.js on the final binary: round 1 completes, round 2 never does (pre-existing settled-slot wedge at HEAD; documented, not chased).
+  - Residual (pre-existing, documented): M2-shaped repro (throwing tick + 3 bodies) hangs on rows-settle (same settled-slot class); rc=139 via __cxa_finalize → ~EmbRpcHandlerWrapperCache static map after isolate disposal on the main-returns path (gates exit via process.exit → unaffected; leaked-pointer-map idiom = future one-line fix).
+  - Verification (coordinator, independent): hardening gate 5/5 GT_GREEN_HARDENING_OK failures=0; proxy gate 5/5 OK; acceptance ALL_GREEN 17/17 rc=0; regressions 10 no-hatch + 3 w/ hatch (p0 RESOLVED); no zombies; 1 new fprintf in diff = the permanent R10 marker; lib diff = the honest 12/4-line finally move.
 
 ## 4. Deadlock & ordering analysis
 - Wrapper fires on main or pump (emb owners by construction): during a
@@ -593,6 +603,8 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
   SAB, h_conduit_spawn, fa_trivial, interference, worker-drive,
   conduit-require, object-bridge).
 
+- B5d STATUS: SHIPPED — gt_green_hardening.js added (acceptance 17 harnesses); hardening gate 5x + proxy 5x + full regression matrix green on the committed binary (coordinator-verified; logs /tmp/b5d_coord_*).
+
 ## 7. Risks
 - R1 duck-type misclassification → documented; hardening class-registry.
 - R2 handler reentrancy (callback RPCs into the same body) → existing
@@ -606,11 +618,11 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - R7 flip regression on non-harness live bodies → B5c criteria + no-hatch
   suite are the gate; §8 endgame removes the emb path entirely.
 - R8 serialize_error honesty → synthetic Error delivery, never silent drop.
-- R9 (B5d) residual dangling-gt wake window: a kHandler publish while the drive
+- R9 (B5d — RESOLVED by the as-built block above) residual dangling-gt wake window: a kHandler publish while the drive
   is ACTIVE but after a sibling body settled can wake a freed affinity.gt (B5b
   fixed the instance-notification class); needs gt-lifetime/generation
   stamping. Not exercised by the suite.
-- R10 (B5d) pump tick drain calls process._tickCallback with a raw
+- R10 (B5d — RESOLVED; root cause turned out to be the JS-level task_queues.js async-stack imbalance) pump tick drain calls process._tickCallback with a raw
   Function::Call; reachable throw sources are internally guarded
   (probe-verified), but add a deterministic HasException/ClearException
   guard for isolate hygiene.
@@ -622,7 +634,7 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
 - [x] B5a shipped + verified + committed (§3 as-built block; §6 STATUS).
 - [x] B5b shipped + verified + committed (§3 as-built block; §6 STATUS; R9/R10 → B5d).
 - [x] B5c shipped + verified + committed (proxy harness on green path; per-owner inbox + bounded RPC recheck).
-- [ ] B5d (optional hardening).
+- [x] B5d shipped + verified + committed (R9/R10 closed; task_queues.js async-stack balance fix; one-way unsubscribes; close hook; acceptance 17 harnesses).
 - [ ] Batch 6 flip: hatch removed; no-hatch suite green; committed.
 - [ ] §8 endgame: sync-pool service → legacy bridge deletion (single
       require path complete).
