@@ -148,6 +148,19 @@ run_one "spawn-arg-shape:array-vs-conduit+spawnall-values" "$SUITE_DIR/gt_spawn_
 # Suite grows to 19 harnesses.
 run_one "settle:error-fidelity" "$SUITE_DIR/gt_settle_fidelity.js" "GT_SETTLE_FIDELITY_OK"
 
+# Second-drive settled-slot wedge regression (campaign item 4): later one-shot
+# drives in one process used to wedge when they started from a microtask
+# resumption (V8's per-queue re-entrancy guard silently no-oped every other
+# checkpoint of the embedding queue while main blocked in the drive's worker
+# join -- the settle reaction never ran, the slot never published, the worker
+# parked forever). One-shot settle reactions now ride a dedicated hidden
+# Context with a private kExplicit MicrotaskQueue (attached at Context::New)
+# drained by the pump iteration + the drive-end main-thread drain, with a
+# generation gate freeing post-drive-end slots at source. T1 five rounds with
+# the round-2 microtask canary, T2 sync-resolved RPC rounds, T3 throw-then-
+# clean-drive, T4 multi-slot two-body drive. Suite grows to 20 harnesses.
+run_one "settle:second-drive" "$SUITE_DIR/gt_second_drive.js" "GT_SECOND_DRIVE_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

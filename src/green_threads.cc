@@ -1122,6 +1122,11 @@ static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
 struct EmbRpcPromiseSlot {
   uint64_t id;                 // bridge id (g_emb_rpc_next_bridge_id)
   bool is_persist;             // true for persist-body bridges (Batch 4 P2)
+  // Drive generation the slot was attached in (one-shot bridges only; 0 for
+  // persist). A settle reaction reaching publish under a DIFFERENT generation
+  // (a late reaction from an earlier drive, drained by a later drive's pump)
+  // frees the slot at source instead of waking a dead drive's gt/sched.
+  uint64_t drive_gen;
   vi::GreenThread* gt;         // owning body's wake descriptor (one-shot)
   vi::GreenScheduler* sched;   // the body's drive scheduler (one-shot)
   // Published by the reaction (release) right before the queue push; the
@@ -1148,6 +1153,41 @@ struct EmbRpcPromiseSlot {
 static std::mutex g_emb_rpc_settled_mtx;
 static std::deque<EmbRpcPromiseSlot*> g_emb_rpc_settled_queue;
 static std::atomic<size_t> g_emb_rpc_settled_len{0};
+
+// One-shot drive generation counter. Incremented at every one-shot drive
+// start (RunTasks, before g_async_drive_active flips true). Bridge slots
+// record the generation they were attached in; the publish gate frees a
+// slot whose generation no longer matches (a late settle reaction from an
+// earlier drive must never wake a dead drive's gt/sched -- the drive_active
+// flag alone cannot distinguish "this drive" from "a later drive" when the
+// next drive's pump drains a leftover reaction). Persist slots carry gen 0
+// and skip the check (their stale discipline is drop-at-drain by id).
+static std::atomic<uint64_t> g_emb_rpc_drive_gen{0};
+
+// Dedicated emb-side microtask queue + hidden context for ONE-SHOT promise
+// bridge settle reactions. The reaction job must stay drainable by the
+// drive's pump while the main thread is blocked inside RunMicrotasks on the
+// emb context's own queue -- which is exactly what happens when a later
+// spawnAll is invoked from an await-resumption microtask: the main thread
+// enters RunMicrotasks(q) to run the resumption job and blocks in the
+// drive's worker join, and V8's per-queue re-entrancy guard (the public
+// PerformCheckpoint's ShouldPerformCheckpoint gate) turns every other
+// checkpoint of q -- the pump's emb-microtask checkpoint included -- into a
+// silent no-op. The settle reaction could then never run, the settled slot
+// never published, and the drive's join never returned (the second-drive
+// settled-slot wedge). Reaction jobs for one-shot bridges therefore ride
+// THIS private queue: the handler functions are created in
+// g_emb_rpc_bridge_ctx_p, and V8 enqueues a promise-reaction job on the
+// HANDLER FUNCTION's context queue (ExtractHandlerContext), so the hidden
+// context pins the job here. kExplicit: only the pump iteration and the
+// drive-end main-thread drain ever checkpoint it -- never Node's per-API
+// auto-run. The queue + context are process-lifetime (leaked-pointer
+// idiom): a reaction may fire long after its drive, and the emb isolate
+// lives for the process.
+static auto* g_emb_rpc_bridge_mq_storage = new v8::MicrotaskQueue*(nullptr);
+static v8::MicrotaskQueue*& g_emb_rpc_bridge_mq = *g_emb_rpc_bridge_mq_storage;
+static auto* g_emb_rpc_bridge_ctx_storage = new Persistent<Context>();
+static Persistent<Context>& g_emb_rpc_bridge_ctx_p = *g_emb_rpc_bridge_ctx_storage;
 // Batch 4 P2: outstanding PERSIST-body bridge table entries -- the lock-free
 // proxy for "any body in a live set has an undelivered bridge" that the
 // persistent worker's park predicate needs (the predicate runs under
@@ -1171,7 +1211,8 @@ static void EmbRpcPublishSettledSlot(EmbRpcPromiseSlot* slot) {
   vi::GreenScheduler* sched = slot->sched;
   slot->settled.store(true, std::memory_order_release);
   if (!slot->is_persist &&
-      !g_async_drive_active.load(std::memory_order_acquire)) {
+      (slot->drive_gen != g_emb_rpc_drive_gen.load(std::memory_order_acquire) ||
+       !g_async_drive_active.load(std::memory_order_acquire))) {
     // Stale discipline (P1): the one-shot drive already ended -- the owning
     // worker's table is gone and nothing will drain the queue. Free the slot
     // here (the reaction is the last owner) and do NOT enqueue. Does NOT
@@ -2702,6 +2743,39 @@ static void EmbRpcServiceRequire(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   req->ok = true;
 }
 
+// Create the dedicated bridge reaction context + private microtask queue
+// (one-shot promise bridges only). The private queue is attached AT CONTEXT
+// CREATION via Context::New's microtask_queue parameter -- NOT via
+// Context::SetMicrotaskQueue, whose public ApiCheck requires
+// EnteredContextCount()==0. That guard cannot be satisfied on any thread that
+// touches emb during a drive (the pump shares emb's shared HandleScope
+// Implementer with main, and main holds entered contexts from the JS/microtask
+// frames; emb is not green_thread_mode so it never routes to a per-thread impl).
+// Context::New instead sets the queue through the internal
+// native_context()->set_microtask_queue (bootstrapper.cc), which has NO such
+// guard -- correct here because the target is a brand-new, never-entered
+// context. Idempotent via the IsEmpty guard; called at pump-thread startup
+// (before any one-shot attach) and again lazily from the attach path as a
+// safety net. The hidden context carries NO Node realm machinery -- the only
+// code that ever runs in it is the C++ settle reaction (serialize + publish),
+// which needs a context solely as the ValueSerializer / property-access
+// receiver. The queue is kExplicit: only the pump iteration and the drive-end
+// main-thread drain ever checkpoint it, never Node's per-API auto-run. Queue +
+// context are process-lifetime (leaked-pointer idiom): a reaction may fire
+// long after its drive, and the emb isolate lives for the process.
+static void EnsureEmbRpcBridgeReactionContext(Isolate* emb) {
+  if (!g_emb_rpc_bridge_ctx_p.IsEmpty()) return;
+  v8::Isolate::Scope iso_scope(emb);
+  HandleScope hs(emb);
+  g_emb_rpc_bridge_mq =
+      v8::MicrotaskQueue::New(emb, v8::MicrotasksPolicy::kExplicit).release();
+  v8::Local<v8::Context> bctx = v8::Context::New(
+      emb, nullptr, v8::MaybeLocal<v8::ObjectTemplate>(),
+      v8::MaybeLocal<v8::Value>(), v8::DeserializeInternalFieldsCallback(),
+      g_emb_rpc_bridge_mq);
+  g_emb_rpc_bridge_ctx_p.Reset(emb, bctx);
+}
+
 // Batch 4 P1/P2: promise-result bridge (one-shot AND persist/conduit drive
 // topologies). The reaction is attached on emb AT SERVICE TIME (the fork's
 // single idiom) and the request is marked done IMMEDIATELY with the
@@ -2733,18 +2807,37 @@ static void EmbRpcAttachPromiseBridge(v8::Isolate* emb,
   slot->id =
       g_emb_rpc_next_bridge_id.fetch_add(1, std::memory_order_relaxed);
   slot->is_persist = req->is_persist;
+  slot->drive_gen =
+      req->is_persist ? 0
+                      : g_emb_rpc_drive_gen.load(std::memory_order_acquire);
   slot->gt = req->gt;
   slot->sched = req->sched;
   slot->settled.store(false, std::memory_order_relaxed);
   slot->ok = false;
   v8::Local<Promise> emb_p = v8::Local<Promise>::Cast(result);
   v8::Local<v8::External> es = v8::External::New(emb, slot);
+  // Reaction-handler context: one-shot reactions are created in the
+  // dedicated hidden bridge context so their jobs ride the private bridge
+  // queue (V8 enqueues a reaction on the HANDLER's context queue -- the
+  // second-drive wedge cure: the pump drains that queue while the main
+  // thread is blocked inside RunMicrotasks on the emb context queue).
+  // Persist reactions keep the service context's queue -- the main loop
+  // drains it between drives and the persistent topology has no one-shot
+  // join to block. EnsureEmbRpcBridgeReactionContext is idempotent and safe
+  // on any thread (Context::New attaches the queue at creation, no
+  // entered-context guard); the pump-startup call is the common creation
+  // point, this is the safety net for a first attach that races ahead.
+  v8::Local<v8::Context> hctx = ctx;
+  if (!req->is_persist) {
+    EnsureEmbRpcBridgeReactionContext(emb);
+    hctx = v8::Local<v8::Context>::New(emb, g_emb_rpc_bridge_ctx_p);
+  }
   v8::Local<v8::Function> fulfill_fn =
-      v8::Function::New(ctx, FnEmbRpcPromiseSettle, es).ToLocalChecked();
+      v8::Function::New(hctx, FnEmbRpcPromiseSettle, es).ToLocalChecked();
   v8::Local<v8::Function> reject_fn =
-      v8::Function::New(ctx, FnEmbRpcPromiseReject, es).ToLocalChecked();
+      v8::Function::New(hctx, FnEmbRpcPromiseReject, es).ToLocalChecked();
   v8::Local<Promise> attached;
-  if (!emb_p->Then(ctx, fulfill_fn, reject_fn).ToLocal(&attached)) {
+  if (!emb_p->Then(hctx, fulfill_fn, reject_fn).ToLocal(&attached)) {
     // Honest failure beats both extremes: ToLocalChecked would FATAL the
     // process on an empty MaybeLocal, and ignoring the failure would hang
     // the body forever (no reaction -> no settle -> no wake). Free the
@@ -3232,8 +3325,9 @@ static void EmbRpcInvokeTickCallbackSafely(v8::Isolate* emb,
              ->Get(nt_ctx,
                    v8::String::NewFromUtf8Literal(emb, "_tickCallback"))
                  .ToLocal(&tick_v) ||
-      !tick_v->IsFunction())
+      !tick_v->IsFunction()) {
     return;
+  }
   v8::TryCatch tc(emb);
   tick_v.As<v8::Function>()->Call(nt_ctx, proc_v.As<v8::Object>(), 0,
                                   nullptr);
@@ -6656,6 +6750,15 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     // Drive workers never call uv_run (they only uv_queue_work, thread-safe).
     uv_loop_t* emloop = uv_default_loop();
     pump = std::thread([emloop, emb, &pump_stop]() {
+      // Pre-create the one-shot bridge reaction context + private queue at
+      // pump-thread startup so the first RPC attach finds it ready (the
+      // attach path's EnsureEmbRpcBridgeReactionContext is the safety net for
+      // a first attach that races ahead). Context::New attaches the queue AT
+      // CREATION through the internal set_microtask_queue (bootstrapper.cc),
+      // which has NO entered-context guard -- that guard lives only in the
+      // public Context::SetMicrotaskQueue and cannot be satisfied on any
+      // thread touching emb during a drive. Idempotent: later drives skip.
+      EnsureEmbRpcBridgeReactionContext(emb);
       while (!pump_stop.load(std::memory_order_acquire)) {
         // The embedding main loop (uv_default_loop) hosts Node's main Environment,
         // whose immediate-check callback (Environment::CheckImmediate, env.cc) is
@@ -6732,6 +6835,21 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
               v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
           v8::Context::Scope ecs(emb_ctx);
           emb_ctx->GetMicrotaskQueue()->PerformCheckpoint(emb);
+        }
+        // Dedicated bridge-queue drain (second-drive settled-slot wedge
+        // cure): one-shot settle reactions ride g_emb_rpc_bridge_mq (the
+        // pump + the drive-end main-thread drain are its only checkpoints).
+        // This is the drain that keeps the promise bridge alive while the
+        // main thread is blocked inside RunMicrotasks on the emb context
+        // queue -- V8's per-queue re-entrancy guard makes every other
+        // checkpoint of that queue a silent no-op, but the bridge queue's
+        // own guard is untouched (kExplicit, pump-exclusive).
+        if (!g_emb_rpc_bridge_ctx_p.IsEmpty()) {
+          v8::HandleScope bhs(emb);
+          v8::Local<v8::Context> bctx =
+              v8::Local<v8::Context>::New(emb, g_emb_rpc_bridge_ctx_p);
+          v8::Context::Scope bcs(bctx);
+          g_emb_rpc_bridge_mq->PerformCheckpoint(emb);
         }
         // Timed park: wake immediately on a new RPC (EmbRpcRoundTrip's
         // notify) or on pump_stop; otherwise re-tick after 1ms. Never blocks
@@ -7311,6 +7429,13 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     // on the embedding realm after this returns) know the workers still drain
     // the settled queue and data/sched are valid. Cleared before teardown
     // frees data, so a late settle takes the safe "drive gone" free path.
+    // Drive generation bump: bridges attached below carry this generation;
+    // the publish gate frees a slot whose generation no longer matches (a
+    // late settle reaction from an earlier drive must never wake a dead
+    // drive's gt/sched). Ordered before the active flip so a reaction
+    // drained in between sees the new generation with active==false (its
+    // slot frees at source either way).
+    g_emb_rpc_drive_gen.fetch_add(1, std::memory_order_acq_rel);
     g_async_drive_active.store(true, std::memory_order_release);
     DriveGreenAsyncBodiesParallel(green_isolate_ret, isolate, datas,
                                   g_worker_isolate_count > 0);
@@ -7362,6 +7487,28 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
       }
       g_emb_rpc_settled_len.store(
           g_emb_rpc_settled_queue.size(), std::memory_order_release);
+    }
+    // Drive-end bridge-queue drain (second-drive wedge cure, main-thread
+    // side): settle reactions that reached the bridge queue after the pump's
+    // last iteration (or that the host promise fired while the drive was
+    // winding down) are drained here. The drive is no longer active, so each
+    // one frees its stale slot at source (the publish gate's stale path).
+    // This is a nested RunMicrotasks on a DIFFERENT queue than the caller's
+    // -- safe by construction: the re-entrancy guard, the running flag and
+    // the ring buffer are all PER QUEUE, the pump and the workers are joined,
+    // and the main thread is the only executor. Without this drain, a
+    // reaction enqueued post-pump would sit on the queue until some later
+    // drive's pump ran it -- and by then the generation gate would free the
+    // slot anyway, but only after the slot outlived its drive (the drive-end
+    // settled-queue drain above already freed everything ENQUEUED; this
+    // drains everything still UNPUBLISHED).
+    if (!g_emb_rpc_bridge_ctx_p.IsEmpty()) {
+      v8::Isolate::Scope bd_scope(isolate);
+      v8::HandleScope bd_hs(isolate);
+      v8::Local<v8::Context> bctx =
+          v8::Local<v8::Context>::New(isolate, g_emb_rpc_bridge_ctx_p);
+      v8::Context::Scope bcs(bctx);
+      g_emb_rpc_bridge_mq->PerformCheckpoint(isolate);
     }
     // Batch 5a / B5c: free every remaining one-shot green-call inbox entry
     // (drive end: the worker-local handler tables are gone, so every queued
