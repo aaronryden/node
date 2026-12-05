@@ -192,49 +192,6 @@ using vi::Address;  // v8::internal::Address (untagged heap pointer)
 struct GreenIoWork;
 struct GreenCallData;
 
-// One pending bridged embedding-Promise settle. A green async body awaiting a
-// bridged emb Promise (e.g. `await fs.promises.readFile(...)`) does NOT suspend
-// on an emb Promise directly -- the bridge hands the body a fresh GREEN promise
-// GP and returns it immediately, so the body's await parks on GP. The body's
-// owning drive worker later resolves GP (into its own green queue) once the emb
-// Promise settles. The settle value lives in an emb-rooted Persistent
-// (args[0] of the reaction, which runs on emb where the promise lives); the
-// green resolve + marshal to green happen on the drive worker, matching the
-// gtRead model (GreenIoWork stores buf/err on a libuv pool thread and the
-// owning drive worker reads + resolves it after Reactivate).
-//
-// §8 ENDGAME NOTE -- VESTIGIAL: this react + the GreenCallData::pending_emb
-// vector were the LEGACY bridge's promise machinery (populated only by the now
-// deleted GreenBridgeMethodCallback / GreenEmbPromiseReaction). The RPC surface
-// uses its own EmbRpcPromiseSlot + g_emb_rpc_settled_queue path instead, so
-// pending_emb is never populated and the drive-worker drains / teardown releases
-// that walk it are inert no-ops. Kept (not removed) because they are woven into
-// the core drive worker + both teardowns; removing them is a separate cleanup
-// with no functional effect. See the pending_emb field comment below.
-struct GreenEmbReact {
-  // Owning body. MAY be freed (RunTasks teardown, on the async-drive stall path)
-  // before the bridged emb-Promise settles, so GreenEmbPromiseReaction must NOT
-  // touch this pointer once the drive is gone -- see that reaction.
-  GreenCallData* data;
-  // Shared async-drive scheduler. Valid only while g_async_drive_active: it is
-  // deleted in RunTasks (:3239) after the drive returns, so read it behind the
-  // same guard the reaction uses.
-  vi::GreenScheduler* sched;
-  Persistent<Context> green_ctx_p; // Body's green context (resolve GP here).
-  // Green resolver GP = gp_res_p->GetPromise(). Resolved only by the drive
-  // worker (normal path); never on the late (stall) path.
-  Persistent<Promise::Resolver> gp_res_p;
-  // emb-rooted: fulfilled value or rejection reason. Rooted on the emb isolate,
-  // so it is safe to Reset/free on the emb realm (the reaction's thread).
-  Persistent<Value> settle_val_p;
-  std::atomic<bool> emb_settled{false}; // release by reaction, acquire by drive worker.
-  bool is_error;                    // Set at creation: false=fulfilled, true=rejected.
-  // Free-owner guard. The drive worker (normal path) or the reaction (late
-  // stall path, where no worker will drain) frees this react exactly once; the
-  // exchange guards the single delete so neither frees twice.
-  std::atomic<bool> released{false};
-};
-
 // One pending conduit inbound read (a green body's `await conn.read()`). The
 // main loop feeds the plain-data payload (and EOF) onto the endpoint's native
 // in_pipe; DriveResumePass -- the same main-loop arm callback that resolves
@@ -292,19 +249,12 @@ struct GreenCallData {
   // needs no lock. Kept alive on data (freeing it also frees the reads) until
   // the async teardown loop below clears it.
   std::vector<std::unique_ptr<GreenIoWork>> pending_reads;
-  // Outstanding bridged emb-Promise settles (GreenEmbReact). §8 ENDGAME --
-  // VESTIGIAL: only the deleted legacy bridge (GreenBridgeMethodCallback) ever
-  // populated this; the RPC surface uses pending_bridges + EmbRpcPromiseSlot
-  // instead, so this vector is always empty and its drain/teardown walks are
-  // inert no-ops. Kept for the same reason as the GreenEmbReact struct note.
-  std::vector<std::unique_ptr<GreenEmbReact>> pending_emb;
   // Batch 4 P1: outstanding promise-bridge calls this body issued through the
   // RPC surface and has NOT yet been delivered (or explicitly dropped). The
   // trampoline increments it when it hands the body a green promise; the
   // one-shot drain step decrements it on delivery or stale-drop. The drive
   // loop reads it lock-free so a body parked on a bridged Promise blocks +
-  // parks (instead of starving) while its settle is in flight -- the same
-  // role pending_emb plays for the legacy bridge.
+  // parks (instead of starving) while its settle is in flight.
   std::atomic<int> pending_bridges{0};
   // Batch 4 P2 (persist topology only): bridge ids THIS body issued whose
   // worker-table entry has not delivered/dropped yet. The persistent pass
@@ -647,12 +597,12 @@ static void GreenCaptureEmbLoader(Isolate* emb, Local<Context> emb_ctx) {
   }
 }
 
-// True only while an async-drive round (DriveGreenAsyncBodiesParallel) owns the
-// bridged emb-Promise reactions: the drive workers drain + resolve + free each
-// GreenEmbReact, and data/sched are valid. Flipped false after the drive returns
-// (RunTasks) and before teardown frees data -- so a reaction whose emb-Promise
-// settles late (the stall path) can tell the drive is gone and must not touch the
-// now-dangling data/sched, nor double-free a react the teardown stopped owning.
+// True only while an async-drive round (DriveGreenAsyncBodiesParallel) owns
+// the bodies: their data/sched and the settled-slot queue are still owned by
+// the drive workers. Flipped false after the drive returns (RunTasks) and
+// before teardown frees data -- so a settle reaction whose emb-Promise settles
+// late (the stall path) can tell the drive is gone, free its stale slot
+// instead of queueing it, and never touch the now-dangling data/sched.
 static std::atomic<bool> g_async_drive_active{false};
 
 // B5d (R9): in-flight one-shot WAKE intents. A one-shot publisher that intends
@@ -1160,8 +1110,7 @@ static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
 // a persist settle has NO stale-free path at settle time: the slot always
 // queues, and drop-at-drain by id lookup is its stale discipline). A
 // NEVER-SETTLING emb promise (leaked by user code) leaks its slot for the
-// process lifetime -- ACCEPTED, the same class as the legacy pending_emb v1
-// leak (see the PersistentDriveSetPass stranded-watch comment).
+// process lifetime -- ACCEPTED.
 // ============================================================================
 struct EmbRpcPromiseSlot {
   uint64_t id;                 // bridge id (g_emb_rpc_next_bridge_id)
@@ -1258,8 +1207,8 @@ static void EmbRpcPublishSettledSlot(EmbRpcPromiseSlot* slot) {
     g_emb_rpc_settled_len.fetch_add(1, std::memory_order_release);
   }
   if (slot->is_persist) {
-    // Batch 4 P2 persist wake -- mirrors the LEGACY GreenEmbPromiseReaction
-    // persistent branch: NEVER touch the slot's body-derived fields (gt/sched
+    // Batch 4 P2 persist wake -- the settle reaction's persistent-branch
+    // discipline: NEVER touch the slot's body-derived fields (gt/sched
     // name the owning body, which the worker may free any tick after a settle
     // -- and after a set close the body data is gone entirely), take NO
     // mutator lock, and wake through the process-lifetime wake descriptor +
@@ -6087,50 +6036,6 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           progressed = true;
         }
 
-        // Resolve bridged emb-Promise settles: GreenEmbPromiseReaction (running
-        // on the embedding realm) set emb_settled and Reactivated this worker.
-        // Drain settled entries and resolve the body's awaited GP with the emb
-        // settle value (marshaled emb->green), mirroring the gtRead
-        // resolve-then-checkpoint pattern so the body's await continuation runs
-        // at the PerformCheckpoint below.
-        {
-          std::vector<std::unique_ptr<GreenEmbReact>> kept;
-          std::vector<GreenEmbReact*> done;
-          for (auto& re : d->pending_emb)
-            if (re->emb_settled.load(std::memory_order_acquire))
-              done.push_back(re.release());
-            else
-              kept.push_back(std::move(re));
-          d->pending_emb.swap(kept);
-          if (!done.empty()) {
-            Isolate* emb = d->caller_isolate;
-            GreenValueCopier copier;
-            copier.src = emb;
-            copier.dst = iso;
-            for (auto re : done) {
-              Local<Promise::Resolver> res =
-                  Local<Promise::Resolver>::New(iso, re->gp_res_p);
-              Local<Value> emb_val = Local<Value>::New(emb, re->settle_val_p);
-              auto p = CopyValueAcross(copier, emb_val);
-              {
-                Local<Context> rctx =
-                    Local<Context>::New(iso, d->context_p);
-                Context::Scope cs(rctx);
-                Local<Value> gval = Local<Value>::New(iso, *p);
-                if (re->is_error)
-                  res->Reject(rctx, gval);
-                else
-                  res->Resolve(rctx, gval);
-              }
-              progressed = true;
-              // Owns this react on the normal path: the reaction handed it off
-              // (drive was active) and will not fire again. released guards a
-              // race with the stall-path late reaction free.
-              if (!re->released.exchange(true)) delete re;
-            }
-          }
-        }
-
         // Batch 4 P1: drain the settled promise-bridge queue. The settle
         // reaction (emb-owner thread) serialized the value to wire bytes,
         // queued the slot, and Reactivated this body's gt. Pop into a local
@@ -6435,7 +6340,7 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           // Reactivates its gt), so it joins the blockable set. Batch 5a: a
           // body with outstanding handler registrations can also be
           // reactivated (the green-calls wake Reactivates the owner gt).
-          if (d->pending_reads.empty() && d->pending_emb.empty() &&
+          if (d->pending_reads.empty() &&
               d->pending_bridges.load(std::memory_order_acquire) == 0 &&
               d->pending_green_calls.load(std::memory_order_acquire) == 0) {
             any_starved = true;
@@ -6458,11 +6363,6 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
             if (d->async_settled) continue;
             for (auto& rd : d->pending_reads)
               if (rd->finished.load(std::memory_order_acquire)) return true;
-            // A bridged emb-Promise may have settled (its reaction set
-            // emb_settled + Reactivated); include it so this worker
-            // self-wakes even if the Reactivate notify was drained elsewhere.
-            for (auto& re : d->pending_emb)
-              if (re->emb_settled.load(std::memory_order_acquire)) return true;
             // Batch 4 P1: a settled promise-bridge slot may be queued for one
             // of THIS worker's bodies. The global settled-queue length is the
             // lock-free proxy (the predicate runs under react_mutex_ and must
@@ -6541,9 +6441,9 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
     // queue are freed by the RunTasks-level drain after g_async_drive_active
     // flips false: bridge ids are DEAD after this table teardown, so a late
     // settle that finds no id is dropped there. A never-settling emb promise
-    // leaks its slot for the process lifetime -- ACCEPTED, the same class as
-    // the legacy pending_emb v1 leak. Runs inside the worker's isolate/handle
-    // scopes (still live here), on the thread that owns the Persistents.
+    // leaks its slot for the process lifetime -- ACCEPTED. Runs inside the
+    // worker's isolate/handle scopes (still live here), on the thread that
+    // owns the Persistents.
     {
       auto& table = EmbRpcBridgeTable();
       for (auto& kv : table) {
@@ -6674,9 +6574,9 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           // it (the remaining ticks stay queued for the next iteration).
           EmbRpcInvokeTickCallbackSafely(emb, nt_ctx, "pump");
         }
-        // Drain emb microtasks queued by the loop tick above so a bridged emb
-        // Promise reaction (GreenEmbPromiseReaction) fires immediately (it
-        // Reactivates the owning drive worker). The emb isolate scope above already
+        // Drain emb microtasks queued by the loop tick above so the RPC settle
+        // reaction fires immediately (it publishes the settled slot and
+        // Reactivates a wake target). The emb isolate scope above already
         // makes CurrentIsolate valid, so the per-thread-thread-local PerformCheckpoint
         // below works on the pump thread (Node's embedding-thread ThreadLocalEnvironment
         // is not required). Guarded: no emb work to do unless a loader was captured.
@@ -7261,10 +7161,10 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     // void-free via the retire fence / stale gates / dead-id drops, never a
     // misroute). Leaf mutexes one at a time, never nested.
     EmbRpcClearHardeningRegistries();
-    // Flag the drive active so bridged emb-Promise reactions (which may settle
-    // late, on the embedding realm after this returns) know the workers still
-    // own + free their GreenEmbReact and data/sched are valid. Cleared before
-    // teardown frees data, so a late reaction takes the safe "drive gone" path.
+    // Flag the drive active so RPC settle reactions (which may settle late,
+    // on the embedding realm after this returns) know the workers still drain
+    // the settled queue and data/sched are valid. Cleared before teardown
+    // frees data, so a late settle takes the safe "drive gone" free path.
     g_async_drive_active.store(true, std::memory_order_release);
     DriveGreenAsyncBodiesParallel(green_isolate_ret, isolate, datas,
                                   g_worker_isolate_count > 0);
@@ -7301,8 +7201,8 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     // stale-free path -- drop-at-drain by id lookup is its stale discipline).
     // Deleting a persist slot here would lose a conduit body's settle and hang
     // its await (the set could then never close). Never-settling emb promises
-    // leak their slots for the process lifetime -- ACCEPTED (legacy pending_emb
-    // v1 leak class). The leaf lock is held only across plain deletes.
+    // leak their slots for the process lifetime -- ACCEPTED. The leaf lock is
+    // held only across plain deletes.
     {
       std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
       auto it = g_emb_rpc_settled_queue.begin();
@@ -7351,14 +7251,11 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
 
   // The drive owns all Reactivate targets. It normally returns true only once
   // every body has settled (no outstanding reads, no libuv pool thread will
-  // Reactivate again) -- BUT it can return false on the stall path, where a body
-  // parked on I/O that never completes in bound: that body's bridged emb-Promise
-  // (emb_p) is still pending and its GreenEmbReact is still in data->pending_emb.
-  // Those stranded reactions are deliberately kept alive (ownership transferred to
-  // GreenEmbPromiseReaction in the async teardown below) so a late emb-Promise
-  // settle can never read a freed react -- see that loop and the reaction. Tear
-  // the shared scheduler down so any later Reactivate hits stopping_ rather than a
-  // freed object, matching Shutdown's guard elsewhere.
+  // Reactivate again) -- BUT it can return false on the stall path, where a
+  // body parked on I/O that never completes in bound may still have an
+  // in-flight bridged settle. Tear the shared scheduler down so any later
+  // Reactivate hits stopping_ rather than a freed object, matching Shutdown's
+  // guard elsewhere.
   if (any_body && g_async_drive_scheduler != nullptr) {
     g_async_drive_scheduler->Shutdown();
     delete g_async_drive_scheduler;
@@ -7478,11 +7375,6 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
     data->caller_ctx_p.Reset();
     data->args_p.clear();
     data->fn_p.Reset();
-    // §8 endgame -- VESTIGIAL no-op: pending_emb was only ever populated by the
-    // deleted legacy bridge (GreenBridgeMethodCallback), so it is always empty
-    // and this release loop frees nothing. Kept for symmetry with the (also
-    // inert) drain sites in the drive worker; see the GreenEmbReact struct note.
-    for (std::unique_ptr<GreenEmbReact>& re : data->pending_emb) re.release();
     // No RUNNABLE green thread was ever created for this descriptor (the sync
     // pool is gone), so it needs no GreenThreadCow::Teardown -- just free the
     // bare GreenThread* created in SetupAndRunGreenAsyncBody (its destructor is
@@ -8229,17 +8121,6 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
           }
           d->green_call_handler_ids.clear();
         }
-        // Bridged emb-Promise reactions (pending_emb): v1 LEAKS them by design
-        // (the same re.release() convention PersistFreeBody used). Draining one
-        // would require the worker to enter the emb isolate (CopyValueAcross
-        // src=emb) while the main loop runs concurrently -- forbidden by the
-        // ownership matrix -- and no Batch 2 surface produces a reaction (a
-        // conduit body cannot bridge an emb Promise yet). A late reaction's
-        // persistent branch wakes the worker (a harmless spurious pass) and
-        // never touches r->data, so the leak is UAF-free. Batch 3 moves
-        // emb-side marshalling behind the RPC pump, which owns the drain point.
-        for (std::unique_ptr<GreenEmbReact>& re : d->pending_emb) re.release();
-        d->pending_emb.clear();
       }
     }
     if (settled) {
