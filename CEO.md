@@ -73,10 +73,10 @@ The foundation is built. Commit chain (newest first), all verified by the coordi
 
 ## 5. Open Work — the campaign queue (drive in order unless evidence says otherwise)
 
-1. **Settle-boundary fidelity (highest priority — it is the visible product defect).** Two confirmed bugs, root-caused:
-   - Green-side thrown `Error`s marshal as `{}` at the one-shot settle boundary (Error props are non-enumerable; the structural copy drops them). Plain objects cross faithfully. The persist path already has faithful recon (`settle_err_recon/_name/_msg` → `ReconstructError`); the one-shot path needs the same honesty.
-   - `BigInt` return values reject with `TypeError: "Do not know how to serialize a BigInt"` (JSON-serialization refusal on a plain resolve path) even though `GreenCapture` supports BigInt. Either support BigInt crossing or reject honestly naming the value.
-   - Probes: `/tmp/settle_probe.js`, `/tmp/freevar_probe.js`. Regression target: `test/parallel/test-green-threads-concurrency.js` (currently rc=1) must go green.
+1. **Settle-boundary fidelity (highest priority — it is the visible product defect).** IN PROGRESS (delegated, mission cycle 1):
+   - CONFIRMED bug: Green-side thrown `Error`s marshal as `{}` at the one-shot settle boundary (Error props are non-enumerable; the structural copy drops them). Plain objects cross faithfully. The persist path already has faithful recon (`settle_err_recon/_name/_msg` → `ReconstructError`); the one-shot path needs the same honesty.
+   - RETRACTED: the `BigInt` "Do not know how to serialize a BigInt" rejection was a PROBE ARTIFACT — `/tmp/settle_probe.js`'s own success-path `JSON.stringify(v)` threw on BigInt and its try/catch mislabeled the probe's error as a spawn rejection. BigInt values cross fine, in order and after rejections, with no contamination (`/tmp/e5_after_plain.js`). Product-bar item 5's BigInt clause is already satisfied.
+   - Probes: `/tmp/settle_probe.js` (contains the JSON.stringify artifact), `/tmp/freevar_probe.js`, `/tmp/e5_after_plain.js`. Regression target: `test/parallel/test-green-threads-concurrency.js` (currently rc=1, `UnhandledPromiseRejection reason '#<Object>'` — hypothesis: the Error→{} bug; must go green).
 2. **Free-variable lift visibility.** `LiftCapturedValues` lifts one level only; a re-parsed body's own module-scope free vars resolve against green globals → `ReferenceError` → `{}`. Fix the lift or fail honestly and loudly with a named missing global.
 3. **`h_conduit_spawn` H2/H3 flake** (~2/14, pre-existing wake-timing class — gate bodies never touch routing). Root-cause the strand or the wake; the gate must be deterministic.
 4. **Second-drive settled-slot wedge.** A second one-shot drive in one process wedges on the settled-slot promise bridge (confirmed via `/tmp/r9_min.js`). Fix or honestly document the single-drive contract if fixing is unsound.
