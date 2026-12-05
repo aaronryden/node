@@ -1,6 +1,6 @@
 # Green Object-Bridge Design (Batch 5) — live emb-object semantics over the RPC spine
 
-Status: SHIPPED (B5a–B5d + Batch-6 flip landed). Prerequisite was the Batch-6 default
+Status: SHIPPED (B5a–B5d + Batch-6 flip landed; post-flip chores SHIPPED — spawn-arg shape guard, spawnAll value unwrap, leaked-statics teardown rc=139 fix). Prerequisite was the Batch-6 default
 routing flip (user decision 81e438155ba: NO opt-in marker, one unified path,
 full access). Worktree /Users/aryden/dev/node-v26, branch feature/green-threads,
 HEAD 81e438155ba. All anchors below verified against this HEAD by the P0
@@ -669,3 +669,12 @@ postMessage semantics preserved). A NEW RPC-side pair adds two markers:
       low-rate H2/H3 flake documented as residual).
 - [ ] §8 endgame: sync-pool service → legacy bridge deletion (single
       require path complete).
+
+
+## Chores (post-flip) — SHIPPED
+
+- **isConduitOptions trap**: `!Array.isArray(o)` guard (lib/green_threads.js) — trailing arrays stay POSITIONAL (one-shot spawn); object tails are conduit handles. New gate `gt_spawn_arg_shape.js` + acceptance line → 18 harnesses. Call-site survey: no existing trailing-array spawn calls anywhere → zero behavior change for existing sites.
+- **spawnAll hollowing**: root cause JS-side, not native — `greenBody` auto-parks every body as async, so each native row is a caller Promise the wrapper never unwrapped (await yielded `[Promise]` → hollow `[{}]`). Fix: `spawnAll(...).then((rows) => Promise.all(rows))`; JSDoc updated. `test-green-threads-spawnall-n2.js` now green (was RED at HEAD); a rejected row rejects the outer; a never-settling body leaves the outer pending (documented).
+- **Teardown rc=139**: root cause deeper than the wrapper cache — FIVE process-lifetime statics holding V8 handles ran `Global::~Global` under `__cxa_finalize` after `V8::Dispose` on main-returns paths (.ips frame: NodeSpace::Release ← exit). All five converted to the leaked-pointer idiom (storage pointer + reference; every use site unchanged; matches EmbRpcObjectRegistry idiom + H15/H16 doctrine): EmbRpcHandlerWrapperCache map, g_emb_rpc_invoke/require/construct_fn envelope helpers, g_green_emb_loader_p/ctx_p, g_worker_ctx_by_iso. Repro rc=139 3/3 pre-fix → rc=0 5/5 post-fix (wrapper-only intermediate build still 139 3/3 — the helpers were co-culprits).
+- **Verified (coordinator-independent)**: acceptance ALL_GREEN 18/18 rc=0; 14 standalone gates + p0 RESOLVED env-free; proxy 5/5; h_conduit_spawn green (flake did not reproduce); spawnall-n2 rc=0; concurrency test red = documented pre-existing BigInt/object-rejection residual (bisected; untouched path); no zombies.
+- **Remaining (pre-existing, documented)**: green bodies returning BigInt reject with `{}` (one-shot g.spawn path; keeps test-green-threads-concurrency.js red before AND after chores) — future cycle. Second-drive settled-slot wedge; h_conduit_spawn H2/H3 low-rate flake (~2/14). §8 endgame fork awaiting the user decision.

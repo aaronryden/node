@@ -132,6 +132,12 @@ run_one "live-objects:factories+callbacks+backpressure" "$SUITE_DIR/gt_green_liv
 # opt-in env exists) -- suite grows to 17 harnesses.
 run_one "hardening:r9-r10-unsub-close-hook" "$SUITE_DIR/gt_green_hardening.js" "GT_GREEN_HARDENING_OK"
 
+# Spawn-arg shape: the isConduitOptions Array.isArray trap guard (a trailing
+# ARRAY stays POSITIONAL one-shot; a trailing plain object is the conduit
+# handle {promise, channel, port}) + the spawnAll value contract (sync bodies
+# resolve to VALUES, not Promise rows). Suite grows to 18 harnesses.
+run_one "spawn-arg-shape:array-vs-conduit+spawnall-values" "$SUITE_DIR/gt_spawn_arg_shape.js" "GT_SPAWN_ARG_SHAPE_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

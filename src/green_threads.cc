@@ -547,7 +547,15 @@ static Persistent<Context> g_green_ctx;
 // When the flag is off everything stays empty and g_worker_isolate_count == 0, so the
 // baseline uses green_isolate_ret throughout and behaviour is byte-identical.
 static std::vector<Isolate*> g_worker_isolates;
-static std::unordered_map<Isolate*, std::unique_ptr<Persistent<Context>>> g_worker_ctx_by_iso;
+// LEAKED-POINTER idiom (see g_green_emb_loader_p_storage below): the map and
+// its rooted worker contexts are process-lifetime; a static-local map's
+// __cxa_finalize destructor would destroy unique_ptr<Persistent<Context>>
+// entries AFTER worker-isolate disposal on main-returns paths -- the same
+// rc=139 teardown class as the emb RPC helper Globals.
+static auto* g_worker_ctx_by_iso_storage =
+    new std::unordered_map<Isolate*, std::unique_ptr<Persistent<Context>>>();
+static std::unordered_map<Isolate*, std::unique_ptr<Persistent<Context>>>&
+    g_worker_ctx_by_iso = *g_worker_ctx_by_iso_storage;
 static int g_worker_isolate_count = 0;
 
 // A persistent copy of the last-built per-worker isolate SET (Isolate* pointers,
@@ -569,12 +577,22 @@ static int g_worker_isolate_cache_count = 0;
 // lazily on first GreenBridgeRequire from the embedding realm; the bridge reads
 // it on every call.
 static Isolate* g_green_emb_loader_isolate = nullptr;
-static Persistent<Value> g_green_emb_loader_p;
+// LEAKED-POINTER idiom (same discipline as EmbRpcHandlerWrapperCache): these
+// Persistents root emb handles for the process lifetime and are NEVER Reset.
+// A static-local Persistent's __cxa_finalize destructor would run at process
+// exit -- AFTER V8::Dispose() on main-returns paths -- and NodeSpace::Release
+// would touch the dead isolate (rc=139 SIGSEGV; crash frame:
+// v8::Global<v8::Function>::~Global under __cxa_finalize -- the emb RPC
+// helper Globals below are the same class). The storage pointers leak; the
+// references keep every use site unchanged.
+static auto* g_green_emb_loader_p_storage = new Persistent<Value>();
+static Persistent<Value>& g_green_emb_loader_p = *g_green_emb_loader_p_storage;
 // The embedding isolate + realm context captured alongside the loader, so the
 // green bridge can root emb-handles (the emb require-call receiver, the emb
 // promise Then-reactions) and reconstruct the emb context from a persistent.
 static Isolate* g_green_embedding_isolate = nullptr;
-static Persistent<Context> g_green_emb_ctx_p;
+static auto* g_green_emb_ctx_p_storage = new Persistent<Context>();
+static Persistent<Context>& g_green_emb_ctx_p = *g_green_emb_ctx_p_storage;
 
 // Capture (once) a working embedding loader and root it on the embedding
 // isolate. require/module are module-scoped (not global) in file-entry, so we
@@ -1326,14 +1344,26 @@ EmbRpcModuleCache() {
 // return a cloneable envelope {ok:true, v} / {ok:false, e:String(message)}, so
 // the pump never needs C++ exception capture for invoke/require/construct at
 // all.
-static v8::Global<v8::Function> g_emb_rpc_invoke_fn;
-static v8::Global<v8::Function> g_emb_rpc_require_fn;
-// Batch 5a: construct helper -- Reflect.construct(fn, args, fn) in the same
-// envelope shape as the invoke helper. Non-class targets throw naturally
-// (TypeError "not a constructor") -> the honest error envelope; a class
-// returns the fresh instance, which the service side ALWAYS registers as a
-// live instance (§2.3 -- construct results are never value-snapshotted).
-static v8::Global<v8::Function> g_emb_rpc_construct_fn;
+// LEAKED-POINTER idiom (same as g_green_emb_loader_p_storage above): these
+// helper Globals are process-lifetime and NEVER Reset; a static-local
+// Global's __cxa_finalize destructor would run AFTER V8::Dispose() on
+// main-returns paths -> NodeSpace::Release on the dead isolate (rc=139).
+// The storage pointers leak; the references keep every use site unchanged.
+// Batch 5a: the construct helper is Reflect.construct(fn, args, fn) in the
+// same envelope shape as the invoke helper. Non-class targets throw
+// naturally (TypeError "not a constructor") -> the honest error envelope;
+// a class returns the fresh instance, which the service side ALWAYS
+// registers as a live instance (§2.3 -- construct results are never
+// value-snapshotted).
+static auto* g_emb_rpc_invoke_fn_storage = new v8::Global<v8::Function>();
+static auto* g_emb_rpc_require_fn_storage = new v8::Global<v8::Function>();
+static auto* g_emb_rpc_construct_fn_storage = new v8::Global<v8::Function>();
+static v8::Global<v8::Function>& g_emb_rpc_invoke_fn =
+    *g_emb_rpc_invoke_fn_storage;
+static v8::Global<v8::Function>& g_emb_rpc_require_fn =
+    *g_emb_rpc_require_fn_storage;
+static v8::Global<v8::Function>& g_emb_rpc_construct_fn =
+    *g_emb_rpc_construct_fn_storage;
 
 static const char* kEmbRpcInvokeSrc =
     "(function (fn, recv, args) {"
@@ -1919,10 +1949,19 @@ struct GreenEmbRpcHandlerBinding {
 // are never freed (H15/H16: the wrapper can outlive the handler; a late fire
 // is a dead-id drop).
 static std::mutex g_emb_rpc_wrapper_mtx;
+// LEAKED-POINTER idiom (same as EmbRpcObjectRegistry / EmbRpcDeadHandlerIds):
+// the map is heap-allocated and NEVER destroyed. A static-local map's
+// __cxa_finalize destructor would run at process exit -- AFTER main-isolate
+// disposal on main-returns paths -- and the v8::Global<Function> entry
+// destructors would touch the dead isolate (rc=139 SIGSEGV, reproduced with
+// an M2-shaped handler-registering body that returns from main). Entries are
+// process-lifetime by design (H15/H16); leaking the container matches that
+// discipline and the OS reclaims it at exit.
 static std::unordered_map<uint64_t, v8::Global<v8::Function>>&
 EmbRpcHandlerWrapperCache() {
-  static std::unordered_map<uint64_t, v8::Global<v8::Function>> cache;
-  return cache;
+  static auto* cache =
+      new std::unordered_map<uint64_t, v8::Global<v8::Function>>();
+  return *cache;
 }
 
 // Auto close/error notify payload: the instance + the registration-context

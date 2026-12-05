@@ -17,10 +17,10 @@
 // plain-compute and route green by default.
 //
 // Gate-development discoveries documented here so future edits don't re-trip:
-//  1. isConduitOptions (lib/green_threads.js:117-119) has NO Array.isArray
-//     guard: a trailing ARRAY argument (args.length >= 2) silently switches
-//     g.spawn to conduit mode. Every multi-arg one-shot call here ends with a
-//     string tail for that reason.
+//  1. isConduitOptions once had NO Array.isArray guard: a trailing ARRAY
+//     argument (args.length >= 2) silently switched g.spawn to conduit mode.
+//     The guard now exists -- a trailing array stays positional (proven by
+//     gt_spawn_arg_shape.js); the string tails here predate it and stay.
 //  2. PRE-EXISTING (reproduced on committed HEAD, unrelated to this gate): a
 //     conduit spawn followed by a one-shot spawn in the SAME process hangs the
 //     one-shot (the conduit's persistent drive set wedges the next async
