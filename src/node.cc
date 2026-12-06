@@ -1576,13 +1576,14 @@ static ExitCode StartInternal(int argc, char** argv) {
   return main_instance.Run();
 }
 
-// One-time green-thread configuration banner, printed to stderr at node boot.
-// It reports whether the GT parallel flags are actually compiled into this
+// Green-thread configuration banner, printed to stderr ONLY when GT_CONFIG=1
+// is set in the environment (opt-in; the Start() call site gates it). It
+// reports whether the GT parallel flags are actually compiled into this
 // binary (the V8_ENABLE_GREEN_* compile-time macros) and which runtime switches
 // are set (GT_SHARED_HEAP / GT_M2_PARALLEL / GT_NUM_WORKERS / GT_M2_FORCE_GC).
-// Every .JS test we launch runs through this binary, so a single grep of its
-// stderr confirms the build and flags are correct and catches an "flag off in
-// the build" regression without digging through ninja logs.
+// A single GT_CONFIG=1 run confirms the build and flags are correct and catches
+// an "flag off in the build" regression without digging through ninja logs --
+// without the banner polluting every node invocation's stderr.
 #if V8_ENABLE_GREEN_THREADS || V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
 static void PrintGreenThreadConfig() {
   int compiled_gt =
@@ -1614,7 +1615,10 @@ static void PrintGreenThreadConfig() {
 
 int Start(int argc, char** argv) {
 #if V8_ENABLE_GREEN_THREADS || V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
-  PrintGreenThreadConfig();
+  // Opt-in diagnostic: a GT_CONFIG=1 run confirms the compiled-in
+  // V8_ENABLE_GREEN_* macros and the runtime GT_* switches; the banner used
+  // to print unconditionally and polluted every node invocation's stderr.
+  if (::getenv("GT_CONFIG") != nullptr) PrintGreenThreadConfig();
 #endif
 #ifndef DISABLE_SINGLE_EXECUTABLE_APPLICATION
   std::tie(argc, argv) = sea::FixupArgsForSEA(argc, argv);

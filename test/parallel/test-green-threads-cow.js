@@ -47,13 +47,14 @@
 // internal backing-store values (FIXED_ARRAY, PROPERTY_ARRAY,
 // FIXED_DOUBLE_ARRAY) on the store path, mirroring the HeapNumber guard.
 //
-// Isolation note: green threads run under "Model A" recursive scheduling on the
-// embedding thread inside this same isolate/context. That races with both
-// node:test's subtest bookkeeping (subtests silently collapse) and common's
-// process/async-hook exit handlers (the process is SIGKILLed). To keep each
-// scenario deterministic, the green-thread scenarios run in a *child* node
-// process that owns the scheduler, and this test asserts on the child's exit
-// code -- the same pattern Node uses for other embedding/threading tests.
+// Isolation note: green-thread body drives race with node:test's subtest
+// bookkeeping (subtests silently collapse) and common's process/async-hook
+// exit handlers (the process is SIGKILLed) -- observed under the recursive
+// Model A scheduler this test predates. The child-process pattern is kept so
+// every scenario runs deterministically under the current async drive too:
+// the green-thread scenarios run in a *child* node process that owns the
+// scheduler, and this test asserts on the child's exit code -- the same
+// pattern Node uses for other embedding/threading tests.
 
 const common = require('../common');
 const assert = require('node:assert/strict');
@@ -69,8 +70,10 @@ const assert = require('node:assert/strict');
 
 (async () => {
 
-// The CoW write barrier is active while a green thread runs. A boxed double
-// (HeapNumber) stored into a double-representation field must survive intact.
+// Scenarios 1-4 and 6 regression-test the HeapNumber write-through guard and
+// the internal-backing-store skip: a boxed double (HeapNumber) stored into a
+// double-representation field inside a green body must survive intact.
+// Scenario 5 covers the current isolation contract: argument relocation.
 
 // 1. First-write boxed-double store into a fresh fast-object field -- the
 //    TransitionAndWriteDataProperty -> WriteToField path that used to crash.
@@ -98,15 +101,15 @@ const assert = require('node:assert/strict');
 }
 
 // 3. Arrays and nested objects holding boxed doubles, plus heap-object
-//    reference stores (the normal CoW-clone path).
+//    reference stores (value integrity across the green boundary).
 {
   const r = await g.spawn(() => {
     const arr = [];
     for (const v of [1e15, 3.14159e6, -2.5e10]) arr.push(v);
     const inner = { value: 2.718e9 };
     const outer = {};
-    outer.arr = arr; // reference store -> CoW clone
-    outer.nested = inner; // reference store -> CoW clone
+    outer.arr = arr; // reference store (arr is already a relocated copy)
+    outer.nested = inner; // reference store (inner likewise)
     const sum = arr.reduce((s, x) => s + x, 0);
     return { sum, innerValue: inner.value, head: outer.arr[0] };
   });
@@ -128,27 +131,45 @@ const assert = require('node:assert/strict');
     assert.equal(r['k' + i], vals[i], 'scenario 4: field k' + i + ' intact');
 }
 
-// 5. Canonical copy-on-write isolation: after a write through a heap-object
-//    reference store, the thread's private copy (cowCloneOf) must have a
-//    different address than the shared main-heap view (addrOf).
+// 5. Heap isolation under the async drive. Bodies receive a RELOCATED COPY of
+//    each argument on the green isolate, so a write inside a body lands on the
+//    copy and never touches the main-heap view. The CoW barrier's observer
+//    (cowCloneOf) is a DOCUMENTED NO-OP during the async drive: the per-thread
+//    CurrentGreenThread() slot is intentionally left null for async bodies
+//    (src/green_threads.cc: "The per-thread CurrentGreenThread() slot left
+//    null here (no gt for async), which is what makes the CoW barrier a
+//    no-op"), because per-worker slot arming is the x25 execution-state
+//    clobber class the parallel-async SIGSEGV fixes removed. Isolation
+//    therefore comes from argument relocation, not barrier cloning.
 {
-  const r = await g.spawn(() => {
-    const target = { kind: 'shared' };
-    const m = {};
-    m.link = target; // heap-object reference store -> clones target
-    const shared = Number(g.addrOf(target));
-    const copy = g.cowCloneOf(target);
-    const copyNum = copy == null ? Number.NaN : Number(copy);
-    return { shared, copy: copyNum };
-  });
-  // This assertion is in the PARENT, not the body: green-thread bodies are
-  // relocated onto the green isolate (RelocateFunction) and cannot close over
-  // module-level bindings -- a body only receives its copied arguments. An
-  // in-body assert.notEqual therefore resolves to a non-function (the original
-  // crash here). The body returns the two addresses and the parent asserts them.
-  assert.ok(Number.isInteger(r.shared), 'scenario 5: shared address is an integer');
-  assert.ok(Number.isInteger(r.copy), 'scenario 5: copy address is an integer');
-  assert.notEqual(r.shared, r.copy, 'scenario 5: cowCloneOf must differ from addrOf');
+  const target = { kind: 'shared', value: 1 };
+  const mainAddr = Number(g.addrOf(target));
+  const r = await g.spawn((t) => {
+    const bodyAddr = Number(g.addrOf(t));
+    const clone = g.cowCloneOf(t);
+    t.kind = 'mutated';
+    t.value = 2;
+    return {
+      bodyAddr,
+      clone: clone === undefined ? null : Number(clone),
+      kind: t.kind,
+      value: t.value,
+    };
+  }, target);
+  // The assertions stay in the PARENT: green-thread bodies are relocated onto
+  // the green isolate and cannot close over module-level bindings -- a body
+  // only receives its copied arguments. The body returns its observations and
+  // the parent asserts them.
+  assert.ok(Number.isInteger(mainAddr), 'scenario 5: main address is an integer');
+  assert.ok(Number.isInteger(r.bodyAddr), 'scenario 5: body address is an integer');
+  assert.notEqual(mainAddr, r.bodyAddr,
+    'scenario 5: body sees a relocated copy, not the main-heap object');
+  assert.equal(r.clone, null,
+    'scenario 5: cowCloneOf is undefined -- CoW barrier is a no-op under the async drive');
+  assert.equal(target.kind, 'shared', 'scenario 5: main-heap view untouched by body write');
+  assert.equal(target.value, 1, 'scenario 5: main-heap value untouched by body write');
+  assert.equal(r.kind, 'mutated', 'scenario 5: body mutated its own relocated copy');
+  assert.equal(r.value, 2, 'scenario 5: relocated-copy write preserved');
 }
 
 // 6. Dictionary-mode object restore. This is the regression for the copy-on-write
@@ -193,11 +214,11 @@ console.error('green_threads COW regression: all scenarios passed');
 })();
 `;
 
-// cow.js's intended mode is the CoW shared-heap view (scenario 5 asserts
-// addrOf vs cowCloneOf diverge). Pin GT_SHARED_HEAP=1 to assert that intent
-// under the new default-on flags; GT_ASYNC_WORKER_ISOLATES=0 keeps the single
-// green-isolate Model A this test exercises. The parent process env is passed
-// through so other GT_* vars are unaffected.
+// cow.js pins GT_SHARED_HEAP=1 (the default-on shared green-isolate mode) so
+// the relocation-isolation assertions run against a single dedicated green
+// isolate; GT_ASYNC_WORKER_ISOLATES=0 disables the Stage-1 per-worker isolate
+// split for the same single-isolate determinism. The parent process env is
+// passed through so other GT_* vars are unaffected.
 const res = spawnSync(process.execPath, ['-e', CHILD_SCENARIOS], {
   encoding: 'utf8',
   env: { ...process.env, GT_SHARED_HEAP: '1', GT_ASYNC_WORKER_ISOLATES: '0' },
