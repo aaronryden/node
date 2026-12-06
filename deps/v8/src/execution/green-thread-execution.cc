@@ -28,19 +28,12 @@ namespace internal {
 // @sideEffects Modifies the green thread's iteration_count and state.
 void RunGreenThread(GreenThread* gt) {
   if (!gt || gt->pc_raw() == kNullAddress) {
-#ifdef V8_ENABLE_GREEN_THREADS
-    if (::getenv("GT_CRASH_DEBUG"))
-      ::fprintf(stderr, "[GTDBG-NULLPC] gt=%p pc_raw=%p\n", (void*)gt,
-                (void*)gt->pc_raw());
-#endif
     gt->set_state(GreenThreadState::kComplete);
     return;
   }
 
   Isolate* isolate = gt->isolate();
   SetCurrentGreenThread(gt);
-  if (::getenv("GT_COW_DEBUG"))
-    ::fprintf(stderr, "[GTDBG-ENTRY] RunGreenThread set CurrentGreenThread=%p os=%ld\n", (void*)gt, (long)pthread_self());
   gt->increment_iteration_count();
 
   // Entry function runs to completion (or yields, which calls

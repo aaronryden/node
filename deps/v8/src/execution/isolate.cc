@@ -4364,23 +4364,7 @@ HandleScopeImplementer* Isolate::WorkerHandleScopeImpl() {
       if (pd->handle_scope_impl_ != nullptr) {
         return pd->handle_scope_impl_;
       }
-#ifdef V8_ENABLE_GREEN_THREADS
-      if (::getenv("GT_DEBUG_ENTCTX")) {
-        ::fprintf(stderr,
-                  "[WSI] iso=%p opt_in=1 pd=%p handle_scope_impl_=NULL\n",
-                  (void*)this, (void*)pd);
-        ::fflush(stderr);
-      }
-#endif
     }
-#ifdef V8_ENABLE_GREEN_THREADS
-    if (::getenv("GT_DEBUG_ENTCTX")) {
-      ::fprintf(stderr,
-                "[WSI] iso=%p opt_in=%d\n",
-                (void*)this, (int)opt_in);
-      ::fflush(stderr);
-    }
-#endif
   }
 #endif
   return nullptr;
@@ -6403,11 +6387,6 @@ void Isolate::Enter() {
           ? current_data->entry_stack_
           : entry_stack_.load();
 
-  if (::getenv("GT_ENTER_DEBUG") && green_thread_mode_) {
-    ::fprintf(stderr, "[GTENTER] ENTER iso=%p tid=%d curdata=%p curiso=%p\n", (void*)this, (int)ThreadId::Current().ToInteger(), (void*)current_data, (void*)current_isolate);
-    ::fflush(stderr);
-  }
-
   if (current_data != nullptr) {
     current_isolate = current_data->isolate_;
     DCHECK_NOT_NULL(current_isolate);
@@ -6450,10 +6429,6 @@ void Isolate::Exit() {
       green_thread_mode_ ? CurrentPerIsolateThreadData()->entry_stack_
                          : entry_stack_.load();
 
-  if (::getenv("GT_ENTER_DEBUG") && green_thread_mode_) {
-    ::fprintf(stderr, "[GTENTER] EXIT iso=%p tid=%d curdata=%p item=%p count=%d prev_iso=%p prevdata=%p\n", (void*)this, (int)ThreadId::Current().ToInteger(), (void*)CurrentPerIsolateThreadData(), (void*)current_entry_stack, current_entry_stack ? current_entry_stack->entry_count : -1, (void*)current_entry_stack->previous_isolate, (void*)current_entry_stack->previous_thread_data);
-    ::fflush(stderr);
-  }
   DCHECK_NOT_NULL(current_entry_stack);
   DCHECK(current_entry_stack->previous_thread_data == nullptr ||
          current_entry_stack->previous_thread_data->thread_id() ==

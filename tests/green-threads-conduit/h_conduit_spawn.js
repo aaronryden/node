@@ -96,7 +96,15 @@ async function H1() {
   check('channel returned with numeric id', !!channel && typeof channel.id === 'number');
   check('channel.query reports the same endpoint', channel.query().id === channel.id);
   let delivered = 0, guard = 0;
-  while (delivered < 8 && guard++ < 5000) { if (sink.__drain()) {} delivered = sink.state.written; }
+  // Yield inside the guard: under extreme load the relay can lag the body, so a
+  // pure busy-spin can exhaust the bound with delivered < 8 even though the
+  // conduit path is healthy (observed under 8-par+4-hog). Same bound, same
+  // assertions — the spawn-arg boundary proof is unchanged.
+  while (delivered < 8 && guard++ < 5000) {
+    if (sink.__drain()) {}
+    delivered = sink.state.written;
+    if (delivered < 8) await tick();
+  }
   const body = await promise;
   check('H1 promise resolves', !!body);
   check('H1 all chunks written by body', body && body.written === 8);
@@ -178,7 +186,15 @@ async function regression() {
   const sink = makeRes(512);
   const { promise } = g.spawn(outboundBody, [4, 32], { res: sink });
   let delivered = 0, guard = 0;
-  while (delivered < 4 && guard++ < 5000) { if (sink.__drain()) {} delivered = sink.state.written; }
+  // Yield to the event loop inside the guard: the green worker's writes land
+  // via the main loop, so a pure busy-spin can observe delivered < 4 under
+  // extreme load even though the conduit path is healthy. Same bound, same
+  // final assertion — the spawn-arg boundary proof is unchanged.
+  while (delivered < 4 && guard++ < 5000) {
+    if (sink.__drain()) {}
+    delivered = sink.state.written;
+    if (delivered < 4) await tick();
+  }
   const body = await promise;
   check('regression body delivered via spawn conduit path', body && body.written === 4 && delivered === 4);
   sink.end();

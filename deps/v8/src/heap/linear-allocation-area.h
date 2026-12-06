@@ -65,19 +65,6 @@ class LinearAllocationArea final {
             ConcurrentLinearAllocationGate().load(std::memory_order_relaxed))) {
       return TryIncrementTopAtomic(bytes);
     }
-#ifdef V8_ENABLE_GREEN_THREADS
-    if (::getenv("GT_GT_DUMP")) {
-      ::fprintf(stderr, "[LAB] serial top=%p limit=%p bytes=%zu -> %p\n",
-                (void*)top_, (void*)limit_, bytes, (void*)top_);
-      if (V8_UNLIKELY(top_ < 0x100000)) {
-        ::fprintf(stderr,
-                  "[LAB-SMALL] reserved=%p start=%p limit=%p bytes=%zu "
-                  "top_after=%p\n",
-                  (void*)top_, (void*)start_, (void*)limit_, bytes,
-                  (void*)(top_ + bytes));
-      }
-    }
-#endif
     Address old_top = top_;
     top_ += bytes;
     Verify();
@@ -94,26 +81,11 @@ class LinearAllocationArea final {
   V8_INLINE Address TryIncrementTopAtomic(size_t bytes) {
     std::atomic_ref<Address> ref(top_);
     Address current = ref.load(std::memory_order_relaxed);
-#ifdef V8_ENABLE_GREEN_THREADS
-    if (::getenv("GT_GT_DUMP")) {
-      ::fprintf(stderr, "[CAS] current=%p limit=%p bytes=%zu\n", (void*)current,
-                (void*)limit_, bytes);
-    }
-#endif
     for (;;) {
       if (V8_UNLIKELY(current + bytes > limit_)) return kNullAddress;
       if (ref.compare_exchange_weak(current, current + bytes,
                                     std::memory_order_relaxed)) {
         Verify();
-#ifdef V8_ENABLE_GREEN_THREADS
-        if (::getenv("GT_GT_DUMP") && V8_UNLIKELY(current < 0x100000)) {
-          ::fprintf(stderr,
-                    "[CAS-SMALL] reserved=%p start=%p top=%p limit=%p "
-                    "bytes=%zu\n",
-                    (void*)current, (void*)start_, (void*)top_,
-                    (void*)limit_, bytes);
-        }
-#endif
         return current;
       }
     }
