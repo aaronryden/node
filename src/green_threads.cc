@@ -8942,6 +8942,19 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   for (Isolate* wiso : g_worker_isolates) gc_isos.push_back(wiso);
   {
     ScopeMut mutator(&g_green_mutator_lock);
+    // Prime runs RelocateFunction -> LiftCapturedValues -> Runtime_DefineClass with
+    // NO GC-free window, and its own allocations fill the nursery. A concurrent
+    // platform ScavengerJobTask (background join=0 workers; the CoW suspension
+    // barrier does not bail because async conduit bodies hold no active CoW view)
+    // then scans/evacuates the green per-worker heap mid-writing, leaving the
+    // runtime call's fresh class prototype/constructor map slots stale and firing
+    // `CHECK_LE(0, inobject_properties)` in Factory::InitializeMap. Arm the
+    // AlwaysAllocate window over the prime isolates for the whole prime loop
+    // (mirrors the drive pass): the heap grows instead of collecting, so no
+    // concurrent GC can reclaim or relocate a freshly created map. Also suppresses
+    // incremental marking, so GreenGCPause's Stop() stays a no-op (fixes the
+    // young_gc_during_full_gc_sweeping tracer signature under the same gap).
+    for (Isolate* iso : gc_isos) node::GreenEnterAlwaysAllocation(iso);
     for (uint32_t i = 0; i < n; i++) {
       // Batch 6 flip: every persistent/conduit body runs GREEN by default,
       // require()-ing bodies included -- the detached-mode RPC service arms
@@ -8957,6 +8970,8 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
                                            task_arrays[i],
                                            g_persistent_drive_scheduler);
     }
+    // Release the window; GC may run again while the bodies are parked.
+    for (Isolate* iso : gc_isos) node::GreenLeaveAlwaysAllocation(iso);
   }
 
   std::vector<GreenCallData*> parked;
