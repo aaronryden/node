@@ -19,6 +19,19 @@
 
 namespace node {
 
+// Bound on the native outbound overflow backlog (bytes). The overflow queue is
+// the safety net for chunks produced while the body is over the drain budget;
+// for a COOPERATIVE body (awaits each conn.write) it stays at ~1 chunk because
+// the main-loop relay repopulates out_pipe as soon as budget frees. A body
+// that never awaits its writes never parks (the park promise is only honored
+// when awaited), so the backlog would grow without bound -- the documented
+// 4.3GB-FATAL OOM class. Past this cap a further overflow write is rejected
+// with a descriptive named Error thrown into the calling body (honest failure,
+// chunk NOT queued). A single chunk larger than the cap with EMPTY overflow
+// still queues: rejecting it would break legitimate large writes, and the
+// cooperative park path still applies when the body awaits.
+static constexpr uint64_t kOutOverflowCapBytes = 64ull * 1024 * 1024;
+
 // --- Forward declarations (wrappers referenced by address in BuildWrapper) ---
 struct GreenConduitEndpoint;
 v8::Local<v8::Object> BuildWrapper(v8::Isolate* iso, v8::Local<v8::Context> ctx,
@@ -582,6 +595,8 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
   const std::string s(*chunk, chunk.length());
   const size_t len = s.size();
   bool over_budget = false;
+  bool over_cap = false;
+  uint64_t over_cap_bytes = 0;
   uint64_t drain_gen_at_park = 0;
   {
     std::lock_guard<std::mutex> lk(ep->out_mtx);
@@ -614,10 +629,36 @@ void FnConduitWrite(const v8::FunctionCallbackInfo<v8::Value>& args) {
       // Out of active capacity: hand the chunk to the main loop's overflow relay
       // (it repopulates out_pipe from out_overflow onto res as res drains) so the
       // chunk is still delivered even while the body parks on it below.
-      ep->out_overflow.push_back(s);
-      ep->overflow_bytes += len;
-      over_budget = true;
+      //
+      // Runaway-overflow guard (kOutOverflowCapBytes): only once overflow is
+      // ALREADY backed up does the cap apply -- a single oversized chunk on an
+      // empty overflow queue still goes through (legitimate large writes; the
+      // cooperative park still applies when the body awaits it). Past the cap
+      // the write is rejected with a descriptive named Error AFTER the lock
+      // scope (never raise a V8 exception under out_mtx); the chunk is not
+      // queued and no arm fires. Cooperative bodies keep overflow at ~1 chunk
+      // so the cap never fires for them.
+      if (ep->overflow_bytes > 0 &&
+          ep->overflow_bytes + len > kOutOverflowCapBytes) {
+        over_cap = true;
+        over_cap_bytes = ep->overflow_bytes + len;
+      } else {
+        ep->out_overflow.push_back(s);
+        ep->overflow_bytes += len;
+        over_budget = true;
+      }
     }
+  }
+  if (over_cap) {
+    const std::string msg =
+        "conduit.write: outbound overflow cap exceeded (" +
+        std::to_string(over_cap_bytes) + " bytes > " +
+        std::to_string(kOutOverflowCapBytes) +
+        " bytes): the body is producing faster than res drains and is NOT "
+        "awaiting conn.write(), so nothing parks it. Await each write (the "
+        "park resolves as res 'drain' frees capacity) or stop producing.";
+    ThrowConduitError(iso, msg.c_str());
+    return;
   }
   // Wake the main loop so the chunk is relayed to res on the next tick. The arm
   // callback runs on the main loop only (socket single-owner). Guard on arm_ok:

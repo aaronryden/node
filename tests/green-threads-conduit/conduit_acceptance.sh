@@ -189,6 +189,22 @@ run_one "relay:byte-exact" "$SUITE_DIR/gt_relay_exact.js" "GT_RELAY_EXACT_OK"
 # 22 harnesses.
 run_one "relay:parallel-byte-exact" "$SUITE_DIR/gt_parallel_relay_exact.js" "GT_PARALLEL_RELAY_EXACT_OK"
 
+# P2 gates (CEO §5 item 9). (9a) module-scope require'd consts referenced from
+# a spawn body used to die on a bare "os is not defined" ReferenceError; the
+# closure lift now installs an honest named-rejection Proxy pointing at inline
+# require, while plain data still lifts exact and realm proofs hold. (9b) the
+# green-realm console was a silent no-op stub (V8 bootstrap console has no
+# delegate on this isolate); a guard Proxy now throws a descriptive Error
+# naming console.<prop> and the supported channels, with typeof staying
+# 'object'. (9c) late-consumer conduit shapes: close moved only ONE budget
+# batch of the unawaited-write overflow and destructed the rest (SHORT-land /
+# wedge / unbounded-RSS); close now drainAll's before res.end and the native
+# write path bounds overflow at 64 MiB with a descriptive rejection. Suite
+# grows to 25 harnesses.
+run_one "p2:module-scope-reject" "$SUITE_DIR/gt_module_scope_reject.js" "GT_MODULE_SCOPE_REJECT_OK"
+run_one "p2:console-guard"       "$SUITE_DIR/gt_console_guard.js"       "GT_CONSOLE_GUARD_OK"
+run_one "p2:late-consume"        "$SUITE_DIR/gt_late_consume.js"        "GT_LATE_CONSUME_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

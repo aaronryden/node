@@ -185,6 +185,7 @@ using v8::Number;
 using v8::Object;
 using v8::Persistent;
 using v8::Promise;
+using v8::Proxy;
 using v8::Script;
 using v8::String;
 using v8::Undefined;
@@ -5093,6 +5094,138 @@ static Local<Value> ReconstructError(Isolate* isolate,
   if (name == "SyntaxError") return v8::Exception::SyntaxError(msg_str);
   return v8::Exception::Error(msg_str);
 }
+
+// --------------------------------------------------------------------
+// Honest rejection for function-bearing module-scope bindings (item 9a)
+// --------------------------------------------------------------------
+// The closure lift structured-captures plain data and re-parses functions, but
+// a captured value whose object graph carries function members (every Node
+// module namespace: os/fs/...) cannot cross isolates -- copying it would share
+// an embedding SFI (the F1 cross-heap hazard documented at LiftCapturedValues).
+// Such names used to be left UNINSTALLED, so a body referencing its module-
+// scope `const os = require('os')` died on a bare "os is not defined"
+// ReferenceError with no pointer to the fix. Instead, pass 2 installs a green
+// Proxy under the binding's name whose get trap (and, via the callable target,
+// any call) throws a descriptive named Error pointing at inline require -- the
+// proven RPC pattern (the p0 gate). Names already pre-installed on green (the
+// `g`/`green_threads`/`gt` shell, the RPC/async bridge) stay authoritative and
+// are never shadowed. Embedding-realm globals reached through the global-
+// mention fallback (process, console, ...) are deliberately NOT rejected here:
+// they must stay undefined on green to preserve realm isolation (the
+// `typeof process === 'undefined'` proofs).
+static void GreenModuleScopeReject(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  std::string name = "?";
+  if (!args.Data().IsEmpty() && args.Data()->IsString()) {
+    String::Utf8Value u(iso, args.Data().As<String>());
+    if (*u) name = *u;
+  }
+  std::string msg =
+      "green_threads: '" + name +
+      "' is a module-scope binding carrying native functions; it cannot cross "
+      "into the green isolate (only plain data and re-parseable functions "
+      "lift). Call require('" + name +
+      "') inline inside the spawn body instead -- the RPC bridge loads the "
+      "module there and returns a working green proxy.";
+  iso->ThrowException(v8::Exception::Error(
+      String::NewFromUtf8(iso, msg.c_str(), v8::NewStringType::kNormal)
+          .ToLocalChecked()));
+  args.GetReturnValue().SetUndefined();
+}
+
+// Install the honest-rejection global for one skipped function-bearing binding.
+// Runs on the green isolate with green_ctx entered (LiftCapturedValues pass 2,
+// under the ambient GreenGCPause that roots the fresh objects). A pre-installed
+// green global is authoritative: the shell and the bridge were built for green
+// and must never be shadowed by a rejection proxy.
+static void InstallModuleScopeReject(Local<Context> green_ctx,
+                                     Isolate* green_iso,
+                                     const std::string& name) {
+  Local<String> name_key = String::NewFromUtf8(
+      green_iso, name.c_str(), v8::NewStringType::kNormal, name.length())
+                               .ToLocalChecked();
+  if (green_ctx->Global()->Has(green_ctx, name_key).FromMaybe(false)) return;
+  // Callable target: `name(...)` lands on the trap and throws too; the get
+  // trap covers every property access (`name.anything`).
+  Local<Function> trap =
+      FunctionTemplate::New(green_iso, GreenModuleScopeReject, name_key)
+          ->GetFunction(green_ctx)
+          .ToLocalChecked();
+  Local<Object> handler = Object::New(green_iso);
+  Local<String> get_key = String::NewFromUtf8(green_iso, "get",
+                                              v8::NewStringType::kNormal)
+                                .ToLocalChecked();
+  handler->Set(green_ctx, get_key, trap).Check();
+  // Target = the callable trap itself: `name(...)` invokes the target directly
+  // (throws), `name.anything` lands on the get trap (throws). No apply trap
+  // needed -- the target IS the throwing callback.
+  MaybeLocal<Proxy> proxy = Proxy::New(green_ctx, trap, handler);
+  if (proxy.IsEmpty()) return;
+  green_ctx->Global()->Set(green_ctx, name_key, proxy.ToLocalChecked()).Check();
+}
+
+// --------------------------------------------------------------------
+// Green-realm console guard (item 9b)
+// --------------------------------------------------------------------
+// V8 installs a `console` object on EVERY context global (deps/v8 bootstrapper:
+// AddProperty(global, "console", DONT_ENUM) + the Builtin::kConsole* methods),
+// and those builtins are SILENT NO-OPS without an isolate console delegate
+// (builtins-console.cc ConsoleCall: `if (!isolate->console_delegate()) return;`).
+// The delegate API is V8-internal (isolate.h set_console_delegate; no public
+// header) and no existing green->main channel carries a console write (the RPC
+// bridge is module-load specific and needs an armed servicer; MessagePort/
+// conduit exist only in conduit mode). A green body's console.log/error/warn
+// would therefore be silently dropped -- the documented data-loss danger.
+// Replace the green global `console` with a Proxy (plain-object target, so
+// `typeof console` stays 'object') whose get trap throws a descriptive named
+// Error on ANY property access, pointing at the supported output channels.
+static void GreenConsoleGetReject(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  std::string prop = "unknown";
+  if (args.Length() >= 2 && args[1]->IsString()) {
+    String::Utf8Value u(iso, args[1].As<String>());
+    if (*u) prop = *u;
+  }
+  std::string msg =
+      "green_threads: console." + prop +
+      " is unavailable inside green bodies -- the green realm's console has "
+      "no output delegate and calls would be silently dropped. Use a "
+      "supported channel instead: conn.postMessage()/channel 'message' for "
+      "the message port, or the conduit res for outbound streams.";
+  iso->ThrowException(v8::Exception::Error(
+      String::NewFromUtf8(iso, msg.c_str(), v8::NewStringType::kNormal)
+          .ToLocalChecked()));
+  args.GetReturnValue().SetUndefined();
+}
+
+// Install the console guard on one green context. Runs on the green isolate
+// with green_ctx entered (InstallGreenAsyncGlobals already holds both scopes
+// and the GreenGCPause that roots the fresh objects). Overwrites the V8
+// bootstrap console, which is a silent no-op stub on this isolate.
+static void InstallGreenConsoleGuard(Local<Context> green_ctx,
+                                     Isolate* green_iso) {
+  Local<Function> trap =
+      FunctionTemplate::New(green_iso, GreenConsoleGetReject)
+          ->GetFunction(green_ctx)
+          .ToLocalChecked();
+  Local<Object> handler = Object::New(green_iso);
+  Local<String> get_key = String::NewFromUtf8(green_iso, "get",
+                                              v8::NewStringType::kNormal)
+                                .ToLocalChecked();
+  handler->Set(green_ctx, get_key, trap).Check();
+  // Plain-object target: `typeof console` stays 'object' (Node's shape); the
+  // handler's get trap throws on every property -- log/error/warn/table/
+  // context/anything. Target has no own props, so no proxy invariants apply.
+  MaybeLocal<Proxy> proxy =
+      Proxy::New(green_ctx, Object::New(green_iso), handler);
+  if (proxy.IsEmpty()) return;
+  Local<String> console_key = String::NewFromUtf8(green_iso, "console",
+                                                  v8::NewStringType::kNormal)
+                                    .ToLocalChecked();
+  green_ctx->Global()->Set(green_ctx, console_key, proxy.ToLocalChecked())
+      .Check();
+}
+
 // Lift the embedding function's captured (free-variable) values onto the green
 // global by name, so the body reparsed by RelocateFunction resolves them. This
 // mirrors LiftEmbeddingGlobals: pass 1 runs on the embedding isolate and walks
@@ -5123,6 +5256,11 @@ static void LiftCapturedValues(Isolate* emb_isolate,
     GreenIR* ir = nullptr;      // plain-data structured capture (heap-owned; freed in pass 2).
     std::string fn_src;         // captured JSFunction source, re-parsed into green code in pass 2.
     bool is_fn = false;         // true when `ir` is null and `fn_src` holds a function body.
+    // True for a function-bearing module-scope binding that cannot cross
+    // isolates: pass 2 installs an honest named-rejection proxy instead of
+    // leaving the name uninstalled (bare ReferenceError). See
+    // InstallModuleScopeReject.
+    bool is_reject = false;
   };
   std::vector<LiftSpec> specs;  // captured values, rebuilt/installed in pass 2.
   //
@@ -5206,9 +5344,10 @@ static void LiftCapturedValues(Isolate* emb_isolate,
       }
       return false;
     };
-    std::function<void(const std::string&, Local<Value>, bool)> handle_capture;
+    std::function<void(const std::string&, Local<Value>, bool, bool)>
+        handle_capture;
     handle_capture = [&](const std::string& name, Local<Value> value,
-                         bool allow_nested_walk) {
+                         bool allow_nested_walk, bool from_global_fallback) {
       if (lifted_names.count(name)) return;
       lifted_names.insert(name);
       if (value->IsFunction()) {
@@ -5257,7 +5396,10 @@ static void LiftCapturedValues(Isolate* emb_isolate,
               emb_isolate, value.As<v8::Function>(),
               [&](const std::string& nested_name, Local<Value> nested_value,
                   int) {
-                handle_capture(nested_name, nested_value, false);
+                // Nested-walk names are the captured function's own free
+                // variables -- user lexical bindings, reject-eligible (the
+                // module-scope `const os = require('os')` shape).
+                handle_capture(nested_name, nested_value, false, false);
               });
         }
         // Global-scope mention fallback (see global_names above): lift every
@@ -5303,19 +5445,33 @@ static void LiftCapturedValues(Isolate* emb_isolate,
           if (!emb_ctx->Global()->Get(emb_ctx, ekey).ToLocal(&gvalue)) {
             continue;
           }
-          handle_capture(gname, gvalue, true);
+          // from_global_fallback=true: embedding-realm globals reached
+          // through the mention fallback stay silently skipped (realm
+          // proofs -- green must keep `typeof process === 'undefined'`).
+          handle_capture(gname, gvalue, true, true);
         }
         return;
       }
       if (contains_function(value)) {
         // Object/array holding native/function members (the
         // `green_threads` binding, an `assert` or
-        // `performance` namespace, ...) can't be structurally
-        // copied. Resolve the free variable on green via the
-        // matching pre-installed global -- the native-binding
-        // shell (installed under `g`/`green_threads`/`gt`) or a
-        // module shim -- of the same name. Left undefined if no
-        // such green global exists: document the limitation.
+        // `performance` namespace, a Node module like `os`/`fs`, ...)
+        // can't be structurally copied -- its function members live on
+        // the embedding isolate (the F1 cross-heap hazard).
+        //
+        // Names that arrived through the GLOBAL-MENTION FALLBACK are
+        // embedding-realm globals (process, console, ...): they stay
+        // silently skipped so green keeps `typeof process ===
+        // 'undefined'` (the realm proofs). Names that arrived through
+        // the CLOSURE walk (user module-scope bindings such as
+        // `const os = require('os')`) get an honest named rejection in
+        // pass 2 instead of a bare "os is not defined" ReferenceError:
+        // a green proxy that throws a descriptive Error pointing at
+        // inline require (see InstallModuleScopeReject).
+        if (!from_global_fallback) {
+          specs.push_back(
+              LiftSpec{name, nullptr, std::string{}, false, true});
+        }
         return;
       }
       std::unordered_map<uint64_t, GreenIR*> by_addr;  // fresh per name.
@@ -5332,7 +5488,10 @@ static void LiftCapturedValues(Isolate* emb_isolate,
           // Deeper frames belong to the lib/module machinery -- their function
           // values keep the pre-fix behavior (re-parse from source, no chain
           // walk), so internal frames stay unreached.
-          handle_capture(name, value, depth == 0);
+          // Outer-walk names are closure-chain bindings (user lexical
+          // scope), reject-eligible; only the global-mention fallback is
+          // exempt (realm proofs).
+          handle_capture(name, value, depth == 0, false);
         });
   }
   //
@@ -5348,6 +5507,13 @@ static void LiftCapturedValues(Isolate* emb_isolate,
     // 2a: plain-data structured captures first, so the function bodies re-parsed in
     // 2b resolve their captured data against these green globals.
     for (const LiftSpec& spec : specs) {
+      if (spec.is_reject) {
+        // Function-bearing module-scope binding: install the honest named
+        // rejection (a pre-installed green global is authoritative and the
+        // helper skips it). No IR to rebuild or free.
+        InstallModuleScopeReject(green_ctx, green_iso, spec.name);
+        continue;
+      }
       if (spec.is_fn) continue;
       Local<Value> rebuilt = GreenRebuild(green_iso, spec.ir, green_ctx);
       Local<String> name_key = String::NewFromUtf8(
@@ -5824,6 +5990,12 @@ static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_is
   // endpoint id (only the id crosses CoW; the endpoint itself is native state
   // outside the heap and is never duplicated by spawn).
   InstallGreenConduitGlobals(green_ctx, green_iso);
+  // Replace the V8-bootstrap console (a silent no-op stub without an isolate
+  // console delegate) with the honest guard: any console.* use from a body
+  // throws a descriptive Error naming the supported channels instead of
+  // silently dropping the write. Runs last so it overwrites the bootstrap
+  // object; the scopes + GreenGCPause above root the fresh Proxy.
+  InstallGreenConsoleGuard(green_ctx, green_iso);
 }
 
 // The reaction chained onto the green-async body promise (installed as BOTH the
