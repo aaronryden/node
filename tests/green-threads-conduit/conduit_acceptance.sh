@@ -172,6 +172,23 @@ run_one "settle:second-drive" "$SUITE_DIR/gt_second_drive.js" "GT_SECOND_DRIVE_O
 # wrote exactly CHUNKS. Suite grows to 21 harnesses.
 run_one "relay:byte-exact" "$SUITE_DIR/gt_relay_exact.js" "GT_RELAY_EXACT_OK"
 
+# Parallel relay UNDER-LANDING byte-exact regression (conduit relay campaign):
+# N CONCURRENT throttled clients on one server, each a raw-byte curl oracle.
+# conduit()'s stream.pending() was a named function expression whose own name
+# binding shadowed the relay-buffer `pending` array, so pending() reported the
+# function arity (0) instead of the buffer length. A drain-until-empty pump
+# therefore watched only the native queues and closed while chunks retained
+# behind res backpressure (__bp) still sat in the JS pending buffer; close()
+# dropped them and res.end() ended the wire short. Parallel streams made this
+# deterministic (the global outbound drain generation lets one stream's res
+# 'drain' re-arm resolve ANOTHER stream's parked writes, blurring that body to
+# completion while its own res is throttled). Single-stream runs never hit the
+# window -- which is why every single-stream relay gate stayed green. This gate
+# runs 6 concurrent --limit-rate 1M curl clients; each file must be EXACTLY
+# CHUNKS*BYTES and every body must have written exactly CHUNKS. Suite grows to
+# 22 harnesses.
+run_one "relay:parallel-byte-exact" "$SUITE_DIR/gt_parallel_relay_exact.js" "GT_PARALLEL_RELAY_EXACT_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"
