@@ -14,14 +14,14 @@
 //   Do these N green threads do the work faster than one thread would?
 //
 // Proof: it runs the IDENTICAL total work (N * CHUNKS chunks) as a plain
-// synchronous loop on the embedding thread and compares wall times. Because
-// these green threads are cooperative coroutines running on the embedding
-// thread via recursive entry (no setjmp/longjmp, no OS threads -- see
-// src/green_threads.cc and lib/green_threads.js), the green-thread wall time is
-// ~= the synchronous baseline. Green threads here give you heap ISOLATION
-// (copy-on-write views), not multi-core speedup. A truly parallel run (e.g.
-// worker_threads on N cores, see examples/green_threads_parallel.js) would
-// finish in roughly ONE chunk's worth of time regardless of N.
+// synchronous loop on the embedding thread and compares wall times. These
+// bodies are SYNC green threads: cooperative coroutines that interleave on
+// one C++ stack (no setjmp/longjmp -- see src/green_threads.cc and
+// lib/green_threads.js), so the green-thread wall time is ~= the synchronous
+// baseline. Sync bodies give you heap ISOLATION (copy-on-write views), not
+// multi-core speedup; ASYNC bodies are the parallel story -- they are driven
+// by the GT_NUM_WORKERS OS-worker pool with per-worker green isolates (see
+// green_threads_README.md, "Async bodies that run in parallel").
 //
 // Tunables (env): GT_TIMING_THREADS, GT_TIMING_CHUNKS,
 //   GT_TIMING_FIB_PER_CHUNK, GT_TIMING_YIELD_EVERY.
@@ -32,7 +32,7 @@ const green_threads = require('green_threads');
 const { performance } = require('node:perf_hooks');
 
 const NUM_THREADS = Number(process.env.GT_TIMING_THREADS || '12');
-const CHUNKS = Number(process.env.GT_TIMING_CHUNKS || '6');
+const CHUNKS = Number(process.env.GT_TIMING_CHUNKS || '30');
 const FIB_PER_CHUNK = Number(process.env.GT_TIMING_FIB_PER_CHUNK || '4000');
 const YIELD_EVERY = Number(process.env.GT_TIMING_YIELD_EVERY || '1');
 // Resolved OS-worker count mirrors the async drive in src/green_threads.cc:
@@ -44,7 +44,7 @@ const YIELD_EVERY = Number(process.env.GT_TIMING_YIELD_EVERY || '1');
 const os = require('node:os');
 const numWorkers = (Number(process.env.GT_NUM_WORKERS) || 0) > 0
   ? Number(process.env.GT_NUM_WORKERS)
-  : os.hardwareConcurrency();
+  : os.cpus().length;
 
 // CPU work for one chunk. fib() keeps BigInt exact and grows the operand size,
 // so the later iterations are genuinely expensive -- a fair analog to the fib
@@ -62,7 +62,9 @@ function fib(n) {
 
 // Runs as a green-thread body: CHUNKS chunks of fib, yielding between them.
 function body(chunkSize, yieldEvery) {
-  const start = performance.now();
+  // Bodies run in the green realm, where `performance` is not defined; the
+  // ms-resolution wall clock there is Date.now().
+  const start = Date.now();
   let last = 0n;
   for (let c = 0; c < chunkSize; c++) {
     last = fib(FIB_PER_CHUNK);
@@ -70,7 +72,7 @@ function body(chunkSize, yieldEvery) {
   }
   // dur spans from this body's first resume to its completion; with cooperative
   // nesting these spans overlap, which is exactly the interleave we visualize.
-  return { dur: performance.now() - start };
+  return { dur: Date.now() - start };
 }
 
 function timeWork(fn) {
@@ -79,7 +81,7 @@ function timeWork(fn) {
   return { value, ms: performance.now() - t };
 }
 
-function main() {
+async function main() {
   // Warm up the fib JIT so per-thread timings aren't skewed by first-call
   // compilation on the earliest-resuming body.
   fib(FIB_PER_CHUNK);
@@ -96,7 +98,8 @@ function main() {
   // Green threads: NUM_THREADS bodies, each doing CHUNKS chunks, interleaving
   // via yield(). Same total work, same embedding thread.
   const t0 = performance.now();
-  const results = green_threads.spawnAll(
+  // spawnAll resolves to one { dur } per body, in task order.
+  const results = await green_threads.spawnAll(
     Array.from({ length: NUM_THREADS }, () => [body, CHUNKS, YIELD_EVERY]),
   );
   const cow = performance.now() - t0;
@@ -127,12 +130,13 @@ function main() {
     );
   } else {
     console.log(
-      '\n  => SERIAL: green threads spent ~ the same wall time as doing the work',
-      '     on one thread. They interleave cooperatively but share ONE real OS',
-      '     thread, so there is no multi-core speedup (see',
-      '     examples/green_threads_parallel.js for real parallelism).',
+      '\n  => SERIAL: green threads spent ~ the same wall time as doing the\n' +
+      '     work on one thread. SYNC bodies interleave cooperatively on one\n' +
+      '     stack, so there is no multi-core speedup; ASYNC bodies run on the\n' +
+      '     GT_NUM_WORKERS OS-worker pool (green_threads_README.md,\n' +
+      '     "Async bodies that run in parallel").'
     );
   }
 }
 
-main();
+main().catch((err) => { console.error(err); process.exitCode = 1; });

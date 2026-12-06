@@ -11,19 +11,19 @@
 //   GET /fib?n=30
 //
 // Each request is handled by a brand-new green thread. The green-thread body:
-//   1. computes fib(n) synchronously (CPU work on the cooperative scheduler),
-//   2. writes the fib value to a random file in the OS temp dir (I/O),
-//   3. returns the file name to the HTTP caller.
+//   1. computes fib(n) synchronously (pure CPU work; the body is self-contained
+//      -- green bodies capture only their spawn args, not module scope),
+//   2. returns the fib value as a plain string.
 //
-// The green-thread model here runs a body to completion on the embedding
-// thread via recursive entry, so the file write is done with fs.writeFileSync
-// *inside* the body. That is the green-thread-appropriate pattern: it is not
-// async, but it does not require any async/await ceremony, and it guarantees
-// the file exists by the time the file name is returned.
+// The main loop then persists the value to a random file in the OS temp dir
+// (embedding I/O lives on the main loop; conduit-driven bodies reach modules
+// through the RPC path -- see README, "Real awaited embedding I/O") and
+// returns the file name to the HTTP caller.
 
 // --- Parallel async-drive (multi-core) note: READ BEFORE USING ASYNC BODIES ---
 // If instead you want a *green async body* (an async function) whose
-// continuation runs in parallel across OS workers, you MUST set BOTH:
+// continuation runs in parallel across OS workers, the host is the conduit
+// path (spawn with a trailing { res } conduit marker, or conduitDrive):
 //
 //     GT_SHARED_HEAP=1 GT_ASYNC_WORKER_ISOLATES=1 ./out/Release/node <file>
 //
@@ -35,10 +35,13 @@
 //     `const {yield} = require('green_threads')` then use it in a body): that
 //     corrupts the binding's `native` object and throws "native is not defined".
 //     Call helpers via the module object instead: `g.yield()`.
-//   * A body's real awaited I/O (fs/promises, timers) currently drops the return
-//     value (body resolves to {}); a microtask `await Promise.resolve()` + compute
-//     works and propagates correctly. See examples/green_threads_http_parallel.js
-//     for a complete async+sync fan-out example built on the working paths.
+//   * A green body captures only its spawn args -- module-scope bindings
+//     (`path`, `fs`, ...) do NOT cross into the green realm. `require()` inside
+//     a body is serviced on the conduit-driven path (README, "Real awaited
+//     embedding I/O"; starter act 1). Keep one-shot bodies self-contained:
+//     compute plain data, return plain data.
+//     See examples/green_threads_http_parallel.js for a complete async+sync
+//     fan-out example built on the working paths.
 
 const http = require('http');
 const fs = require('fs');
@@ -50,33 +53,21 @@ const green_threads = require('green_threads');
 
 const PORT = Number(process.env.PORT) || 8124;
 
-// Iterative big-integer Fibonacci. BigInt keeps fib exact well past
-// Number.MAX_SAFE_INTEGER (fib(82) is already too large for a double).
-function fib(n) {
+// Runs as a green thread. fibN is captured as the thread's argument. The body
+// is self-contained (no module-scope references cross into the green realm),
+// so the BigInt fib loop is inlined and the value crosses back as a string.
+function fibToFile(fibN) {
   let a = 0n;
   let b = 1n;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < fibN; i++) {
     const t = a + b;
     a = b;
     b = t;
   }
-  return a;
+  return a.toString();
 }
 
-// Runs as a green thread. fibN is captured as the thread's argument.
-function fibToFile(fibN) {
-  const value = fib(fibN);
-  const file = path.join(
-    os.tmpdir(),
-    `fib-${crypto.randomBytes(4).toString('hex')}.txt`,
-  );
-  // I/O on the cooperative thread (synchronous, so it finishes before we
-  // return the file name).
-  fs.writeFileSync(file, value.toString());
-  return path.basename(file);
-}
-
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   if (req.method !== 'GET' || !req.url.startsWith('/fib')) {
     res.writeHead(404, { 'content-type': 'text/plain' });
     res.end('usage: GET /fib?n=<0..80>\n');
@@ -87,12 +78,25 @@ const server = http.createServer((req, res) => {
   const n = Number.parseInt(url.searchParams.get('n') || '30', 10);
   const clamped = Number.isNaN(n) ? 30 : Math.max(0, Math.min(80, n));
 
-  // One green thread per request. spawn runs it to completion and returns the
-  // file name; the response is sent once the green thread has finished.
-  const fileName = green_threads.spawn(fibToFile, clamped);
+  // One green thread per request: the body computes fib(n); the main loop
+  // persists the result and answers once the body has settled.
+  let value;
+  try {
+    value = await green_threads.spawn(fibToFile, clamped);
+  } catch (err) {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end(`fib failed: ${err.message}\n`);
+    return;
+  }
+
+  const file = path.join(
+    os.tmpdir(),
+    `fib-${crypto.randomBytes(4).toString('hex')}.txt`,
+  );
+  fs.writeFileSync(file, value);
 
   res.writeHead(200, { 'content-type': 'text/plain' });
-  res.end(`${fileName}\n`);
+  res.end(`${path.basename(file)}\n`);
 });
 
 server.listen(PORT, () => {

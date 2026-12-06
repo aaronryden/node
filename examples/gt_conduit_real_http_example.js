@@ -6,7 +6,7 @@
 // backpressure -- no mimicked socket, no fabricated pressure.
 //
 // Model C' (spawn is the canonical conduit entrypoint;
-// plans/spawn-conduit-res-backpressure-plan.md): spawn OWNS the conduit. The
+// examples/green_threads_starter.js act 3): spawn OWNS the conduit. The
 // caller wraps the live `res` (to instrument genuine backpressure), then calls
 //
 //     const { promise, channel } = g.spawn(streamBody, [CHUNKS, BYTES], { res, budget: BUDGET });

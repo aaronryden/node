@@ -1,5 +1,5 @@
 'use strict';
-// H-test suite for the spawn conduit path (Model C') -- plans/spawn-conduit-res-backpressure-plan.md.
+// H-test suite for the spawn conduit path (Model C') -- plans/green-object-bridge-plan.md.
 //
 // spawn(conduitBody, [..args], { res }) is the canonical conduit entrypoint. spawn
 // OWNS the conduit (auto-created + res bound internally), drives the body

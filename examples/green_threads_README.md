@@ -1,9 +1,14 @@
 # Green Threads in Node — Usage Guide
 
 How to write correct, parallel green-thread code with this Node.js / V8 fork.
-Runnable servers live in this directory: [`green_threads_http.js`](./green_threads_http.js)
-and [`green_threads_http_parallel.js`](./green_threads_http_parallel.js). The conduit
-streaming example is [`gt_http_stream_example.js`](./gt_http_stream_example.js).
+
+**Five minutes:** [`green_threads_starter.js`](./green_threads_starter.js) walks the
+whole surface — spawn + `require()`, port messaging, conduit streaming with
+backpressure — and exits with `STARTER_OK`. Runnable servers live in this directory:
+[`green_threads_http.js`](./green_threads_http.js) and
+[`green_threads_http_parallel.js`](./green_threads_http_parallel.js). The self-contained
+conduit streaming example (real socket, real backpressure, prints `RESULT: ... PASS`) is
+[`gt_conduit_real_http_example.js`](./gt_conduit_real_http_example.js).
 
 ## Contents
 - [What green threads are](#what-green-threads-are)
@@ -23,13 +28,21 @@ streaming example is [`gt_http_stream_example.js`](./gt_http_stream_example.js).
 
 ## What green threads are
 
-Green threads are **cooperative** threads. They run on the embedding thread via
-recursive C++ entry calls — there is no `setjmp`/`longjmp` and no OS threads.
+Green threads come in two shapes over **one mechanism**:
 
-- A body runs until it **returns** or calls `green_threads.yield()`.
-- When a body yields, the scheduler runs the *next* green thread on the same
-  C++ stack; control returns to you only after that other thread yields or
-  completes. Many threads interleave on a single real thread.
+- A **sync body** is cooperative: it runs until it **returns** or calls
+  `green_threads.yield()`, and the scheduler runs the *next* green thread on the
+  same C++ stack (no `setjmp`/`longjmp`). Many sync bodies interleave on a
+  single stack — heap isolation, not multi-core speedup.
+- An **async body** is driven by a pool of green **OS workers**
+  (`GT_NUM_WORKERS`, default 2; each worker owns its green isolate under
+  `GT_ASYNC_WORKER_ISOLATES`, default on). Every `await` parks the body and
+  frees its worker; a later tick resumes it — real parallelism for I/O and CPU
+  continuations while the main event loop stays free.
+
+Both shapes run green on a dedicated second isolate by default
+(`GT_SHARED_HEAP=1`), and a body can `require()` any system library through the
+single RPC path (see [Real awaited embedding I/O](#real-awaited-embedding-io)).
 - **Copy-on-write (CoW) heap.** Each green thread owns an isolated view of the
   heap. Objects a thread never writes to stay shared with the main thread and
   other threads. The moment a thread stores into one of its own containers that
@@ -38,7 +51,7 @@ recursive C++ entry calls — there is no `setjmp`/`longjmp` and no OS threads.
 
 ## Enabling the feature
 
-Green threads are opt-in via environment flags:
+Green threads run by default; these flags tune the path:
 
 | Flag | Effect |
 |------|--------|
@@ -56,12 +69,20 @@ GT_SHARED_HEAP=1 GT_NUM_WORKERS=8 GT_ASYNC_WORKER_ISOLATES=1 ./out/Release/node 
 
 | Function | Returns | Notes |
 |----------|---------|-------|
-| `spawn(fn, ...args)` | `Promise<any>` | Runs one body to completion; resolves with its return value or rejects on throw. **Always** a Promise. |
-| `spawnAll(tasks)` | `Promise<Array>` | `tasks = [[fn, ...args], ...]`. Returns each body's result **in order**. Sync rows resolve to values; async rows are Promises — await them with `Promise.all`. |
+| `spawn(fn, ...args)` | `Promise<any>` | Runs one body; resolves with its return value or rejects on throw. With a trailing conduit options object (`{ res }`) it returns `{ promise, channel, port }` and drives the body persistently (the body gets a green-local `conn` as its LAST arg). |
+| `spawnAll(tasks)` | `Promise<Array>` | `tasks = [[fn, ...args], ...]`. Resolves to each body's result **in order** (every row is resolved for you). |
+| `spawnDrive(tasks, opts)` | `Array<{ promise, channel, port }>` | Many conduit bodies at once; each gets its own auto-created conduit bound to `opts.res`. |
+| `conduit(opts?)` | `stream.Duplex` | The main-loop stream view of one endpoint: `bind(res)`, `feed`, `feedEof`, `abort`, `setBudget`, `query`, `pending`, `flush`, `close`, `backpressured`. |
+| `conduitDrive(tasks)` | `Promise[]` | Drive existing endpoint ids persistently: `[fn, numberId]` tuples. |
+| `makeMessagePort(id)` | `EventEmitter` | `worker_threads`-style port for one endpoint: `'message'` events from the body; `port.postMessage(...)` → the body's `await conn.recv()`. |
 | `yield()` | `undefined` | Cooperatively hand control to the next green thread. No-op from the main thread. |
 | `addrOf(obj)` | `bigint` | The shared main-heap address of an object. |
 | `cowCloneOf(obj)` | `bigint \| undefined` | This thread's private clone address after a write, or `undefined` while still shared. |
 | `version` / `threadId()` | `string` / `number` | Feature detection and the OS thread of the caller. |
+
+The `__`-prefixed exports (`__drive_persist`, `__conduit_*`, `__wrap_conduit_endpoint`, …)
+are the internal bridge the public helpers are built on — consumed by the
+regression gates, not by user code.
 
 ## The one golden rule for HTTP servers
 
@@ -245,13 +266,17 @@ is one green thread at a time — never two copies racing (Locker per isolate).
 
 ## Real awaited embedding I/O
 
-When `GT_SHARED_HEAP=1` + `GT_ASYNC_WORKER_ISOLATES=1`, an async body can `await`
-real embedding I/O (e.g. `await fs.promises.writeFile(...)`) and the result flows
-back. Two ways to touch Node modules inside a body:
+With the defaults on (`GT_SHARED_HEAP=1`, `GT_ASYNC_WORKER_ISOLATES=1`), an async
+body can `await` real embedding I/O (e.g. `await fs.promises.stat(...)`) and the
+result flows back. Two ways to touch Node modules inside a body:
 
 - **Plain closure data** — pass values in as arguments. Simplest and always works.
-- **Bridged embedding modules** (`os`, `path`, `crypto`, `fs`) — resolve fine from
-  the body and return plain data to the main loop, which serializes the response.
+- **`require()` inside a conduit-driven body** (`fs`, `os`, `path`, `crypto`, …) —
+  the single RPC path services it from the main thread; no env flags, no opt-in
+  markers. Promise-returning methods bridge back faithfully too. The body's realm
+  is green: `typeof process === 'undefined'` is the proof. (One-shot `spawn` /
+  `spawnAll` bodies are the conduit host's siblings, not its home — stream
+  bodies belong in `conduit` / `conduitDrive`.)
 
 Always return **JSON-safe plain data** (no `BigInt`, no `req`/`res` handles) so the
 main loop can stringify the response.
@@ -270,10 +295,10 @@ Think of a conduit as a **message port** with two one-way pipes through one endp
 ```
    main event-loop thread                      green body (isolate)
    ────────────────────────                    ─────────────────────
-   stream = g.conduit()    ← endpoint id →     conn = wrap_conduit_endpoint(id)
-   stream.feed(msg)  ──── in_pipe ───────────→  await conn.read() / consume()
+   stream = g.conduit()    ← endpoint id →     conn = __wrap_conduit_endpoint(id)
+   stream.feed(msg)  ──── in_pipe ───────────→  await conn.read()
    conn.write(msg)  ──── out_pipe ────▶ arm cb→  stream → res.write()  (only on main)
-   stream.feedEof()  ──── EOF ───────────────→  consume() loop ends
+   stream.feedEof()  ──── EOF ───────────────→  read() resolves null → loop ends
 ```
 
 - The endpoint is a **native, reference-counted** thing that lives **outside the V8
@@ -285,7 +310,7 @@ Think of a conduit as a **message port** with two one-way pipes through one endp
   **never** be handed to a body — or copied. The conduit never needs to: the main loop
   owns `res` and only ever calls `res.write`/`res.end`, off the body's back.
 
-### Stream shape — a real Duplex (main), transform-consume body
+### Stream shape — a real Duplex (main), read-loop body
 
 `g.conduit()` returns a **real Node `stream.Duplex`** (so it is an `EventEmitter`,
 and supports `pause()`/`resume()` and the `drain`/`end`/`close`/`error` events like
@@ -293,27 +318,30 @@ any stream). Both directions map onto its sides:
 
 - **Writable side** — `stream.write(msg)` / `stream.feed(msg)` push inbound data to the
   body (main loop only).
-- **Readable side** — `bind(res)` relays outbound chunks to `res` via `push()`; when
-  `res.write()` returns `false` the readable queue is paused, and `res`'s `drain` event
-  resumes it. `stream.backpressured` tells you if it is currently paused.
+- **Outbound relay** — `bind(res)` pops the bounded `out_pipe` and writes each chunk
+  DIRECTLY onto `res` on the main loop; when `res.write()` returns `false` the relay
+  pauses (the body parks on `conn.write()` past the budget), and `res`'s `drain`
+  event resumes it. `stream.backpressured` tells you if it is currently paused.
 - `stream.flush()` drains anything still parked in the bounded `out_pipe` before `res.end()`.
 
-A green body builds its side with the public `wrap_conduit_endpoint(id)` and gets a
-stream-shaped connection with a transform `consume()`:
+A green body builds its side with the green-global `__wrap_conduit_endpoint(id)` and
+gets a stream-shaped connection. The supported body shape is a read loop — `conn.read()`
+returns a green promise that parks the body; each fed chunk resolves it, and
+`feedEof()` resolves it as `null`:
 
 ```js
-const conn = wrap_conduit_endpoint(id);
+const conn = __wrap_conduit_endpoint(id); // green-global: only valid inside a body
 
-// transform consume — return a string to write OUT, null/undefined to skip:
-await conn.consume(async (m) => m === null ? null : 'echo:' + m);
+for (;;) {
+  const chunk = await conn.read();        // parks; the main loop's feed() resumes it
+  if (chunk === null) break;              // feedEof() -> the loop ends
+  await conn.write('echo:' + chunk);      // parks past the budget / res backpressure
+}
 ```
 
-`consume()` is the supported stream shape for bodies: it drives the parked green read
-loop. An async-iterator `for await (const m of conn)` shape also works now — `conn.read()`
-returns a green promise that parks the body, and for-await drives the same park/resume
-cycle. Both shapes settle faithfully: a body read that is cancelled or aborted rejects the
-caller (or, when a body throws, `g.conduitDrive` rejects with the actual `Error`, not an
-empty object `{`). Use whichever reads better; they are equivalent.
+Reads and writes settle faithfully: a body read that is cancelled or aborted rejects
+the caller (or, when a body throws, `g.conduitDrive` rejects with the actual `Error`,
+not an empty object `{`).
 
 ### Direction 1 — body → main loop (stream the response out)
 
@@ -323,15 +351,17 @@ stream.bind(res);                    // every chunk the body writes is relayed h
 const rows = g.conduitDrive([         // drive a live/async body
   [body, stream.id],
 ]);
+rows[0].then(() => stream.close());  // flush parked chunks, then end res
 
 async function body(id) {
-  const conn = wrap_conduit_endpoint(id); // public body entry point (no `__`)
+  const conn = __wrap_conduit_endpoint(id); // green-global body entry point
   let i = 0;
-  await conn.consume(async (tick) => {
-    // `tick` is whatever the main loop fed. `consume` runs its read loop for you.
+  for (;;) {
+    const tick = await conn.read();   // `tick` is whatever the main loop fed
+    if (tick === null) break;         // feedEof() ends the loop
     i += 1;
-    return `seq=${i} tick=${tick}`;       // ← returned string is written OUT
-  });
+    await conn.write(`seq=${i} tick=${tick}`); // ← written OUT via the relay
+  }
   return { completed: i };                // plain data → main loop serializes
 }
 ```
@@ -343,13 +373,13 @@ only thread allowed to touch `res`. `conduitDrive` drives **async** bodies (thos
 ### Direction 2 — main loop → body (push live updates in)
 
 ```js
-stream.feed("tick-1");   // arrives to consume()'s handler, on the main loop
+stream.feed("tick-1");   // lands in the body's inbound pipe, on the main loop
 stream.feed("tick-2");
-stream.feedEof();        // next read resolves null → the consume loop ends
+stream.feedEof();        // next read resolves null → the body's loop ends
 ```
 
 `feed` is always called **from the main loop** (never from a body). The message lands
-in the body's inbound pipe; `conn.read()` inside `consume` resolves it in order.
+in the body's inbound pipe; the body's `await conn.read()` resolves it in order.
 
 ### The marshalling contract — read this before streaming
 
@@ -374,7 +404,7 @@ check) instead of buffering unbounded. Byte-credit backpressure bounds memory bo
 ### Lifecycle — four ways a stream ends
 
 1. **Graceful** — body finishes its loop and returns; `bind` calls `res.end()`.
-2. **Inbound EOF** — `stream.feedEof()` → `consume`'s read resolves null → loop ends.
+2. **Inbound EOF** — `stream.feedEof()` → the body's `read()` resolves null → loop ends.
 3. **Cancellation** — `stream.close()` → any pending read resolves null; pending writes drop.
 4. **Abort** — body throws → drive rejects; any pending read resolves null.
 
@@ -382,12 +412,13 @@ All four settle any pending `read()` cleanly (no double-close, no leak).
 
 ### Full worked example
 
-See [`gt_http_stream_example.js`](./gt_http_stream_example.js): a real http server where
-one green body streams ~20 chunks/s for 10+ seconds to an http client through a conduit,
-backpressured on `res.write`. Run it locally:
+See [`gt_conduit_real_http_example.js`](./gt_conduit_real_http_example.js): self-contained
+(real http server + paced client — no curl needed). One green body streams through a
+conduit bound to a real `res`, with observed socket backpressure. It prints
+`RESULT: ... PASS` and exits 0:
 
 ```sh
-PORT=8124 ./out/Release/node examples/gt_http_stream_example.js
+GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_real_http_example.js
 ```
 
 ## Pitfalls (learned the hard way)
@@ -402,8 +433,8 @@ PORT=8124 ./out/Release/node examples/gt_http_stream_example.js
 5. **CoW is per-write.** A body's writes land in its own clone and are invisible to
    the main loop — which is the whole point, but means don't expect side effects on
    shared objects to leak out.
-6. **`spawnAll` needs `[fn, ...args]` tuples.** Passing a bare `[fn]` (not wrapped in
-   an outer array) throws `each task must be an array [fn, ...args]`.
+6. **`spawnAll` needs `[[fn, ...args], ...]` tuples.** A non-array throws
+   `green_threads.spawnAll(tasks): tasks must be an array of [fn, ...args], got <type>`.
 
 ## Verifying parallelism
 
@@ -415,8 +446,12 @@ should be **flat** across worker counts after the per-worker isolate-reuse fix.
 ## Testing
 
 ```sh
-# microtask-parallel contrast (must stay green under GT_NUM_WORKERS)
-GT_SHARED_HEAP=1 GT_NUM_WORKERS=8 GT_ASYNC_WORKER_ISOLATES=1 ./out/Release/node /tmp/micro_ok.js
+# the conduit acceptance gate (spawn, messages, require-RPC, backpressure,
+# settle fidelity, hardening — ends ALL_GREEN)
+cd tests/green-threads-conduit && GT_SHARED_HEAP=1 SUITE_DIR="$(pwd)" bash conduit_acceptance.sh
+
+# five-minute starter smoke (must print STARTER_OK and exit 0)
+GT_SHARED_HEAP=1 ./out/Release/node examples/green_threads_starter.js
 
 # torn-map regression for the async-drive path (highest risk after refactor)
 GT_SHARED_HEAP=1 GT_NUM_WORKERS=8 GT_ASYNC_WORKER_ISOLATES=1 \

@@ -5,6 +5,9 @@
 // Green-threaded HTTP server: one request handler that fans out BOTH async and
 // sync green-thread work, then returns the raw results to the client.
 //
+//   ./out/Release/node examples/green_threads_http_parallel.js
+//   (GT_SHARED_HEAP and GT_ASYNC_WORKER_ISOLATES default ON; set them
+//    explicitly if you want the flags visible:)
 //   GT_SHARED_HEAP=1 GT_ASYNC_WORKER_ISOLATES=1 \
 //     ./out/Release/node examples/green_threads_http_parallel.js
 //

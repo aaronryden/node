@@ -8,8 +8,8 @@
 // (curl --limit-rate, a slow reader, etc.) to drive genuine backpressure and
 // watch the green body park/unpark on `conn.write()`.
 //
-//     Model C' (spawn is the canonical conduit entrypoint;
-//     plans/spawn-conduit-res-backpressure-plan.md): spawn OWNS the conduit.
+//     Model C' (spawn is the canonical conduit entrypoint; see
+//     examples/green_threads_starter.js act 3): spawn OWNS the conduit.
 //     It auto-creates the conduit, binds `res` BEFORE the body's first await,
 //     drives the body persistently, and injects a GREEN-LOCAL `conn` as the
 //     body's LAST argument. The body never sees an endpoint id or calls

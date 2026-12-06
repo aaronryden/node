@@ -6,6 +6,10 @@
 //
 //   node examples/green_threads.js
 //
+// New to green threads? The five-minute tour of the whole surface is
+// examples/green_threads_starter.js; the full guide is
+// examples/green_threads_README.md.
+//
 // Green threads run cooperatively on the embedding thread (recursive entry
 // calls) and each owns an isolated view of the heap. This example shows both:
 //   1. Cooperative scheduling  - several bodies interleave via yield().
@@ -23,24 +27,14 @@ const green_threads = require('green_threads');
 // order. Each body pushes a marker per step and yields so the others interleave.
 function heartbeat(label) {
   for (let step = 0; step < 3; step++) {
-    process.stdout.write(`${label} step ${step}  `);
+    // Bodies run in the green realm: `process` is not defined there, but
+    // `console` is -- one line per step keeps the scheduling order visible.
+    console.log(`${label} step ${step}`);
     green_threads.yield();
   }
   return `${label} done`;
 }
 
-console.log('== cooperative scheduling ==');
-const order = green_threads.spawnAll([
-  [heartbeat, 'A'],
-  [heartbeat, 'B'],
-  [heartbeat, 'C'],
-]);
-console.log();
-console.log('results (in task order):', order.join(', '));
-
-// ---------------------------------------------------------------------------
-// 2. Copy-on-write heap isolation
-// ---------------------------------------------------------------------------
 // A green thread starts with a shared view of the heap. The first time it
 // stores a shared object into one of its own containers, the COW write barrier
 // clones it: writes to the clone are invisible to the main thread (and to
@@ -70,9 +64,26 @@ function cowBody(shared) {
   return { sharedAddr, privateAddr };
 }
 
-const shared = { value: 42 };
-const cw = green_threads.spawn(cowBody, shared);
+console.log('== cooperative scheduling ==');
+async function main() {
+  // spawnAll resolves to each body's result, in task order.
+  const order = await green_threads.spawnAll([
+    [heartbeat, 'A'],
+    [heartbeat, 'B'],
+    [heartbeat, 'C'],
+  ]);
+  console.log();
+  console.log('results (in task order):', order.join(', '));
 
-// The main thread never wrote to `shared.value`, so it still sees 42.
-console.log('main thread still sees value:   ', shared.value);
-console.log('done.');
+  // ---------------------------------------------------------------------------
+  // 2. Copy-on-write heap isolation
+  // ---------------------------------------------------------------------------
+  const shared = { value: 42 };
+  await green_threads.spawn(cowBody, shared);
+
+  // The main thread never wrote to `shared.value`, so it still sees 42.
+  console.log('main thread still sees value:   ', shared.value);
+  console.log('done.');
+}
+
+main().catch((err) => { console.error(err); process.exitCode = 1; });
