@@ -43,11 +43,17 @@ function makeRes(cap, mode) {
   sink.write = (chunk) => {
     if (sink.state.ended) return true;
     const len = String(chunk).length;
-    if (sink.state.bytes + len > cap) { sink.writable = false; sink.state.writeFalse += 1; return false; }
+    // Real Node Writable semantics: write() ALWAYS buffers the chunk; the return
+    // value is a backpressure HINT (buffer over the high-water mark), NOT a
+    // reject. Buffer first, then signal -- re-writing a false-returning chunk
+    // would duplicate it on a real stream (the item-7 over-landing).
     sink._chunks.push(String(chunk));
     sink.state.bytes += len;
     sink.state.written += 1;
-    return true;
+    const overHwm = sink.state.bytes > cap;
+    sink.writable = !overHwm;
+    if (overHwm) sink.state.writeFalse += 1;
+    return !overHwm;
   };
   sink.end = () => { sink.state.ended = true; sink.writableEnded = true; };
   sink.__drain = () => {

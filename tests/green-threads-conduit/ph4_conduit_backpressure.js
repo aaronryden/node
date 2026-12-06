@@ -37,8 +37,12 @@ function wantBytes() {
   return b.join('');
 }
 
-// Recording `res`: mimic http.ServerResponse backpressure semantics (write false
-// under capacity, 'drain' refills capacity), as the conduit relay depends on.
+// Recording `res`: mimic http.ServerResponse backpressure semantics with REAL Node
+// Writable write() contract -- write() ALWAYS buffers the chunk and returns false
+// only as a backpressure HINT (buffered-but-undrained volume over the high-water
+// mark), NEVER as a reject. 'drain' refills capacity. A relay that re-wrote a
+// chunk whose write() returned false would duplicate it on a real stream (the
+// item-7 over-landing), so this faithful model is what the relay must satisfy.
 function makeReservoir(cap) {
   const sink = new EventEmitter();
   const chunks = [];
@@ -46,13 +50,15 @@ function makeReservoir(cap) {
   sink.writable = true;
   sink.writableEnded = false;
   sink.write = (chunk) => {
-    const len = chunk.length;
     if (state.ended) return true;
-    if (state.bytes + len > cap) { sink.writable = false; return false; }
+    // Real Writable semantics: the chunk is ALWAYS buffered; the return value is
+    // a backpressure hint, not an accept/reject. Buffer first, then signal.
     chunks.push(String(chunk));
-    state.bytes += len;
+    state.bytes += chunk.length;
     state.written += 1;
-    return true;
+    const overHwm = state.bytes > cap;
+    sink.writable = !overHwm;
+    return !overHwm;
   };
   Object.defineProperty(sink, 'bytes', { get() { return chunks.join(''); } });
   sink.end = () => {

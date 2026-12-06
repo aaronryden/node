@@ -161,6 +161,17 @@ run_one "settle:error-fidelity" "$SUITE_DIR/gt_settle_fidelity.js" "GT_SETTLE_FI
 # clean-drive, T4 multi-slot two-body drive. Suite grows to 20 harnesses.
 run_one "settle:second-drive" "$SUITE_DIR/gt_second_drive.js" "GT_SECOND_DRIVE_OK"
 
+# Conduit relay BYTE-EXACT under a throttled client (campaign item 7): a nominal
+# N x B stream must land on the wire as EXACTLY N x B under ANY throttling. The
+# outbound relay retained a chunk whose res.write() returned false -- but
+# write()===false is a backpressure SIGNAL (res already buffered that chunk), so
+# retaining it re-landed those bytes on the next 'drain' (over-landing: a
+# --limit-rate 1M curl saw +53248 B over nominal while the server wrote exactly N
+# chunks). This gate counts RAW wire bytes via curl (never re-reads -> confound-
+# free) across fast + 1M + 2M, asserting each is EXACTLY CHUNKS*BYTES and the body
+# wrote exactly CHUNKS. Suite grows to 21 harnesses.
+run_one "relay:byte-exact" "$SUITE_DIR/gt_relay_exact.js" "GT_RELAY_EXACT_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"
