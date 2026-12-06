@@ -6023,6 +6023,14 @@ static GreenCallData* SetupAndRunGreenAsyncBody(Isolate* emb, Local<Context> emb
 // driver) though referenced below by the M2Probe pool too.
 static std::mutex g_green_mutator_lock;
 
+// item-3c fix: thread-local ownership tracking for the green-mutator lock.
+// g_tls_green_mutator_held is true while THIS thread holds g_green_mutator_lock
+// (set/cleared by ScopeMut). The foreground-drain gate (GreenForegroundDrainGate
+// below) reads it to tell prime-path callers (lock already held by this thread)
+// from drain callers. See the gate for the race it closes (main-thread
+// green-isolate GC vs. a drive pass running JS).
+static thread_local bool g_tls_green_mutator_held = false;
+
 // Per-worker-isolate mode drives each green isolate on exactly one OS thread, so
 // no drive worker touches another worker's isolate's mutable state -- the coarse
 // green-mutator lock is unnecessary there. The lock below is taken per-body
@@ -6034,10 +6042,17 @@ static std::mutex g_green_mutator_lock;
 // isolate concurrently.
 struct ScopeMut {
   std::mutex* m;
+  bool gt_tracked;
   explicit ScopeMut(std::mutex* mm) : m(mm) {
+    // item-3c fix: record green-mutator ownership so the foreground-drain gate
+    // never try_locks a lock THIS thread already holds (std::mutex::try_lock on
+    // an owned mutex is undefined). Only the green lock is tracked.
+    gt_tracked = (mm == &g_green_mutator_lock);
     if (m) m->lock();
+    if (gt_tracked) g_tls_green_mutator_held = true;
   }
   ~ScopeMut() {
+    if (gt_tracked) g_tls_green_mutator_held = false;
     if (m) m->unlock();
   }
 };
@@ -9029,6 +9044,65 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
 }
 
 }  // namespace
+
+// ============================================================================
+// item-3c fix: green-isolate foreground-drain gate.
+//
+// RACE (root-caused via ring-buffer window forensics + GC-caller backtraces):
+// the green isolate is registered on uv_default_loop, so V8's scheduled young-
+// GC task (MinorGCJob::Task::RunInternal -> Heap::CollectGarbage) and any other
+// foreground task are flushed ON THE MAIN THREAD. Heap::CollectGarbage opens a
+// DisallowJavascriptExecutionScope for the whole collection. Meanwhile the
+// persistent-drive worker runs JS bodies + MicrotaskQueue::PerformCheckpoint on
+// the SAME green isolate under g_green_mutator_lock. The main-thread GC flush
+// never takes that lock, so its window can be open when the worker's Invoke
+// runs -> GRACEFUL_FATAL "Invoke in DisallowJavascriptExecutionScope"
+// (execution.cc:363). The per-pass AlwaysAllocate guard is a TOCTOU: the task
+// checks always_allocate() before the pass arms it, then collects into the pass.
+//
+// FIX: the main thread must not run a green isolate's foreground tasks while a
+// drive pass holds the mutator lock. It also must never BLOCK on that lock (a
+// pass blocked on an embedding RPC holds it, and the main thread is the only RPC
+// servicer). So the platform drain DEFERS instead: GreenForegroundDrainGate
+// try_locks the mutator lock -- acquired => drain runs (the worker is excluded
+// for its duration); held by a pass => defer (return false, tasks stay queued
+// for the next lock-free flush; the synchronous allocation-failure GC on the
+// allocating worker, already under the lock, is the no-starvation backstop).
+//
+// Defined in namespace node (external linkage) so src/node_platform.cc can call
+// it; the lock + isolate registry are node::(anonymous) statics in this TU.
+// ============================================================================
+// Returns: 0 = DEFER (a drive pass holds the lock; do not drain), 1 = proceed
+// with NO unlock needed (non-green isolate, or this thread already owns the
+// lock), 2 = proceed and GreenForegroundDrainUnlock(state) MUST release it.
+// The state is a caller-local int (no shared flag), so a re-entrant gate is
+// safe: the inner call sees the lock already held by this thread's outer
+// try_lock and defers (or, if ScopeMut-owned, returns 1) without disturbing
+// the outer state.
+int GreenForegroundDrainGate(v8::Isolate* isolate) {
+  // Only the green isolates are driven by the persistent worker under
+  // g_green_mutator_lock; every other isolate's drain is ungated.
+  bool green = (isolate == g_green_isolate);
+  if (!green) {
+    for (v8::Isolate* wiso : g_worker_isolates)
+      if (wiso == isolate) {
+        green = true;
+        break;
+      }
+  }
+  if (!green) return 1;
+  // This thread already holds the lock (e.g. the main-thread prime inside its
+  // ScopeMut): already exclusive against the worker, so drain ungated and do
+  // NOT take a second lock (try_lock on an owned mutex is undefined).
+  if (g_tls_green_mutator_held) return 1;
+  if (g_green_mutator_lock.try_lock()) return 2;
+  // A drive pass holds the lock: defer this drain.
+  return 0;
+}
+
+void GreenForegroundDrainUnlock(int state) {
+  if (state == 2) g_green_mutator_lock.unlock();
+}
 
 // Public API
 // ====================================================================
