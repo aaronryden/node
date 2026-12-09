@@ -31,6 +31,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+// glibc on x86-64 defines MAP_TYPE (the mmap type mask, 0x0f) in
+// bits/mman-linux.h, which collides with V8's torque-generated MAP_TYPE
+// instance type pulled in by the object headers below (the enumerator
+// expansion would see the macro instead of the identifier). The green tests
+// only use MAP_PRIVATE / MAP_ANONYMOUS / MAP_FAILED, so drop the mask.
+// Not defined on arm64 Linux or macOS -- the block is a no-op there.
+#ifdef MAP_TYPE
+#undef MAP_TYPE
+#endif
 #include <thread>
 #include <vector>
 

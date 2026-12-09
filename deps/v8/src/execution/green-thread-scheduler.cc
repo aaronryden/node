@@ -44,9 +44,26 @@ namespace internal {
 // Thread-local processor mapping.
 thread_local GreenProcessor* GreenScheduler::g_processor_ = nullptr;
 
+// Page size for the green-stack guard page. CreateThread consumes it for the
+// mmap sizing (stack + guard), the PROT_NONE guard mprotect, and the
+// usable_base offset -- it must not exceed the system page size, or the
+// guard mprotect rounds into the usable region. X3 arch parity: the values
+// are the historical single constant, unchanged per arch (arm64 byte-identical).
+#if V8_TARGET_ARCH_ARM64
 // Page size constant for stack allocation (ARM64 default on macOS: 16KB).
 // We use 4KB which is the minimum supported on most platforms.
 constexpr int kGreenThreadPageSize = 4096;
+#elif V8_TARGET_ARCH_X64
+// x64: every x86-64 platform (Linux, Intel macOS) uses 4KB pages, so 4096 is
+// the exact system page size -- the guard mprotect covers exactly the first
+// mapping page and usable_base stays page-aligned. The % 16 invariant keeps
+// the stack base within the SysV 16-byte call-boundary alignment contract.
+constexpr int kGreenThreadPageSize = 4096;
+static_assert(kGreenThreadPageSize % 16 == 0,
+              "green stack base must satisfy the SysV 16-byte alignment");
+#else
+constexpr int kGreenThreadPageSize = 4096;
+#endif
 
 GreenScheduler::GreenScheduler(Isolate* isolate)
     : isolate_(isolate),  // Reserved for future scheduler features

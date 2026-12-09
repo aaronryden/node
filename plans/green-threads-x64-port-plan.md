@@ -302,6 +302,142 @@ exists, compiles for x86_64 with the exact designed layout, and the seams are
 wired; native x64 runtime verification is deferred to CI/X5/X6 per the plan's
 phasing.
 
+### X3 — Scheduler/CoW arch parity — SHIPPED (compile-verified)
+
+X3 closes the two remaining x64 gaps in the scheduler/CoW layer: the page-size
+constant that the green-stack guard depends on, and the historical verification
+gap where no green TU had ever been compiled for x64.
+
+**Plan-discrepancy correction (found while anchoring the work):** the plan
+baseline above claimed a "16KB page constant" at `green-thread-scheduler.cc:29`.
+That is a misreading — `git blame` (constant introduced 470ce153774) shows
+`kGreenThreadPageSize` has been **4096** since the original commit; "16KB"
+appeared only in the ARM64 comment ("ARM64 default on macOS: 16KB. We use 4KB
+which is the minimum supported on most platforms"). No value change was ever
+needed: 4096 is the exact system page size on **every** x86-64 platform
+(Linux, and Intel macOS — 4KB pages everywhere on x86-64), so the guard
+`mprotect(stack_base, kGreenThreadPageSize, PROT_NONE)` covers exactly the
+first mapping page and `usable_base = stack_base + page` stays page-aligned
+(and, via the `% 16` invariant, SysV 16-byte-alignment-safe).
+
+**What landed (this commit — two files):**
+
+- `green-thread-scheduler.cc` (:47-66): `kGreenThreadPageSize` becomes an
+  explicit arch-gated constant — `#if V8_TARGET_ARCH_ARM64` keeps the original
+  comment + 4096 **byte-identical** (the diff is purely additive, +17/-0),
+  `#elif V8_TARGET_ARCH_X64` keeps 4096 with the x64 rationale comment and a
+  `static_assert(kGreenThreadPageSize % 16 == 0, ...)` pinning the SysV
+  call-boundary alignment contract, `#else` keeps 4096 for future arches.
+  Sole consumer is `CreateThread` (:140-171: mmap sizing, guard mprotect,
+  `usable_base` offset) — grep-verified no other consumer.
+- `green-thread-tests.cc` (:33-43): **latent x64-only compile collision
+  found and fixed by this phase's verification work** — glibc on x86-64
+  defines `MAP_TYPE` (the mmap type mask, `0x0f`,
+  `bits/mman-linux.h:46`) which collides with V8's torque-generated
+  `MAP_TYPE` instance type: the test includes `<sys/mman.h>` before the
+  object headers, so the enum expansion at `instance-type.h:178` saw the
+  macro instead of the identifier ("expected identifier" + a cascading
+  `FIRST_NONSTRING_TYPE` static-assert failure). The tests only use
+  `MAP_PRIVATE`/`MAP_ANONYMOUS`/`MAP_FAILED`, never `MAP_TYPE`, so the fix is
+  a guarded `#undef` right after the include. Not defined on arm64 Linux or
+  macOS (verified: macOS `cc -E -dM` → 0 hits) — the block is a no-op there,
+  arm64 preprocessed output unchanged. The file is in no node graph on either
+  arch (V8-only `v8_green_thread_tests` target, `BUILD.gn` :8317), so the
+  node binaries are untouched by this change.
+
+- No other code change. The optional `GreenThreadAsm` consolidation was
+  **skipped by decision**: the X1 `#elif` seams (scheduler decl guard :34-39,
+  Yield :248, Block :441; cow decl :82-86, PublishGCRootsForCollector :505)
+  are clear and arch-local; collapsing them into one abstraction is a
+  refactor with no x64-parity value while the feature is OFF outside arm64.
+
+**Verification-gap closure — every green TU compiled on x64:** the X1 entry
+noted the docker probe could not compile green TUs on x64 because the X0 gate
+keeps them out of the ninja graph until X5. X3 closes that gap without
+flipping the gate: the x64 compdb row for `deps/v8/src/execution/arguments.cc`
+(same directory, same include graph, same defines family — harvested from
+`out/Release` compdb, 3321 rows) is reused with each green source substituted,
+`-DV8_ENABLE_GREEN_THREADS -DV8_ENABLE_GREEN_WORKER_EXECUTION_STATE` forced
+ON, and `-fsyntax-only` applied. All 8 TUs (the 7 canonical green sources
+from `BUILD.gn` :6801-6811 plus the V8-only gtest target's
+`green-thread-tests.cc`) compiled with **0 errors**:
+
+| TU | RC | errors |
+|----|----|--------|
+| green-thread-asm.cc | 0 | 0 |
+| green-thread.cc | 0 | 0 |
+| green-thread-cow.cc | 0 | 0 |
+| green-thread-execution.cc | 0 | 0 |
+| green-thread-scheduler.cc | 0 | 0 |
+| green-processor.cc | 0 | 0 |
+| heap-ref-table.cc | 0 | 0 |
+| green-thread-tests.cc | 0 | 0 |
+
+(Full command lines + output teed to `/tmp/gt_x3_x64_<tu>.log`; script
+`~/dev/node-v26-x64build/x3_verify.sh`, docker `node-x64-build:latest`,
+`--platform linux/amd64`.)
+
+**Staging methodology note (reusable for X5/X6):** the x64 staging tree is
+built from the git-tracked file set (`git ls-files | tar`), which silently
+omits untracked nested DEPS checkouts. `green-thread-tests.cc` needs
+`deps/v8/third_party/googletest/src/googletest/` — only `gtest_prod.h` is
+git-tracked there; the rest of the gtest checkout is untracked nested content
+and had to be rsync'd into staging separately. Any future x64 verification
+that compiles gtest-dependent TUs must repeat that copy.
+
+**Flag-OFF x64 byte-identity (the X5 gate stays OFF):** spot-checked three
+ways — (1) the x64 compdb contains **0** green sources and **0**
+`V8_ENABLE_GREEN*` defines across all 3321 rows; (2) the three gates are
+untouched and arm64-gated: `features.gypi` :565-570 (define emit),
+`v8.gyp` :1121-1125 (source scrape), `node.gyp` :975-980 (node green
+cluster); (3) the only graph-relevant code change (`green-thread-scheduler.cc`)
+is inside a green TU absent from the x64 graph, and the second changed file
+(`green-thread-tests.cc`) is in no node graph at all — flag-OFF x64 object
+code is unchanged from X0/X2.
+
+**Arm64 regression:** full `ninja -C out/Release node -j20` rebuild after the
+scheduler edit — 0 errors, `[15/20] LINK node_mksnapshot` + `[20/20] LINK node`
+(mksnapshot relinked via `libv8_base_without_compiler.a`); conduit acceptance
+suite **ALL_GREEN 30/30** (`SUITE_RC=0`, incl. the X7.6 green-timers gate);
+X2 repro (`/tmp/gt_settimeout_repro.js`: setTimeout/setInterval bodies) rc=0
+in **both** default and `GT_SHARED_HEAP=1` modes, zombie-clean. The test-file
+fix needs no rebuild: `green-thread-tests.cc` is compiled by no node graph on
+any arch.
+
+**Discrepancies + latent findings documented (NOT fixed — behavior changes on
+arm64 are forbidden under the byte-identity constraint):**
+
+1. **macOS arm64 guard-page rounding (latent, proven):** `PAGESIZE` is 16384
+   on macOS arm64; `mprotect(base, 4096, PROT_NONE)` **rounds up to 16KB**,
+   so `usable_base = base + 4096` lands *inside* the PROT_NONE region (probe:
+   `/tmp/gt_x3_mprotect_probe.c` — child reading `base+4096` killed by
+   signal). This would crash the `CreateThread` path on macOS arm64 **if it
+   were ever used** — but production never calls it: `CreateGreenThread`
+   (`src/green_threads.cc` :8402, comment :8391-8396) explicitly does not
+   mmap a stack; bodies run on the worker's own OS stack via recursive Yield
+   entry. Fixing it changes arm64 behavior → out of X3 scope; flagged for
+   X4/X5.
+2. **`FreeGreenThreadLocalStorage` guard-page leak (latent, cross-arch):**
+   `InitStack` overwrites `set_stack(stack_base)` with `stack_ = usable_base`
+   (`green-thread.cc` :92-100), so the destructor's munmap (:82 → :102) frees
+   from `usable_base` and leaks the guard page `[stack_base, stack_base+4KB)`
+   per freed GT. Production GTs never call `InitStack` (`stack_` stays
+   `kNullAddress` → no munmap), so it is dormant; pre-existing, both arches.
+3. **`green-thread-tests.cc` is not in the node graph** (V8-only
+   `v8_green_thread_tests` target, `BUILD.gn` :8317) — it is compile-verified
+   here via the harvest method, but it will not run in any node CI until the
+   V8-side target is wired (X6 concern). The MAP_TYPE collision above was
+   exactly such a latent gap: invisible to every node build, fatal on first
+   x64 compile.
+
+**Deviations from plan:** none material — the "arch-abstract the asm interface
+or arch-gated duplicates" option resolved to *keep the X1 `#elif` seams*
+(see above); the plan's 16KB premise corrected (see above).
+
+**X3 status: SHIPPED at the compile-verification level.** Native x64 runtime
+verification remains deferred to X5 (gate flip) + X6 (native CI matrix), per
+the plan's phasing.
+
 ### X7 — Bridge async stream events into the green body (cross-cutting, arch-independent)
 
 Not an x64-port phase — it completes the green↔main boundary so a body can consume a
