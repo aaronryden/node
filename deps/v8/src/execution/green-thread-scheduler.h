@@ -6,8 +6,11 @@
 #define V8_EXECUTION_GREEN_THREAD_SCHEDULER_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <mutex>
 
 #include "src/execution/green-processor.h"
 #include "src/execution/green-thread.h"

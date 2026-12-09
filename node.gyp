@@ -93,9 +93,6 @@
       'src/encoding_binding.cc',
       'src/env.cc',
       'src/fs_event_wrap.cc',
-      'src/green_threads.cc',
-      'src/green_conduit_endpoint.cc',
-      'src/green_threads_gc.cc',
       'src/handle_wrap.cc',
       'src/heap_utils.cc',
       'src/histogram.cc',
@@ -968,7 +965,19 @@
         #     include line. `include_dirs` (not `extra_includes`) is required here:
         #     only the former propagates from a per-target condition to the compile
         #     line on this gyp flavor.
-        [ 'v8_enable_green_threads == 1', {
+        #
+        # X0 arch gate: the green cluster (the three sources below + this whole
+        # define block) is ARM64-only until the x64 port lands (X1/X2; see
+        # plans/green-threads-x64-port-plan.md). On other arches the sources
+        # are excluded and the defines inert -- a clean feature-OFF build
+        # instead of an undefined-symbol link error. The green sources moved
+        # here from the unconditional `node_sources` list for the same reason.
+        [ 'target_arch=="arm64" and v8_enable_green_threads == 1', {
+          'sources': [
+            'src/green_threads.cc',
+            'src/green_conduit_endpoint.cc',
+            'src/green_threads_gc.cc',
+          ],
           'defines': [
             'V8_ENABLE_WEBASSEMBLY',
             'V8_ENABLE_LEAPTIERING',
@@ -1000,8 +1009,9 @@
             '<(SHARED_INTERMEDIATE_DIR)/generate-bytecode-output-root',
           ],
         }],
-        # V8_WIN64_UNWINDING_INFO is Windows-only.
-        [ 'v8_enable_green_threads == 1 and OS in "win"', {
+        # V8_WIN64_UNWINDING_INFO is Windows-only. Gated to arm64 with the
+        # rest of the green cluster (X0): green never builds on Windows today.
+        [ 'target_arch=="arm64" and v8_enable_green_threads == 1 and OS in "win"', {
           'defines': [
             'V8_WIN64_UNWINDING_INFO',
           ],

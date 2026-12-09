@@ -79,7 +79,9 @@ bool GreenThreadCow::ParallelBodyDispatchActive() {
 // green-thread-scheduler.cc). The handshake re-arms this from PollForGCRequest
 // so any heap-object pointer the parked worker still holds lands in its spill
 // buffer, where RedirectWordsLocked can see and rewrite it during GC.
+#if V8_TARGET_ARCH_ARM64
 extern "C" void green_thread_save_registers_arm64(uint8_t* dst);
+#endif
 
 // All-mutator stop-the-world GC handshake (invariant I3) request flags.
 //
@@ -491,12 +493,17 @@ void JoinCOWGCWorkers() {
 // after it has already stashed the regs and is about to suspend.
 static void PublishGCRootsForCollector(GreenThread* gt) {
   if (gt == nullptr) return;
+#if V8_TARGET_ARCH_ARM64
   // Save the current registers into the spill buffer so the redirect pass sees
   // every live heap-object pointer the worker is still holding, and widen the
   // mask to every root category so the scan covers them all.
   green_thread_save_registers_arm64(gt->regs());
   gt->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
                         kGreenRegMaskBytecode | kGreenRegMaskDispatch);
+#else
+  // X1 seam: no x64 register save exists yet (see green-thread-scheduler.cc).
+  // Unreachable on non-ARM64 until X1/X5 land (the feature is built OFF there).
+#endif
 }
 
 // Item 1 safepoint hook (invariant I3). Returns true iff the caller parked and

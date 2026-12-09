@@ -1116,7 +1116,9 @@
         # v8_base_without_compiler source set in BUILD.gn. GN-scraper has no
         # notion of the gate, so scrape the appended list explicitly when the
         # embedder enabled green threads (see common.gypi / features.gypi).
-        ['v8_enable_green_threads==1', {
+        # X0 arch gate: ARM64-only until the x64 port lands (the scraped
+        # sources reference green_thread_*_arm64 asm symbols).
+        ['v8_enable_green_threads==1 and v8_target_arch=="arm64"', {
           'sources': [
             '<!@pymod_do_main(GN-scraper "<(V8_ROOT)/BUILD.gn"  "\\"v8_base_without_compiler.*?v8_enable_green_threads.*?sources \\+= ")',
           ],

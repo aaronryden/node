@@ -2278,8 +2278,14 @@ Handle<Map> Map::CopyAddDescriptor(Isolate* isolate, DirectHandle<Map> map,
   // the optimization is unchanged for the single-mutator / CONTROL case.
   if (flag == INSERT_TRANSITION && map->owns_descriptors() &&
       !IsUndefined(map->GetBackPointer(), isolate) &&
-      TransitionsAccessor::CanHaveMoreTransitions(isolate, map) &&
-      !GreenThreadCow::ActiveCount()) {
+      TransitionsAccessor::CanHaveMoreTransitions(isolate, map)
+#if V8_ENABLE_GREEN_THREADS
+      // CoW-active workers each need a private descriptor array (see the note
+      // above); with the feature off there are no green threads, so the
+      // clause is inert and the ShareDescriptor path is unchanged.
+      && !GreenThreadCow::ActiveCount()
+#endif
+      ) {
     return ShareDescriptor(isolate, map, descriptors, descriptor);
   }
 

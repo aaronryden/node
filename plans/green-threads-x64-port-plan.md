@@ -48,7 +48,7 @@ Docker environment (measured 2026-12-08, this machine):
 
 ## Phases
 
-### X0 — Arch-gating baseline (x64 configures, builds, links; feature cleanly OFF)
+### X0 — Arch-gating baseline (x64 configures, builds, links; feature cleanly OFF) — **SHIPPED**
 
 - Gate both green flags to ARM64 in `features.gypi`/`common.gypi` until the
   port lands (x64 gets a clean "feature off" build instead of a link error).
@@ -167,17 +167,39 @@ helpers ≈ macro-assembler-arm64.h :232/:240/:1102), `code-generator-x64` +
 
 ### Baseline probe results (docker, QEMU)
 
-IN PROGRESS at plan-commit time: `configure.py --ninja` succeeded inside the
-amd64 container (x64 host detection works); the green-thread TU targets pulled
-in their generated-header/dependency closure and the build was at [802/1154]
-(icu-small objects) under QEMU — slow but progressing. Compile status + nm
-symbol baseline (asm must define no `green_thread_*` on x64; scheduler/cow
-must show them UNDEFINED) land in a follow-up commit when the probe finishes.
+**Probe v1 (pre-X0) established the compile-failure baseline.** green-thread-
+scheduler.o / green-thread-cow.o / green-thread-execution.o failed on `std::deque`
+(green-thread-scheduler.h omitted `<deque>`/`<mutex>`/`<condition_variable>` — macOS
+libc++ supplied them transitively, Linux libstdc++ does not), and the scheduler TU
+additionally hit a `MAP_TYPE` collision (Linux `bits/mman-linux.h:46` `#define
+MAP_TYPE 0x0f` vs the torque `instance-type.h:178` enum). green-thread-asm.o
+compiled as a no-op on x64 (100% `#if V8_TARGET_ARCH_ARM64`) and defined no
+`green_thread_*` symbols. The predicted final-LINK failure (undefined
+`green_thread_save_registers_arm64` from scheduler/cow) was real but masked by
+these earlier compile errors.
 
-Expected baseline (source analysis, to be confirmed empirically): the x64
-build fails at final LINK with undefined `green_thread_save_registers_arm64`
-referenced from green-thread-scheduler.o / green-thread-cow.o — exactly the
-X0 worklist.
+**Probe v2 (post-X0): `PROBE_FAILS=0`** (log `/tmp/x64_x0_probe_v2_20261208_230118.log`):
+
+- **[b] GREEN_TARGETS_ABSENT_GOOD** — no green-thread targets in the x64 ninja graph.
+- **[c] 0 green defines across 3321 ccdb entries** — `V8_ENABLE_GREEN_THREADS` /
+  `V8_ENABLE_GREEN_WORKER_EXECUTION_STATE` absent from every x64 compile line
+  (arch-gating proven at the graph level).
+- **[d] non-green TUs compile defines-OFF**: map.cc, external-reference.cc,
+  feedback-vector.cc — OK (syntax-only).
+- **[e] all 7 green TUs compile on x64 with force-added defines** (representative TU
+  `../../deps/v8/src/execution/arguments.cc` + `-DV8_ENABLE_GREEN_THREADS
+  -DV8_ENABLE_GREEN_WORKER_EXECUTION_STATE`): green-thread-asm/thread/cow/execution/
+  scheduler/processor + heap-ref-table.cc — OK. The portability fixes (deque/mutex/
+  condition_variable includes, `#undef MAP_TYPE`, `#if V8_TARGET_ARCH_ARM64` caller
+  guards) hold on x64.
+- **[f] nm baseline**: 7/7 objects, no undefined `green_thread_(save|restore)_registers_arm64`
+  refs — the predicted link failure is resolved.
+
+**X0 SHIPPED.** x64 now configures + compiles with the feature cleanly OFF: green
+sources are excluded from the x64 graph, and the green TUs still compile under
+force-added defines. The remaining path to a native x64 *link* is X1 (x64
+context-switch asm) + X2 (execution-state transport); until those land, x64 is
+"feature off," which is the intended X0 exit state.
 
 ## Risk register
 

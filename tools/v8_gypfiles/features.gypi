@@ -557,10 +557,15 @@
       ['v8_enable_wasm_simd256_revec==1', {
         'defines': ['V8_ENABLE_WASM_SIMD256_REVEC',],
       }],
-      ['v8_enable_green_threads==1', {
+      # X0 arch gate: the green-thread port is ARM64-only until the x64
+      # context-switch asm (X1) + execution-state transport (X2) land; on
+      # other arches the feature is built cleanly OFF instead of failing at
+      # link (plans/green-threads-x64-port-plan.md). v8_target_arch is
+      # declared above in this file's variables section.
+      ['v8_enable_green_threads==1 and v8_target_arch=="arm64"', {
         'defines': ['V8_ENABLE_GREEN_THREADS',],
       }],
-      ['v8_enable_green_worker_execution_state==1', {
+      ['v8_enable_green_worker_execution_state==1 and v8_target_arch=="arm64"', {
         'defines': ['V8_ENABLE_GREEN_WORKER_EXECUTION_STATE',],
       }],
     ],  # conditions

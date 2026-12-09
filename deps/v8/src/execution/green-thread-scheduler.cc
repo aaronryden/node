@@ -6,6 +6,17 @@
 
 #include <sys/mman.h>
 
+// Linux's <sys/mman.h> (bits/mman-linux.h) defines MAP_TYPE as an mmap flag
+// mask. The torque-generated instance-type.h enum (pulled in via isolate.h
+// below) also declares a MAP_TYPE instance type, so while the macro is live
+// the enum is corrupted (x64 Linux probe: cascading static_assert failures).
+// The green code uses only MAP_PRIVATE / MAP_ANONYMOUS / MAP_FAILED, never
+// the MAP_TYPE flag, so the macro can be dropped safely here. macOS/BSD do
+// not define it.
+#if defined(MAP_TYPE)
+#undef MAP_TYPE
+#endif
+
 #include <chrono>
 #include <cstdlib>
 #include <deque>
@@ -17,8 +28,13 @@
 #include "src/execution/green-thread-cow.h"
 
 // Declare ARM64 register save/restore functions from green-thread-asm.cc.
+// The asm file is entirely inside #if V8_TARGET_ARCH_ARM64, so these
+// declarations exist only where the definitions do (X0 arch gate; on other
+// arches the green feature is built OFF until the x64 port lands).
+#if V8_TARGET_ARCH_ARM64
 extern "C" void green_thread_save_registers_arm64(uint8_t* dst);
 extern "C" void green_thread_restore_registers_arm64(const uint8_t* src);
+#endif
 
 namespace v8 {
 namespace internal {
@@ -217,6 +233,7 @@ void GreenScheduler::Yield() {
     return;  // Parked: the coordinator resumes this worker later.
   }
 
+#if V8_TARGET_ARCH_ARM64
   GreenProcessor* p = current->processor();
   if (p != nullptr) {
     // Save the green thread's general-purpose registers into its spill
@@ -226,6 +243,12 @@ void GreenScheduler::Yield() {
   }
   current->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
                              kGreenRegMaskBytecode | kGreenRegMaskDispatch);
+#else
+  // X1 seam: no x64 context-switch asm exists yet, so there is no register
+  // save to stamp; skipping the mask too keeps the GC from scanning a stale
+  // spill buffer. Unreachable on non-ARM64 until X1/X5 land (the feature is
+  // built OFF there -- see the arch gates in features.gypi / v8.gyp / node.gyp).
+#endif
 
   // Re-enqueue the yielding thread into the global queue.
   current->set_state(GreenThreadState::kRunnable);
@@ -391,6 +414,7 @@ void GreenScheduler::BlockGreenThread(GreenThread* gt) {
   // the pool threads' ReactivateGreenThread + the other workers. GT_NUM_WORKERS
   // >= 2 async-drive hang 100% in DrainReactivations from exactly this.
   if (gt->state() == GreenThreadState::kBlocked) return;
+#if V8_TARGET_ARCH_ARM64
   // Stamp the body's architectural registers so a GC root visit during the
   // parked window sees its live state (mirrors the register save in Yield).
   // No-op for a green-async descriptor (processor()==0): it holds no arch stack,
@@ -401,6 +425,10 @@ void GreenScheduler::BlockGreenThread(GreenThread* gt) {
   }
   gt->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
                         kGreenRegMaskBytecode | kGreenRegMaskDispatch);
+#else
+  // X1 seam: no x64 register save exists yet (see Yield). Unreachable on
+  // non-ARM64 until X1/X5 land (the feature is built OFF there).
+#endif
   // Reset the reactivation gate so the next I/O completion can wake this body
   // again. Guarded here too (not just by the owning worker) because a single
   // shared scheduler serves every drive worker, so Block can run on any of them.

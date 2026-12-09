@@ -4,6 +4,14 @@
 
 #include <sys/mman.h>
 
+// Linux's <sys/mman.h> defines MAP_TYPE as an mmap flag mask; the torque-
+// generated instance-type.h enum (pulled in via isolate.h below) declares a
+// MAP_TYPE instance type, so the macro corrupts it. Green code uses only
+// MAP_PRIVATE / MAP_ANONYMOUS / MAP_FAILED, never the MAP_TYPE flag.
+#if defined(MAP_TYPE)
+#undef MAP_TYPE
+#endif
+
 #include <cstdlib>
 
 #include "src/execution/green-thread.h"
