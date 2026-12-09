@@ -111,11 +111,20 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
 3. **Terminal lifecycle (X7.3).** After `'end'`/`'error'`: the proxy is inert (calls
    throw "is closed", `:3726-3742`); the body's read loop breaks on a sentinel (mirror
    conduit's EOF→null, `:8267`). **destroy-on-settle / destroy-on-set-close** — the emb
-   registry holds Globals for process lifetime (`:952-957`), so a stream (and its fd)
-   outliving the body leaks until GC-notify (`:3460-3484`) — *source-read claim, not yet
-   proven; X7.3 opens with a leak test* (fd count before/after streams outliving
-   bodies). Bind stream lifetime to the body/set; `destroy()` registered streams on set
-   close.
+   registry holds Globals for process lifetime (`:1445-1470` entry; no erase sites,
+   no destroy calls anywhere in the file), so a stream (and its fd) outliving the
+   body leaks for the process lifetime. **LEAK EMPIRICALLY PROVEN (2026-12-09):**
+   sequential persistent spawns (K=8, deadlock-safe shape — see X7.3a), body consumes
+   3 chunks + `s.pause()` + settles: `lsof` INPUT-fd count = **8 == K** (one fd per
+   abandoned stream; raw /dev/fd delta corroborates, +1/iteration monotonic). EOF
+   control: **0** INPUT fds (Node autoClose closes at 'end'; raw readdir delta was
+   non-stream noise). Design: owner stamp on `GreenEmbRpcObject` from `opts.affinity`
+   + O(k) owner index keyed `owner.gt` under `g_emb_rpc_object_mtx` + settle-drop
+   (:8683) MOVES owned entries to a destroy queue (worker never touches the Global) +
+   detached-cb destroy pass on the emb/main thread (`Get('destroy')` → Call → Reset +
+   delete). Identity: `GreenCallData.gt` == entry owner.gt (per-body unique; erase
+   precedes gt retire). Entry erase also fixes registry memory leak + O(n)
+   identity-walk growth. One-shot topology out of scope v1.
 4. **Thin JS driver + example rewrite (X7.4).** The example rewrite is the immediate
    payoff: `examples/gt_conduit_http_file_stream_example.js` body switches from the
    `readSync`-over-SAB chunk loop to a true async stream read (verified shape: P2
@@ -162,8 +171,13 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   (GT_SHARED_HEAP=1 + default); wired into `conduit_acceptance.sh`.
 - **X7.2:** persistent-topology backpressure test (pause/resume honored between chunks;
   queue-growth bound).
-- **X7.3:** leak test (fd count before/after a stream outlives the body →
-  destroy-on-settle works).
+- **X7.3 leak test (DONE, 2026-12-09 — LEAK CONFIRMED):** `/tmp/gt_x73_leak_probe.js`
+  v3 (sequential spawn shape, self-contained bodies): MODE=pause → `INPUT-fds-open=8`
+  (K=8; one leaked fd per abandoned paused stream, +1/iteration monotonic); MODE=eof →
+  `INPUT-fds-open=0` (CONTROL_CLEAN; autoClose). Metric rule: count INPUT-file fds via
+  `lsof` — raw `/dev/fd` readdir delta is noisy on macOS (eof showed +20 raw with zero
+  stream fds). Gate 27 (`gt_inbody_stream_lifecycle.js`) codifies: pause delta < K
+  after destroy-on-settle; eof control clean; both GC modes.
 - **Multibyte / UTF-8 straddle:** chunks splitting a multibyte char (TextDecoder
   stream mode; the file-stream example's UTF-8 test covers it end-to-end).
 - **Example payoff:** `examples/gt_conduit_http_file_stream_example.js` body on a true
@@ -176,8 +190,9 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
 - **X7.2** — backpressure semantics (persistent topology): spell out the
   push-unbounded-but-ordered + cooperative-await contract; bounded inbound-credit model
   after.
-- **X7.3** — terminal lifecycle: leak test first, then destroy-on-settle + EOF sentinel
-  + inert-after-close proxy.
+- **X7.3** — terminal lifecycle: ~~leak test first~~ **DONE: LEAK CONFIRMED** (pause
+  8/8 fds leaked, eof control clean — Verification section); now: destroy-on-settle +
+  EOF sentinel + inert-after-close proxy.
 - **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
   driver (`spawnReadable`/`attachStream`).
 
