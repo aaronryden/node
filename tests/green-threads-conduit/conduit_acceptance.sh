@@ -205,6 +205,16 @@ run_one "p2:module-scope-reject" "$SUITE_DIR/gt_module_scope_reject.js" "GT_MODU
 run_one "p2:console-guard"       "$SUITE_DIR/gt_console_guard.js"       "GT_CONSOLE_GUARD_OK"
 run_one "p2:late-consume"        "$SUITE_DIR/gt_late_consume.js"        "GT_LATE_CONSUME_OK"
 
+# X7.1 regression gate: in-body PUSH stream events under the persistent conduit
+# topology -- createReadStream 'data'/'end'/'error' marshalled green<->main and
+# delivered into the parked body (byte-exact assembly, faithful ENOENT), the
+# chunk-shape decode rule (chunks cross as green-realm Uint8Arrays;
+# chunk.toString('utf8') is the comma artifact -- the misread behind the
+# original "zero data events" probes; util TextDecoder decodes correctly), and
+# the file-stream example's full line-at-a-time body shape (sync-handler queue
+# + per-line `await conn.write` parks). Suite grows to 26 harnesses.
+run_one "stream-events:in-body-push-streams" "$SUITE_DIR/gt_inbody_stream_events.js" "GT_INBODY_STREAM_EVENTS_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

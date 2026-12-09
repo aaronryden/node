@@ -153,8 +153,13 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
 ## Verification
 
 - **X7.1 probes (DONE, 2026-12-09):** `/tmp/gt_x71_repro.js` + `/tmp/gt_x71_verify.js`
-  (P1 chunk shape / P2 full body shape) — both pass; promotion candidates for
-  `tests/green-threads-conduit/` as a permanent regression gate.
+  (P1 chunk shape / P2 full body shape) — both pass. **PROMOTED (2026-12-09):**
+  `tests/green-threads-conduit/gt_inbody_stream_events.js` — permanent regression
+  gate (acceptance gate 26): T1 delivery (byte-exact assembly, 'end', no error),
+  T2 chunk-shape decode rule (green Uint8Array; `chunk.toString('utf8')` comma
+  artifact; TextDecoder decodes), T3 full line-at-a-time body shape (byte-exact
+  relay + parks), T4 faithful in-body ENOENT. Green in both GC modes
+  (GT_SHARED_HEAP=1 + default); wired into `conduit_acceptance.sh`.
 - **X7.2:** persistent-topology backpressure test (pause/resume honored between chunks;
   queue-growth bound).
 - **X7.3:** leak test (fd count before/after a stream outlives the body →
