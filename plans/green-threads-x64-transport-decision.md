@@ -196,9 +196,117 @@ BUILD-DEBUG-PLAYBOOKS.md:173-210):
     TUs (the X1 verification technique) since the docker probe cannot compile green
     TUs until X5.
 
+## Addendum 1 — step-1 audit result: RESERVE r12 (2026-12-09)
+
+Audit verdict: **r12**. rbx is structurally DISQUALIFIED — it is a per-call
+convention register with no callee-save destination for its roles:
+- `kJavaScriptCallExtraArg1Register` is in `DefaultJSRegisterArray` — the 4th
+  JS-call param register (interface-descriptors-inl.h:45-50, :470).
+- `CallRuntime` loads the function address into rbx on EVERY runtime call
+  (macro-assembler-x64.cc:1435, :1464) and the CEntry input contract IS rbx
+  ("rbx: pointer to C function", builtins-x64.cc:4200, consumed :4232).
+- wasm `GpParamRegisters` includes rbx (interpreter-builtins-x64.cc:494).
+- ~100+ literal sites; reserving it would require redesigning the JS-call and
+  runtime-call ABIs. `kJSCallerSaved` already lists rbx as caller-saved in JS
+  (reglist-x64.h:20-23) — r12 is NOT in the list.
+
+r12's uses (complete literal set, grep-verified):
+- STRUCTURAL: `kInterpreterBytecodeArrayRegister` (register-x64.h:296) —
+  interpreted/baseline frames own r12 for the frame's life (builtins-x64.cc
+  :1080/:1135/:1198/:1226-1236/:1720-1783/:5401-5409; InterpreterDispatch
+  Descriptor interface-descriptors-x64-inl.h:382-386). Consequence: the
+  transport is DORMANT inside interpreted/baseline frames; JIT frames preserve
+  it (allocator-excluded); builtins preserve it (after the scratch-site moves
+  below); CEntry preserves it via the existing kOldSP wrapper (:4081-4174,
+  arm64 analogue x23 builtins-arm64.cc:4409 — no change needed).
+- Preservation skeleton EXISTS: JSEntry pushes r12 at :370, pops at :536.
+- NO reseed exclusion needed: x64 JSEntry never reseeds callee-saves (no
+  analogue of arm64's builtins-arm64.cc:980-997).
+- code-generator-x64.cc: ZERO r12 hits; no kCopyCandidates on x64 (arm64-only)
+  → checklist step 7 = N/A.
+- regexp x64: r12 is push/backup/restore around matches
+  (regexp-macro-assembler-x64.cc:43-44/:349/:1337/:1358/:1581/:1588) — no move
+  needed (unlike arm64's input_end x25→x19).
+
+Divergence hazard (dormant transport) — the ONLY execution-field consumers
+reachable while dormant (whitelist execution-state.h:110-130):
+- builtins-x64.cc:4232 — CEntry WRITES kCFunction via AsMemOperand on every
+  runtime call from a handler → would write through the bytecode-array base
+  (heap corruption). DECISION: keep kCFunction root-relative on x64 under the
+  flag (exclude from the reroute; profiling-only field, safe degradation;
+  documented deviation from arm64).
+- builtins-x64.cc:4101 — kIsOnCentralStackFlag READ, reachable via
+  interpreted-JS→wasm chains inheriting the dormant base (kOldSPRegister would
+  carry the bytecode array as "old SP"). Implementation step: gate the
+  central-stack path under green OR narrow the reroute predicate for this
+  field — decide with evidence, document the choice.
+- Not reachable while dormant: kHandler push/pop (:486/:493 — JSEntry boundary,
+  armed region), kCEntryFP/kJSEntrySP (:411/:501-508 — boundary), fast-C-call
+  slots (:4767-4787 — not execution fields), kExecutionMode read (:5035 — not
+  whitelisted).
+- GC safety: r12 is pushed at JSEntry like r13/r14 (:370); a stack-parked
+  cage-outside base has arm64 precedent (builtins-arm64.cc:986-987).
+- Fast-C-call: CallCFunction uses only kScratchRegister+rbp
+  (macro-assembler-x64.cc:4760-4794) — no conflict; the sole exception is
+  CallApiFunctionAndReturn (edit site 9 below).
+
+Complete flag-ON edit-site list (the implementation scope):
+1. register-x64.h:31-42 — ALLOC_R12(R) macro pair (mirror register-arm64.h
+   :33-49); ALIAS_REGISTER(kExecutionStateRegister, r12) near :296-323 (mirror
+   :536). kInterpreterBytecodeArrayRegister STAYS r12.
+2. macro-assembler-x64.h:513-516 — AsMemOperand execution-field reroute
+   (mirror macro-assembler-arm64-inl.h:40-60) with kCFunction excluded
+   (root-relative) + the kIsOnCentralStackFlag predicate decision.
+3. builtins-x64.cc:399-407 region — JSEntry arming from the 7th-arg STACK slot
+   (E2) after entry-frame build; skeleton at :370/:536.
+4. builtins-x64.cc:691-695 — RunMicrotasks trampoline arm from kCArgRegs[2].
+5. builtins-x64.cc:4180+ — CEntry preserve (InitializeRootRegister(bool)
+   analogue, macro-assembler-x64.h:672-679; reconcile arch-neutral caller
+   code-generator.cc:338-339 + linkage.h:71/:256-258); kOldSP wrapper unchanged;
+   hazard sites :4101/:4232 per the divergence analysis.
+6. builtins-x64.cc:1566/:2436-2440/:2519/:2703-2705 — move r12 builtin-local
+   scratch to caller-saved (4 sites).
+7. liftoff-assembler-defs.h:34-35 — drop r12 from kLiftoffAssemblerGpCacheRegs
+   under the flag (9 remain; count is dynamic — liftoff-compiler.cc:1115
+   .Count(), liftoff-register.h:123 .last()=r15 unaffected; ia32 runs on 5;
+   arm64 precedent is a plain drop, no substitute); :41 — move
+   kLiftoffFrameSetupFunctionReg out of r12 (constraints: dest ∉
+   kGpParamRegisters per assert liftoff-assembler-x64-inl.h:203-206, ∉
+   {r15,rsi,r13,r14,rbp} per defs:158-161; update builtins-x64.cc:3190-3202 +
+   liftoff-assembler-x64-inl.h:209-211).
+8. baseline-assembler-x64-inl.h:25 — drop r12 from the baseline mini-allocator
+   scratch list (:43).
+9. macro-assembler-x64.cc:5002/:5020-5026/:5073-5085 — CallApiFunctionAndReturn:
+   spill/restore incoming r12 (clobbers with NO restore today; arm64 had free
+   x19 — macro-assembler-arm64.cc:4916; callers builtins-x64.cc:4640/:4815).
+10. macro-assembler-x64{.h,-inl.h,.cc} — InitializeExecutionStateRegister +
+    Load/StoreExecutionField (mirror macro-assembler-arm64-inl.h:1211-1278,
+    macro-assembler-arm64.cc:2157-2180); serial fast path = root-relative TLT
+    offset add (byte-identical when the flag is OFF); kIsGreenThread bit branch
+    (globals.h:2576-2592); arming = PURE LOAD, never CallCFunction (invariant
+    3).
+11. NO edits: reseed exclusion (no x64 analogue), regexp (wrapper-safe), copy
+    candidates (arm64-only), deoptimizer.cc:1321-1329/:1729-1737 (arch-neutral
+    — compiles once the alias exists).
+12. features.gypi:568-570 x64 gate STAYS OFF (X5's job). Flag-OFF x64 builds
+    must be byte-identical via the ALLOC-macro pattern.
+13. Risk/verify items: backend tolerance of r12 as a NON-allocatable descriptor
+    register (interface-descriptors-x64-inl.h:382-386,
+    interface-descriptors-inl.h:468-471 — kRootRegister is the fixed-descriptor
+    precedent); wasm kGpParamRegisters membership check for the frame-setup
+    destination; residual literal-r12 scratch audit across builtins (the 13
+    builtins-x64.cc hits are the complete literal set per the audit grep).
+
+Main-agent spot-checks at HEAD f24ab954b51 (audit trusted, verified):
+register-x64.h:31-42 allocatable list ✓ (rbx :33, r12 :41); builtins-x64.cc:370
+pushq(r12) ✓; no GreenJSEntry symbol in src/builtins ✓ (arm64 arming lives in
+flag-ON regions builtins-arm64.cc:688/:980/:4510 — x64 mirrors inside its own
+flag-ON regions); zero V8_ENABLE_GREEN_WORKER_EXECUTION_STATE hits in any x64
+.cc file ✓ (surface is arch-neutral C++ + arm64-only pre-X2, as expected).
+
 ## Open items
 
-- Register choice: step-1 audit decides {rbx, r12}.
+- Register choice: RESOLVED — r12 (Addendum 1).
 - macOS x64: out of scope (port plan :14-16). (a) is arch-pure, so it would work if
   macOS x64 ever enters scope.
 - Design-A migration (own-heap isolates) remains the main green-threads arc per
