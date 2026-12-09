@@ -232,3 +232,42 @@ if it fires: bisect (preceding-gate), ASAN (decisive/expensive), X7.3a fix C sub
   race FAIL -- the T3 post-close probe races the bridge's auto-'close' notify; the
   gate now codifies BOTH faithful outcomes: permissive value OR honest "is closed"
   throw; write stays deterministic green-realm TypeError).
+
+## Addendum — instrumented soak run 16 ABORT, diagnostic decoded (2026-12-09)
+
+Base-rate suite loop (registry-armed build): **15/16 clean, run 16 SUITE_FAILED** —
+`proxy:4-embodies-parallel-backpressure` rc=134 again. The chained terminate handler
+FIRED with the full diagnostic (preserved log /tmp/gt_suite_fail_proxy_4-embodies-parallel-backpressure.log):
+
+```
+GT-REQ-CANARY-FAIL site=terminate-in-wait req=0x799248c700 bad_mask=0 kind=2
+  is_construct=0 method_id=0 instance_id=1 done=0 ok=1 promise_pending=0 bridge_id=0
+  gt=0x79931ac500 sched=0x10b0fc900 is_persist=0 set=0x0
+```
+
+Decoded readings:
+- **No `site=inflight-delete` line** → no delete site caught red-handed; the deleter-cooperation
+  registry saw no in-flight delete. The UAF-by-the-10-sites hypothesis is NOT confirmed.
+- **bad_mask=0** → all four canaries intact (head +0, canary_mtx +128, canary_cv +248 per the
+  struct layout at :773-803; sizeof(req) > 256 so the dump is truncated — +248 is canary_cv, not tail).
+  Not a boundary overflow.
+- `method_name = "write"` (dump +055), kind=2 (kInstanceCall), one-shot topology (is_persist=0,
+  set=0x0) → the aborted RPC was a body's proxy `write()` instance call.
+- `ok=1 done=0` = torn read inside the servicer's completion window (servicer sets ok then
+  done=true under req->mtx at :3440-3444; diagnostic reads scalars without the lock).
+- **Foreign pattern in the (mtx, cv) region**: +136..+199 (std::mutex, 64B) contains
+  `5a 54 55 4d` ("ZTUM") x4 + `ff ff ff ff ff ff ff ff` + `0x86b73877` sign-extended;
+  +200..+247 (std::condition_variable, 48B) contains `45 4e 4f 43` ("ENOC"),
+  `0x8000000000000000`, and **`0x799248c788` = req+0x88 = &req->mtx (a self-pointer to the mutex)**.
+  "ZTUM"/"ENOC" appear nowhere in src/, lib/, deps/v8/src/, or the binary's strings.
+  UNRESOLVED: either (a) these are legitimate pthread_mutex_t/pthread_cond_t internals on this
+  macOS (→ cond region intact → EINVAL has another cause, e.g. mutex destroyed under a live cond),
+  or (b) a foreign writer overwrote the completion pair (canaries bracket it only at struct
+  distance, so an in-region overwrite leaves them intact).
+- DECISIVE NEXT EXPERIMENT (cheap): a small C++ program constructing std::mutex +
+  std::condition_variable on this machine, hexdumping both, comparing byte patterns against
+  the dump above. (a) → pivot to mutex-destroyed hypotheses; (b) → hunt the writer (watchpoint
+  under suite repro, or ASAN).
+
+Rate note: instrumented build ~6% (1/16) vs historical ~50% base — the registry/canary build
+may have shifted timing (or the race is genuinely rarer); NOT claiming fixed, instrumentation ARMED.
