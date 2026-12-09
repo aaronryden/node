@@ -936,7 +936,7 @@ static void EmbRpcReqWaitFailDiag(GreenEmbRpcRequest* req, const char* site,
   fprintf(stderr,
           "GT-REQ-WAIT-FAIL site=%s why=%s rc=%d (ETIMEDOUT=%d) "
           "abstime={sec=%lld,nsec=%ld}@%p req=%p bad_mask=%u done=%d "
-          "kind=%u method_id=%u thread=%p\n",
+          "kind=%u method_id=%u thread=%#llx\n",
           site, why, rc, ETIMEDOUT,
           static_cast<long long>(ts->tv_sec),
           static_cast<long>(ts->tv_nsec),
@@ -945,7 +945,7 @@ static void EmbRpcReqWaitFailDiag(GreenEmbRpcRequest* req, const char* site,
           static_cast<int>(req->done),
           static_cast<unsigned>(req->kind),
           static_cast<unsigned>(req->method_id),
-          static_cast<const void*>(pthread_self()));
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pthread_self())));
   fflush(stderr);
   // Hexdump + abort (the diagnostic IS the exit -- same discipline as the
   // canary failure path).
@@ -2216,9 +2216,9 @@ static v8::Local<v8::Value> EmbRpcClassifyArg(
         EmbRpcRegisterHandler(green, gctx, arg.As<v8::Function>());
     v8::Local<v8::Object> marker = v8::Object::New(green);
     marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "kind"),
-                v8::String::NewFromUtf8Literal(green, "handler"));
+                v8::String::NewFromUtf8Literal(green, "handler")).FromMaybe(false);
     marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "id"),
-                v8::Number::New(green, static_cast<double>(id)));
+                v8::Number::New(green, static_cast<double>(id))).FromMaybe(false);
     return marker;
   }
   if (arg->IsObject()) {
@@ -2235,9 +2235,9 @@ static v8::Local<v8::Value> EmbRpcClassifyArg(
         if (EmbRpcInstanceCache().find(id) != EmbRpcInstanceCache().end()) {
           v8::Local<v8::Object> marker = v8::Object::New(green);
           marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "kind"),
-                      v8::String::NewFromUtf8Literal(green, "instance"));
+                      v8::String::NewFromUtf8Literal(green, "instance")).FromMaybe(false);
           marker->Set(gctx, v8::String::NewFromUtf8Literal(green, "id"),
-                      v8::Number::New(green, static_cast<double>(id)));
+                      v8::Number::New(green, static_cast<double>(id))).FromMaybe(false);
           return marker;
         }
       }
@@ -2257,7 +2257,7 @@ static bool EmbRpcSerializeRpcArgs(v8::Isolate* green,
   for (uint32_t i = 0; i < raw_argv->Length(); i++) {
     v8::Local<v8::Value> a;
     if (!raw_argv->Get(gctx, i).ToLocal(&a)) a = v8::Undefined(green);
-    classified->Set(gctx, i, EmbRpcClassifyArg(green, gctx, a));
+    classified->Set(gctx, i, EmbRpcClassifyArg(green, gctx, a)).FromMaybe(false);
   }
   return GreenSerializeValue(green, gctx, classified, qm, err);
 }
@@ -2321,7 +2321,7 @@ static void GreenEmbRpcInstanceNotifyCb(const FunctionCallbackInfo<Value>& args)
       v8::HandleScope hs(emb);
       v8::Local<v8::Array> classified = v8::Array::New(emb);
       for (uint32_t i = 0; i < args.Length(); i++)
-        classified->Set(nctx, i, args[i]);
+        classified->Set(nctx, i, args[i]).FromMaybe(false);
       GreenQueuedMessage qm;
       std::string serr;
       if (GreenSerializeValue(emb, nctx, classified, &qm, &serr)) {
@@ -2470,7 +2470,10 @@ static uint64_t EmbRpcRegisterObject(
               .ToLocalChecked(),
           wrapper};
       v8::Local<v8::Value> sub_ret;
-      on_v.As<v8::Function>()->Call(ctx, obj, 2, argv).ToLocal(&sub_ret);
+      // ToLocal's bool is consumed, not branched on: the documented failure
+      // signal is the empty sub_ret itself (best-effort, see below).
+      [[maybe_unused]] bool sub_ret_ok =
+          on_v.As<v8::Function>()->Call(ctx, obj, 2, argv).ToLocal(&sub_ret);
       // A failed subscribe (empty sub_ret / caught throw) leaves the binding
       // queued-but-unreachable: the notify simply never fires (best-effort,
       // documented). The scoped TryCatch keeps a throwing 'on' from leaking
@@ -2502,21 +2505,21 @@ static v8::Local<v8::Object> EmbRpcMakeInstanceMarker(
     bool registered_new) {
   v8::Local<v8::Object> marker = v8::Object::New(emb);
   marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "instance"));
+              v8::String::NewFromUtf8Literal(emb, "instance")).FromMaybe(false);
   marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
-              v8::Number::New(emb, static_cast<double>(id)));
+              v8::Number::New(emb, static_cast<double>(id))).FromMaybe(false);
   if (registered_new) {
     marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "ctor"),
                 v8::String::NewFromUtf8(emb, ctor.c_str(),
                                         v8::NewStringType::kNormal)
-                    .ToLocalChecked());
+                    .ToLocalChecked()).FromMaybe(false);
     v8::Local<v8::Array> names_arr = v8::Array::New(emb);
     for (size_t i = 0; i < names.size(); i++)
       names_arr->Set(ctx, static_cast<uint32_t>(i),
                      v8::String::NewFromUtf8(
                          emb, names[i].c_str(), v8::NewStringType::kNormal)
-                         .ToLocalChecked());
-    marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "names"), names_arr);
+                         .ToLocalChecked()).FromMaybe(false);
+    marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "names"), names_arr).FromMaybe(false);
   }
   return marker;
 }
@@ -2590,9 +2593,9 @@ static bool EmbRpcClassifySpawnArg(
         EmbRpcRegisterFunction(emb, value, v8::Undefined(emb));
     v8::Local<v8::Object> marker = v8::Object::New(emb);
     marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-                v8::String::NewFromUtf8Literal(emb, "fn"));
+                v8::String::NewFromUtf8Literal(emb, "fn")).FromMaybe(false);
     marker->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
-                v8::Number::New(emb, static_cast<double>(id)));
+                v8::Number::New(emb, static_cast<double>(id))).FromMaybe(false);
     *marker_out = marker;
     return true;
   }
@@ -2702,7 +2705,7 @@ static void GreenEmbRpcHandlerCb(const FunctionCallbackInfo<Value>& args) {
   v8::Local<v8::Array> classified = v8::Array::New(emb);
   for (int i = 0; i < args.Length(); i++)
     classified->Set(ctx, static_cast<uint32_t>(i),
-                    EmbRpcEmbSideClassifyArg(emb, ctx, args[i], b->affinity));
+                    EmbRpcEmbSideClassifyArg(emb, ctx, args[i], b->affinity)).FromMaybe(false);
   GreenQueuedMessage qm;
   std::string serr;
   if (GreenSerializeValue(emb, ctx, classified, &qm, &serr)) {
@@ -2768,7 +2771,7 @@ static bool EmbRpcPostBindArgs(v8::Isolate* emb, v8::Local<v8::Context> ctx,
           wcache.emplace(hid, v8::Global<v8::Function>(emb, wrapper));
         }
       }
-      argv->Set(ctx, i, wrapper);
+      argv->Set(ctx, i, wrapper).FromMaybe(false);
     } else if (kind_s == "instance") {
       v8::Local<v8::Value> id_v;
       if (!obj->Get(ctx, v8::String::NewFromUtf8Literal(emb, "id"))
@@ -2787,7 +2790,7 @@ static bool EmbRpcPostBindArgs(v8::Isolate* emb, v8::Local<v8::Context> ctx,
         }
         real = v8::Local<v8::Object>::New(emb, it->second->obj);
       }
-      argv->Set(ctx, i, real);
+      argv->Set(ctx, i, real).FromMaybe(false);
     }
   }
   return true;
@@ -2814,36 +2817,36 @@ static v8::Local<v8::Object> EmbRpcDescribe(v8::Isolate* emb,
   if (value->IsFunction()) {
     uint32_t id = EmbRpcRegisterFunction(emb, value, recv);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "fn"));
+              v8::String::NewFromUtf8Literal(emb, "fn")).FromMaybe(false);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
-              v8::Number::New(emb, static_cast<double>(id)));
+              v8::Number::New(emb, static_cast<double>(id))).FromMaybe(false);
     return desc;
   }
   if (!value->IsObject() && !value->IsSymbol()) {
     // Primitives (except symbols, which do not clone) are always cloneable.
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "value"));
-    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "v"), value);
+              v8::String::NewFromUtf8Literal(emb, "value")).FromMaybe(false);
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "v"), value).FromMaybe(false);
     return desc;
   }
   GreenQueuedMessage qm;
   std::string err;
   if (GreenSerializeValue(emb, ctx, value, &qm, &err)) {
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "value"));
-    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "v"), value);
+              v8::String::NewFromUtf8Literal(emb, "value")).FromMaybe(false);
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "v"), value).FromMaybe(false);
     return desc;
   }
   if (depth >= kEmbRpcDescribeDepth || !value->IsObject()) {
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "unsupported"));
+              v8::String::NewFromUtf8Literal(emb, "unsupported")).FromMaybe(false);
     return desc;
   }
   v8::Local<v8::Object> vobj = value.As<v8::Object>();
   v8::Local<v8::Array> names;
   if (!vobj->GetPropertyNames(ctx).ToLocal(&names)) {
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "unsupported"));
+              v8::String::NewFromUtf8Literal(emb, "unsupported")).FromMaybe(false);
     return desc;
   }
   v8::Local<v8::Array> entries = v8::Array::New(emb);
@@ -2855,13 +2858,13 @@ static v8::Local<v8::Object> EmbRpcDescribe(v8::Isolate* emb,
     v8::Local<v8::Object> sub = EmbRpcDescribe(emb, ctx, child, depth + 1, vobj);
     if (sub.IsEmpty()) continue;
     v8::Local<v8::Object> entry = v8::Object::New(emb);
-    entry->Set(ctx, v8::String::NewFromUtf8Literal(emb, "key"), key);
-    entry->Set(ctx, v8::String::NewFromUtf8Literal(emb, "d"), sub);
-    entries->Set(ctx, i, entry);
+    entry->Set(ctx, v8::String::NewFromUtf8Literal(emb, "key"), key).FromMaybe(false);
+    entry->Set(ctx, v8::String::NewFromUtf8Literal(emb, "d"), sub).FromMaybe(false);
+    entries->Set(ctx, i, entry).FromMaybe(false);
   }
   desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-            v8::String::NewFromUtf8Literal(emb, "object"));
-  desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "entries"), entries);
+            v8::String::NewFromUtf8Literal(emb, "object")).FromMaybe(false);
+  desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "entries"), entries).FromMaybe(false);
   return desc;
 }
 
@@ -3133,20 +3136,20 @@ static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
         &ctor, &registered_new);
     v8::Local<v8::Object> desc = v8::Object::New(emb);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "instance"));
+              v8::String::NewFromUtf8Literal(emb, "instance")).FromMaybe(false);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
-              v8::Number::New(emb, static_cast<double>(id)));
+              v8::Number::New(emb, static_cast<double>(id))).FromMaybe(false);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "ctor"),
               v8::String::NewFromUtf8(emb, ctor.c_str(),
                                       v8::NewStringType::kNormal)
-                  .ToLocalChecked());
+                  .ToLocalChecked()).FromMaybe(false);
     v8::Local<v8::Array> names_arr = v8::Array::New(emb);
     for (size_t i = 0; i < names.size(); i++)
       names_arr->Set(ctx, static_cast<uint32_t>(i),
                      v8::String::NewFromUtf8(
                          emb, names[i].c_str(), v8::NewStringType::kNormal)
-                         .ToLocalChecked());
-    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "names"), names_arr);
+                         .ToLocalChecked()).FromMaybe(false);
+    desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "names"), names_arr).FromMaybe(false);
     GreenQueuedMessage rqm;
     std::string serr;
     if (!GreenSerializeValue(emb, ctx, desc, &rqm, &serr)) {
@@ -3411,9 +3414,9 @@ static void EmbRpcServiceInstanceCall(v8::Isolate* emb,
     // Registry-known object -> instance marker (id only).
     v8::Local<v8::Object> desc = v8::Object::New(emb);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
-              v8::String::NewFromUtf8Literal(emb, "instance"));
+              v8::String::NewFromUtf8Literal(emb, "instance")).FromMaybe(false);
     desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "id"),
-              v8::Number::New(emb, static_cast<double>(known_id)));
+              v8::Number::New(emb, static_cast<double>(known_id))).FromMaybe(false);
     GreenQueuedMessage rqm;
     std::string serr;
     if (!GreenSerializeValue(emb, ctx, desc, &rqm, &serr)) {
@@ -3531,7 +3534,7 @@ static void EmbRpcInvokeTickCallbackSafely(v8::Isolate* emb,
   }
   v8::TryCatch tc(emb);
   tick_v.As<v8::Function>()->Call(nt_ctx, proc_v.As<v8::Object>(), 0,
-                                  nullptr);
+                                  nullptr).FromMaybe(v8::Local<v8::Value>());
   if (tc.HasCaught()) {
     v8::String::Utf8Value m(emb, tc.Exception());
     fprintf(stderr, "[green-threads] %s: process._tickCallback threw: %s\n",
@@ -3573,7 +3576,7 @@ static void EmbRpcDestroyPass(Isolate* emb) {
       {
         v8::TryCatch tc(emb);
         if (obj->Get(ctx, key).ToLocal(&dv) && dv->IsFunction()) {
-          dv.As<v8::Function>()->Call(ctx, obj, 0, nullptr);
+          dv.As<v8::Function>()->Call(ctx, obj, 0, nullptr).FromMaybe(v8::Local<v8::Value>());
         }
         // tc: fire-and-forget -- a throwing destroy() skips this entry's
         // Call, but the Global still releases below (the entry is dying
@@ -3868,7 +3871,7 @@ static v8::Local<v8::Object> EmbRpcBuildInstanceProxy(
                v8::String::NewFromUtf8(green, name.c_str(),
                                        v8::NewStringType::kNormal)
                    .ToLocalChecked(),
-               fn);
+               fn).FromMaybe(false);
   }
   auto entry = std::make_unique<GreenEmbRpcInstanceCacheEntry>();
   entry->proxy_p.Reset(green, proxy);
@@ -3930,7 +3933,7 @@ static v8::Local<v8::Object> EmbRpcBuildInstanceProxy(
             green,
             reinterpret_cast<void*>(static_cast<uintptr_t>(instance_id)));
         v8::Local<v8::Value> reg_argv[2] = { proxy, held };
-        register_v.As<v8::Function>()->Call(gctx, finreg_v, 2, reg_argv);
+        register_v.As<v8::Function>()->Call(gctx, finreg_v, 2, reg_argv).FromMaybe(v8::Local<v8::Value>());
       }
     }
   }
@@ -4105,7 +4108,7 @@ static void GreenEmbRpcInstanceCallTrampoline(
   v8::Local<v8::Array> argv_arr = v8::Array::New(green);
   for (int i = 0; i < args.Length(); i++)
     argv_arr->Set(gctx, static_cast<uint32_t>(i),
-                  args[static_cast<size_t>(i)]);
+                  args[static_cast<size_t>(i)]).FromMaybe(false);
   auto* req = new GreenEmbRpcRequest();
   req->kind = GreenEmbRpcRequest::kInstanceCall;
   req->instance_id = instance_id;
@@ -4236,7 +4239,7 @@ static void EmbRpcInvokeHandlerWork(GreenEmbRpcCallWork* w,
       if (!bad) {
         v8::TryCatch tc(iso);
         fn->Call(rctx, rctx->Global(), static_cast<int>(argv.size()),
-                 argv.data());
+                 argv.data()).FromMaybe(v8::Local<v8::Value>());
         if (tc.HasCaught()) {
           v8::String::Utf8Value m(iso, tc.Exception());
           fprintf(stderr, "green object RPC: handler threw: %s\n",
@@ -4249,7 +4252,7 @@ static void EmbRpcInvokeHandlerWork(GreenEmbRpcCallWork* w,
   }
   // Error-delivery path (serialize_error / marker failure).
   v8::TryCatch tc(iso);
-  fn->Call(rctx, rctx->Global(), static_cast<int>(argv.size()), argv.data());
+  fn->Call(rctx, rctx->Global(), static_cast<int>(argv.size()), argv.data()).FromMaybe(v8::Local<v8::Value>());
   if (tc.HasCaught()) {
     v8::String::Utf8Value m(iso, tc.Exception());
     fprintf(stderr, "green object RPC: handler threw (error delivery): %s\n",
@@ -4426,7 +4429,7 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   v8::Local<v8::Array> argv_arr = v8::Array::New(green);
   for (int i = 0; i < args.Length(); i++)
     argv_arr->Set(gctx, static_cast<uint32_t>(i),
-                  args[static_cast<size_t>(i)]);
+                  args[static_cast<size_t>(i)]).FromMaybe(false);
   auto* req = new GreenEmbRpcRequest();
   req->kind = GreenEmbRpcRequest::kCall;
   req->method_id = method_id;
@@ -4603,7 +4606,7 @@ static v8::Local<v8::Value> EmbRpcBuildGreen(v8::Isolate* green,
       v8::Local<v8::Value> child = EmbRpcBuildGreen(
           green, gctx, sub_v.As<v8::Object>(), key_s.c_str());
       if (child.IsEmpty()) return v8::Local<v8::Value>();
-      obj->Set(gctx, key_v, child);
+      obj->Set(gctx, key_v, child).FromMaybe(false);
     }
     return obj;
   }
@@ -5957,7 +5960,7 @@ static void GreenAsyncResolveFulfilled(const FunctionCallbackInfo<Value>& args) 
       v8::Local<v8::Context>::New(data->isolate, data->caller_ctx_p);
   v8::Local<v8::Promise::Resolver> resolver =
       v8::Local<v8::Promise::Resolver>::New(data->isolate, data->caller_resolver_p);
-  resolver->Resolve(rctx, args[0]);
+  resolver->Resolve(rctx, args[0]).FromMaybe(false);
   // The body promise has settled and disowned this reaction, so nothing else
   // references data now: release the rooted handles and free the call data.
   data->caller_resolver_p.Reset();
@@ -5971,7 +5974,7 @@ static void GreenAsyncResolveRejected(const FunctionCallbackInfo<Value>& args) {
       v8::Local<v8::Context>::New(data->isolate, data->caller_ctx_p);
   v8::Local<v8::Promise::Resolver> resolver =
       v8::Local<v8::Promise::Resolver>::New(data->isolate, data->caller_resolver_p);
-  resolver->Reject(rctx, args[0]);
+  resolver->Reject(rctx, args[0]).FromMaybe(false);
   data->caller_resolver_p.Reset();
   data->caller_ctx_p.Reset();
   delete data;
@@ -6666,7 +6669,7 @@ static bool GreenTimerDeliver(uint64_t timer_id, v8::Isolate* iso,
     }
     v8::TryCatch tc(tw->iso);
     cb->Call(tctx, tctx->Global(), static_cast<int>(argv.size()),
-             argv.data());
+             argv.data()).FromMaybe(v8::Local<v8::Value>());
     if (tc.HasCaught()) {
       v8::String::Utf8Value m(tw->iso, tc.Exception());
       fprintf(stderr, "green timer: callback threw: %s\n",
@@ -6831,11 +6834,11 @@ static void GreenIoComplete(uv_work_t* req, int status) {
       std::string msg = std::string("green_threads gtRead: ") + std::string(strerror(code));
       res->Reject(ctx, v8::Exception::Error(
           v8::String::NewFromUtf8(g_green_isolate, msg.c_str(),
-                                  v8::NewStringType::kNormal).ToLocalChecked()));
+                                  v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
     } else {
       std::string contents(w->buf, w->len);
       res->Resolve(ctx, v8::String::NewFromUtf8(g_green_isolate, contents.c_str(),
-                                                v8::NewStringType::kNormal).ToLocalChecked());
+                                                v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
     }
   }
   ::free(w->buf);
@@ -7186,7 +7189,7 @@ static GreenCallData* SetupAndRunGreenAsyncBody(Isolate* emb, Local<Context> emb
       Local<Value> ty = v8::Exception::TypeError(String::NewFromUtf8(
           emb, "green_threads body must be an async function",
           v8::NewStringType::kNormal).ToLocalChecked());
-      resolver->Reject(rctx, ty);
+      resolver->Reject(rctx, ty).FromMaybe(false);
       return data;
     }
     g_green_driving_body = prior_driving;
@@ -7491,12 +7494,12 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
               res->Reject(bctx, v8::Exception::Error(
                   v8::String::NewFromUtf8(iso, msg.c_str(),
                                           v8::NewStringType::kNormal)
-                                              .ToLocalChecked()));
+                                              .ToLocalChecked())).FromMaybe(false);
             } else {
               std::string contents(rd->buf, rd->len);
               res->Resolve(bctx, v8::String::NewFromUtf8(
                   iso, contents.c_str(), v8::NewStringType::kNormal)
-                                      .ToLocalChecked());
+                                      .ToLocalChecked()).FromMaybe(false);
             }
           }
           // Publish `consumed` (the driver is done touching rd's resolver root).
@@ -7593,14 +7596,14 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                 qm.shared_array_buffers = std::move(slot->sabs);
                 v8::Local<v8::Value> out;
                 if (ConduitDeserializeMsg(iso, rctx, qm, &out)) {
-                  res->Resolve(rctx, out);
+                  res->Resolve(rctx, out).FromMaybe(false);
                 } else {
                   res->Reject(
                       rctx,
                       v8::Exception::Error(v8::String::NewFromUtf8(
                           iso,
                           "green promise RPC: result deserialization failed",
-                          v8::NewStringType::kNormal).ToLocalChecked()));
+                          v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
                 }
               } else {
                 // Faithful-Error convention of the RPC surface: a plain Error
@@ -7613,7 +7616,7 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
                     rctx,
                     v8::Exception::Error(v8::String::NewFromUtf8(
                         iso, msg.c_str(), v8::NewStringType::kNormal)
-                                             .ToLocalChecked()));
+                                             .ToLocalChecked())).FromMaybe(false);
               }
             }
             entry->resolver_p.Reset();
@@ -8202,7 +8205,7 @@ static GreenCallData* SetupAndRunAsyncBody(Isolate* emb, Local<Context> ctx,
             "green_threads body must be an async function",
             v8::NewStringType::kNormal).ToLocalChecked());
     Local<Context> rctx = Local<Context>::New(emb, data->caller_ctx_p);
-    Local<Promise::Resolver>::New(emb, data->caller_resolver_p)->Reject(rctx, ty);
+    Local<Promise::Resolver>::New(emb, data->caller_resolver_p)->Reject(rctx, ty).FromMaybe(false);
     return data;
   }
   // Chain fulfill/reject reactions onto the body promise so its settled
@@ -8940,7 +8943,7 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
           v8::Context::Scope rctx_scope(rctx);
           resolver->Reject(rctx,
                            ReconstructError(isolate, datas[i]->settle_err_name,
-                                            datas[i]->settle_err_msg));
+                                            datas[i]->settle_err_msg)).FromMaybe(false);
         } else {
           GreenValueCopier copier;
           copier.src = green_isolate_ret;
@@ -8963,9 +8966,9 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
           // so the JS caller's await throws the real error instead of
           // resolving with it.
           if (rejected)
-            resolver->Reject(rctx, resolved_val);
+            resolver->Reject(rctx, resolved_val).FromMaybe(false);
           else
-            resolver->Resolve(rctx, resolved_val);
+            resolver->Resolve(rctx, resolved_val).FromMaybe(false);
         }
       }
       results->Set(ctx, i, resolver->GetPromise()).Check();
@@ -9185,8 +9188,8 @@ static void PersistResolveCallerFromIR(GreenCallData* d) {
     } else {
       ev = Undefined(emb);
     }
-    if (d->settle_is_error) resolver->Reject(rctx, ev);
-    else resolver->Resolve(rctx, ev);
+    if (d->settle_is_error) resolver->Reject(rctx, ev).FromMaybe(false);
+    else resolver->Resolve(rctx, ev).FromMaybe(false);
   }
   // Emb-side root release happens HERE (main owns the emb handles); the
   // worker's final `delete d` then disposes only already-empty Persistents.
@@ -9279,11 +9282,11 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         if (rd->err != 0) {
           std::string msg = std::string("green_threads gtRead: ") + std::string(strerror(rd->err));
           res->Reject(bctx, v8::Exception::Error(
-              String::NewFromUtf8(iso, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+              String::NewFromUtf8(iso, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
         } else {
           std::string contents(rd->buf, rd->len);
           res->Resolve(bctx, String::NewFromUtf8(iso, contents.c_str(),
-                                               v8::NewStringType::kNormal).ToLocalChecked());
+                                               v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
         }
         rd->green_resolver_p.Reset();
         rd->consumed.store(true, std::memory_order_release);
@@ -9332,7 +9335,7 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
                 // isolate via ReconstructError -- real name + message, not {}.
                 // Opposite of EOF (which resolves null so the read loop breaks).
                 res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
-                    iso, rd.payload.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+                    iso, rd.payload.c_str(), v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
               } else {
                 // Graceful close: reject with a plain-data STRING (not an Error):
                 // the green->embedding CopyValueAcross structured copy drops an
@@ -9340,13 +9343,13 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
                 // byte-for-byte, so the caller's await throws the exact reason.
                 res->Reject(bctx, v8::String::NewFromUtf8(
                     iso, "conduit endpoint closed while conn.read() was parked",
-                    v8::NewStringType::kNormal).ToLocalChecked());
+                    v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
               }
             } else if (rd.eof) {
-              res->Resolve(bctx, v8::Null(iso));
+              res->Resolve(bctx, v8::Null(iso)).FromMaybe(false);
             } else {
               res->Resolve(bctx, v8::String::NewFromUtf8(
-                  iso, rd.payload.c_str(), v8::NewStringType::kNormal).ToLocalChecked());
+                  iso, rd.payload.c_str(), v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
             }
           }
           rd.w->green_resolver_p.Reset();
@@ -9422,14 +9425,14 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
               qm.shared_array_buffers = std::move(slot->sabs);
               v8::Local<v8::Value> out;
               if (ConduitDeserializeMsg(eiso, rctx, qm, &out)) {
-                res->Resolve(rctx, out);
+                res->Resolve(rctx, out).FromMaybe(false);
               } else {
                 res->Reject(
                     rctx,
                     v8::Exception::Error(v8::String::NewFromUtf8(
                         eiso,
                         "green promise RPC: result deserialization failed",
-                        v8::NewStringType::kNormal).ToLocalChecked()));
+                        v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
               }
             } else {
               // Faithful-Error convention of the RPC surface: a plain Error
@@ -9442,7 +9445,7 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
                   rctx,
                   v8::Exception::Error(v8::String::NewFromUtf8(
                       eiso, msg.c_str(), v8::NewStringType::kNormal)
-                                           .ToLocalChecked()));
+                                           .ToLocalChecked())).FromMaybe(false);
             }
           };
           if (eiso != iso) {
@@ -9493,22 +9496,22 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
                 // ABORT/CANCEL: reject with a REAL Error(msg) so the body's
                 // await throws faithfully (same contract as the inbound abort).
                 res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
-                    iso, rd.abort_msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+                    iso, rd.abort_msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
               } else {
                 // Graceful close: reject with a plain-data STRING (mirrors the
                 // inbound closed branch).
                 res->Reject(bctx, v8::String::NewFromUtf8(
                     iso, "conduit endpoint closed while conn.recv() was pending",
-                    v8::NewStringType::kNormal).ToLocalChecked());
+                    v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
               }
             } else {
               v8::Local<v8::Value> msg;
               if (ConduitDeserializeMsg(iso, bctx, rd.qm, &msg)) {
-                res->Resolve(bctx, msg);
+                res->Resolve(bctx, msg).FromMaybe(false);
               } else {
                 res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
                     iso, "green_threads: failed to deserialize posted message",
-                    v8::NewStringType::kNormal).ToLocalChecked()));
+                    v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
               }
             }
           }
@@ -9652,18 +9655,18 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
              std::string amsg;
              if (ConduitEndpointAborted(w->endpoint_id, amsg)) {
                res->Reject(bctx, v8::Exception::Error(v8::String::NewFromUtf8(
-                   iso, amsg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+                   iso, amsg.c_str(), v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
                outbound_progressed = true;
              } else if (ConduitEndpointClosedOrGone(w->endpoint_id)) {
                // Terminal close/gone: resolve so the body's next write observes
                // the closed endpoint (FnConduitWrite -> SetFalse) and unwinds
                // gracefully -- the pre-gating behavior for this terminal state.
-               res->Resolve(bctx, v8::Undefined(iso));
+               res->Resolve(bctx, v8::Undefined(iso)).FromMaybe(false);
                outbound_progressed = true;
              } else if (cur_gen > w->parked_drain_gen) {
                // Downstream freed capacity since the park: the body's await
                // returns and its retry lands in the freed out_pipe slot.
-               res->Resolve(bctx, v8::Undefined(iso));
+               res->Resolve(bctx, v8::Undefined(iso)).FromMaybe(false);
                outbound_progressed = true;
              } else {
                // No capacity event since the park: KEEP the write parked. Not
@@ -10283,7 +10286,10 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
         EmbRpcServiceQueue(isolate);
       }
       std::this_thread::sleep_for(std::chrono::microseconds(250));
-      mutator.try_lock();
+      // The while-condition re-validates ownership every iteration: a failed
+      // attempt simply sleeps and retries, so the bool is consumed here only
+      // to satisfy [[nodiscard]] -- behavior is unchanged.
+      [[maybe_unused]] bool mutator_got = mutator.try_lock();
     }
     // Mirror ScopeMut's TLS ownership record (item-3c): the foreground-drain
     // gate reads g_tls_green_mutator_held to tell a prime-path caller (lock
@@ -10656,12 +10662,12 @@ void ConcurrentEntry(const FunctionCallbackInfo<Value>& args) {
   const bool concurrent = !timed_out.load(std::memory_order_seq_cst);
   Local<Object> report = Object::New(isolate);
   report->Set(ctx, String::NewFromUtf8(isolate, "count").ToLocalChecked(),
-              Number::New(isolate, static_cast<double>(n)));
+              Number::New(isolate, static_cast<double>(n))).FromMaybe(false);
   report->Set(ctx, String::NewFromUtf8(isolate, "concurrent").ToLocalChecked(),
-              Boolean::New(isolate, concurrent));
+              Boolean::New(isolate, concurrent)).FromMaybe(false);
   report->Set(ctx,
               String::NewFromUtf8(isolate, "results_ok").ToLocalChecked(),
-              Boolean::New(isolate, concurrent && all_reached && all_live));
+              Boolean::New(isolate, concurrent && all_reached && all_live)).FromMaybe(false);
   args.GetReturnValue().Set(report);
 }
 

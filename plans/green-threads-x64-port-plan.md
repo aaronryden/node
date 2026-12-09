@@ -438,6 +438,110 @@ or arch-gated duplicates" option resolved to *keep the X1 `#elif` seams*
 verification remains deferred to X5 (gate flip) + X6 (native CI matrix), per
 the plan's phasing.
 
+### X4.5 / X5-prep — node-side green TU x64 compile verification — SHIPPED (findings fixed)
+
+X3 compile-verified only V8's 8 green TUs (`deps/v8/src/execution`). The three NODE-side
+green TUs — `src/green_threads.cc` (11,656 lines), `src/green_conduit_endpoint.cc`
+(1,734), `src/green_threads_gc.cc` (289) — had never been compiled by an x64 front end:
+`node.gyp:975` gates them arm64-only, so they are absent from the x64 ninja graph.
+X5-prep extended X3's compdb-harvest technique to them (their rows cannot be re-invoked —
+they do not exist in the graph — so rows were MERGED instead): NODE row `src/node.cc`
+(node_lib) ∪ V8 row `deps/v8/src/execution/arguments.cc` (v8_base_without_compiler) ∪
+the arch-neutral subset of the `node.gyp:975` green-block defines ∪ forced
+`-DV8_ENABLE_GREEN_THREADS -DV8_ENABLE_GREEN_WORKER_EXECUTION_STATE`, with
+`-ferror-limit=0 -fsyntax-only`, under docker `node-x64-build:latest --platform
+linux/amd64` (QEMU), 3321-row compdb, two passes (FAITHFUL = exact harvested flags;
+DIAG adds `-Wno-error` suppressions purely to classify hard errors vs promotions).
+
+**Findings (as reported, X5-prep):**
+
+1. **F1 — hard type error (platform-specific; fails under any flags):**
+   `src/green_threads.cc:948` (in `EmbRpcReqWaitFailDiag`) cast `pthread_self()` to
+   `const void*` for the `thread=%p` field (:939). glibc `pthread_t` is `unsigned long`
+   (scalar); macOS `pthread_t` is a pointer — the cast compiled only on macOS.
+2. **F2/F3 — `-Werror=unused-result` (91 sites):** `green_threads.cc` 83 (43 `Set`,
+   19 `Reject` incl. the `Local<Resolver>::New(...)->Reject` chain at :8205, 13
+   `Resolve`, 7 `Call` incl. the `ToLocal` bool at :2473, 1 `unique_lock::try_lock`
+   `[[nodiscard]]` at :10286) + `green_conduit_endpoint.cc` 8 (2 `Call`, 5 `Reject`,
+   1 `Resolve`). The V8 API carries `V8_WARN_UNUSED_RESULT`
+   (`deps/v8/include/v8config.h:676`); the flag comes from `node.gyp:1025`
+   (`suppress_all_error_on_warn=="false"` — the default configuration) and is present
+   in the x64 graph.
+3. **F4 — `-Werror=ctad-maybe-unsupported` (4 instantiation contexts):**
+   `deps/v8/src/heap/cppgc/heap-object-header.h:357` `std::atomic_ref(...)` CTAD —
+   libstdc++ 13's `atomic_ref` lacks a deduction guide; libc++ (macOS) is clean
+   (verified). Flag from `node.gypi:33` (`clang==1`, BOTH graphs). V8's own targets
+   lack the flag, so only node-side TUs pulling the `isolate.h`/`heap.h` → cppgc chain
+   trip it (`green_threads_gc.cc` is the only one of the three).
+4. **Observation (warning-only, both platforms):** 19× `-Wmacro-redefined` — node
+   `src/util.h` `CHECK`/`UNREACHABLE`/`DCHECK_*` vs `deps/v8/src/base/logging.h`
+   redefinitions inside green_threads.cc's include graph; last-one-wins semantics.
+   Residual include-hygiene campaign (not fixed here).
+
+**try_lock verdict (:10286):** NOT a concurrency bug — the surrounding loop is
+`while (!mutator.owns_lock()) { ...; sleep 250us; mutator.try_lock(); }`: the loop
+condition re-validates ownership every iteration, so a failed attempt simply sleeps and
+retries; no code path proceeds as if the lock were held after a failed attempt. Fixed by
+explicit consumption (`[[maybe_unused]] bool`) + comment; behavior unchanged.
+
+**Fixes (as built, X4.5 — ZERO behavior change; `.Check()`/`.FromJust()`/`.ToLocalChecked()` never used):**
+
+- F1: `thread=%p` → `thread=%#llx`, argument →
+  `static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pthread_self()))` —
+  `reinterpret_cast<uintptr_t>` works from both the macOS pointer-typed `pthread_t` and
+  the Linux scalar; the format specifier matches the argument type exactly on both
+  platforms (no `-Wformat` risk either side).
+- F2/F3 Maybe<bool> sites (81): append `.FromMaybe(false)` — the file's own established
+  idiom (`green_threads.cc:5501/:5799/:5910`); `Maybe<bool>::FromMaybe` is pure
+  (`deps/v8/include/v8-maybe.h:108-110`).
+- F2/F3 MaybeLocal sites (8 `Function::Call`): append
+  `.FromMaybe(v8::Local<v8::Value>())` — pure (`deps/v8/include/v8-local-handle.h:779-781`);
+  all 8 are fire-and-forget calls under `TryCatch`/`HasCaught()` guards (errors flow
+  through the TryCatch, not the Maybe).
+- :2473 (`ToLocal` bool — `ToLocal` itself carries `V8_WARN_UNUSED_RESULT`,
+  `v8-local-handle.h:760`): consumed into `[[maybe_unused]] bool sub_ret_ok` — the
+  documented best-effort failure signal is the empty `sub_ret` itself, which the adjacent
+  comment already pins.
+- :10286: explicit consumption + comment (verdict above).
+- F4: explicit template argument `std::atomic_ref<uint16_t>(...)` — a no-op on
+  libc++/macOS; the only `atomic_ref` CTAD site in `deps/v8` (grep count 1).
+
+**Document-only residuals (X5 prerequisites / future campaigns):**
+
+1. `node.gyp:1004-1006` hardcodes `V8_TARGET_ARCH_ARM64` / `V8_HAVE_TARGET_OS` /
+   `V8_TARGET_OS_MACOS` in the green block — X5's gate flip MUST make these
+   arch-conditional (the x64 block needs `V8_TARGET_ARCH_X64`/`V8_TARGET_OS_LINUX`, or
+   drops them in favor of V8's own arch detection).
+2. **Mac graph anomaly:** `-Werror=unused-result` is ABSENT from the Dec-4 mac ninja
+   graph (`out/Release/obj/libnode.ninja` cflags) although mac `config.gypi` says
+   `suppress_all_error_on_warn: "false"` and the `node.gyp:1025` condition has existed
+   since 2025-01 (`e6f1ddf33fc`); `build.ninja` has no gyp-regenerate rule, and the mac
+   green `.o` files are dated Dec 1 — PREDATING `5405ee1e1e8` (Dec 4) which introduced
+   the flagged lines — so mac never compiled current sources under this flag. A fresh mac
+   reconfigure would very likely activate the flag on arm64 too → the X4.5 fixes protect
+   BOTH platforms. Recommended: mac reconfigure test at X5 time (full rebuild; out of
+   scope here).
+3. **Semantics upgrade = separate future campaign:** many of the 91 sites are
+   best-effort paths where Node's own idiom (`.Check()`, `src/env.cc:1805`) would upgrade
+   ignored failures to fatal — deliberately NOT done here (zero-behavior-change
+   constraint; a new crash class needs its own campaign + tests).
+4. `-Wmacro-redefined` ×19 include-hygiene campaign (finding 4).
+
+**Verification (X4.5 as built, 2026-12-09):**
+ - x64 faithful re-verify (exact X5-prep `CMD:` lines, NO diag suppressions, docker
+   `--platform linux/amd64`, fixed files md5-matched into staging): **RC=0 / 0 errors on
+   ALL THREE TUs** — `X45_NODE_TU_VERIFY fails=0` (`/tmp/gt_x45_x64_verify.log`, per-TU
+   `/tmp/gt_x45_x64_<tu>.log`; retained warnings are pre-existing classes only:
+   green_threads 50, conduit 6 deprecated, gc 0).
+ - arm64 build: `ninja -C out/Release node -j20` → **`[1088/1088] LINK node, POSTBUILDS`**,
+   0 `error:` (`/tmp/gt_x45_build.log`); all three green TUs recompiled fresh
+   (`obj/src/libnode.green_*.o`) + `heap-object-header.o` rebuilt — the mac graph builds
+   the fixed sources for the first time.
+ - Suite: `tests/green-threads-conduit/conduit_acceptance.sh` → **ALL_GREEN 30/30**, rc=0
+   (`/tmp/gt_x45_acceptance.log`).
+ - `/tmp/gt_settimeout_repro.js`: **rc=0 in BOTH modes** (default + `GT_SHARED_HEAP=1`).
+ - Zombie-clean before/after every run; tree limited to the five intended files until commit.
+
 ### X7 — Bridge async stream events into the green body (cross-cutting, arch-independent)
 
 Not an x64-port phase — it completes the green↔main boundary so a body can consume a

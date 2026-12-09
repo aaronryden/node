@@ -468,7 +468,7 @@ static void DeliverPendingMessages(GreenConduitEndpoint* ep, v8::Isolate* iso) {
     }
     v8::Local<v8::Value> argv[2] = {
         v8::Number::New(iso, static_cast<double>(ep->id)), msg};
-    fn->Call(ctx, v8::Null(iso), 2, argv);
+    fn->Call(ctx, v8::Null(iso), 2, argv).FromMaybe(v8::Local<v8::Value>());
   }
 }
 
@@ -483,7 +483,7 @@ static void FnConduitArmCb(uv_async_t* h) {
   if (!ep->drain_fn.IsEmpty() && ep->stream_active) {
     v8::Local<v8::Function> fn = v8::Local<v8::Function>::New(iso, ep->drain_fn);
     v8::Local<v8::Value> argv[1] = {v8::Number::New(iso, static_cast<double>(ep->id))};
-    fn->Call(iso->GetCurrentContext(), v8::Null(iso), 1, argv);
+    fn->Call(iso->GetCurrentContext(), v8::Null(iso), 1, argv).FromMaybe(v8::Local<v8::Value>());
   }
   // Phase A message channel: deliver any queued green->main messages (works
   // even when no res is bound -- stream_active only gates the res drain path).
@@ -1095,7 +1095,7 @@ void FnConduitRead(const v8::FunctionCallbackInfo<v8::Value>& args) {
         if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return;
         res->Reject(ctx, v8::String::NewFromUtf8(
             iso, "conduit endpoint closed while conn.read() was parked",
-            v8::NewStringType::kNormal).ToLocalChecked());
+            v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
         args.GetReturnValue().Set(res->GetPromise());
         return;
       }
@@ -1484,7 +1484,7 @@ void FnConduitRecv(const v8::FunctionCallbackInfo<v8::Value>& args) {
         if (!v8::Promise::Resolver::New(ctx).ToLocal(&res)) return;
         res->Reject(ctx, v8::String::NewFromUtf8(
             iso, "conduit endpoint closed while conn.recv() was pending",
-            v8::NewStringType::kNormal).ToLocalChecked());
+            v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
         args.GetReturnValue().Set(res->GetPromise());
         return;
       }
@@ -1505,22 +1505,22 @@ void FnConduitRecv(const v8::FunctionCallbackInfo<v8::Value>& args) {
         // Hard abort: reject with a REAL Error(msg) so the body's await throws
         // faithfully (same fidelity contract as the inbound abort branch).
         res->Reject(ctx, v8::Exception::Error(v8::String::NewFromUtf8(
-            iso, abort_msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+            iso, abort_msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
       } else {
         // Graceful close: reject with a plain-data STRING (mirrors the inbound
         // closed branch -- strings survive the settle-value copy byte-for-byte).
         res->Reject(ctx, v8::String::NewFromUtf8(
             iso, "conduit endpoint closed while conn.recv() was pending",
-            v8::NewStringType::kNormal).ToLocalChecked());
+            v8::NewStringType::kNormal).ToLocalChecked()).FromMaybe(false);
       }
     } else {
       v8::Local<v8::Value> msg;
       if (ConduitDeserializeMsg(iso, ctx, qm, &msg)) {
-        res->Resolve(ctx, msg);
+        res->Resolve(ctx, msg).FromMaybe(false);
       } else {
         res->Reject(ctx, v8::Exception::Error(v8::String::NewFromUtf8(
             iso, "green_threads: failed to deserialize posted message",
-            v8::NewStringType::kNormal).ToLocalChecked()));
+            v8::NewStringType::kNormal).ToLocalChecked())).FromMaybe(false);
       }
     }
     args.GetReturnValue().Set(res->GetPromise());
