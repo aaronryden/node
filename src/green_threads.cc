@@ -3603,6 +3603,62 @@ static void GreenEmbRpcDetachedCb(uv_async_t* handle) {
 // through g_emb_rpc_pump_cv (its 1ms timed park bounds the wake latency even
 // if a notify races the park); detached mode additionally uv_async_sends the
 // main-loop service handle.
+// X7.5 deleter-cooperation: the LIVE-REQ registry. A req is registered from
+// the moment EmbRpcRoundTrip stamps it until it returns (single exit). A
+// delete of a STILL-REGISTERED req is an in-flight delete -- the exact UAF
+// the canary first-fire suspected (destroyed cond/mutex => the EINVAL that
+// escaped cv.wait_for as std::terminate). The registry names such a delete
+// honestly (site line + scalar fields) instead of the anonymous abort.
+// Diagnostic build: the delete still proceeds -- behavior preserved, the
+// named diagnostic is printed first. Same leaked-pointer idiom as the
+// object registry; the mutex is a leaf (never nested with the queue/service/
+// object mutexes -- insert/erase happen outside those critical sections).
+static std::mutex g_emb_rpc_live_req_mtx;
+static std::unordered_set<GreenEmbRpcRequest*>* EmbRpcLiveReqs() {
+  static auto* s = new std::unordered_set<GreenEmbRpcRequest*>();
+  return s;
+}
+
+static void EmbRpcReqLiveInsert(GreenEmbRpcRequest* req) {
+  std::lock_guard<std::mutex> lk(g_emb_rpc_live_req_mtx);
+  EmbRpcLiveReqs()->insert(req);
+}
+
+static void EmbRpcReqLiveErase(GreenEmbRpcRequest* req) {
+  std::lock_guard<std::mutex> lk(g_emb_rpc_live_req_mtx);
+  EmbRpcLiveReqs()->erase(req);
+}
+
+// Replaces every caller-side `delete req;` after a round trip. If the req is
+// still registered (a waiter is inside RoundTrip on it), that is the
+// in-flight delete: name it (site + fields, plain 64-bit reads -- safe on
+// corrupted memory) then delete anyway.
+static void EmbRpcReqFree(GreenEmbRpcRequest* req, int site_line) {
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_live_req_mtx);
+    if (EmbRpcLiveReqs()->count(req) != 0) {
+      fprintf(stderr,
+              "GT-REQ-CANARY-FAIL site=inflight-delete line=%d req=%p "
+              "kind=%d ok=%d done=%d promise_pending=%d bridge_id=%llu "
+              "instance_id=%llu canary_head=%016llx canary_mtx=%016llx "
+              "canary_cv=%016llx canary_tail=%016llx\n",
+              site_line, static_cast<void*>(req), static_cast<int>(req->kind),
+              static_cast<int>(req->ok), static_cast<int>(req->done),
+              static_cast<int>(req->promise_pending),
+              static_cast<unsigned long long>(req->bridge_id),
+              static_cast<unsigned long long>(req->instance_id),
+              static_cast<unsigned long long>(req->canary_head),
+              static_cast<unsigned long long>(req->canary_mtx),
+              static_cast<unsigned long long>(req->canary_cv),
+              static_cast<unsigned long long>(req->canary_tail));
+      fflush(stderr);
+    }
+  }
+  delete req;
+}
+
+#define EMB_RPC_FREE_REQ(r) EmbRpcReqFree((r), __LINE__)
+
 static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   // X7.5 canary: stamp the magic at the chokepoint every RPC passes through
   // (all trampolines funnel here before the queue push).
@@ -3610,6 +3666,10 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   req->canary_mtx = kGreenEmbRpcCanary;
   req->canary_cv = kGreenEmbRpcCanary;
   req->canary_tail = kGreenEmbRpcCanary;
+  // X7.5 deleter-cooperation: register the live req for the whole round trip
+  // (erased before the single return below). Any delete of a still-registered
+  // req is the in-flight-delete UAF -- EmbRpcReqFree names it at the site.
+  EmbRpcReqLiveInsert(req);
   // X7.5: chain the process terminate handler once (first RPC; V8/Node are
   // fully initialized by then) so an exception escaping cv.wait_for is
   // diagnosed instead of dying anonymously.
@@ -3673,6 +3733,9 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   }
   g_tls_emb_rpc_wait_req = nullptr;
   EmbRpcReqCanaryCheck(req, "roundtrip-postwake");
+  // X7.5 deleter-cooperation: single exit -- unregister before handing the
+  // result back; the caller-side delete that follows is then NOT in-flight.
+  EmbRpcReqLiveErase(req);
   return req->ok;
 }
 
@@ -3986,7 +4049,7 @@ static void GreenEmbRpcInstanceCallTrampoline(
   GreenQueuedMessage qm;
   std::string serr;
   if (!EmbRpcSerializeRpcArgs(green, gctx, argv_arr, &qm, &serr)) {
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     std::string msg =
         "green object RPC: arguments are not cloneable (" + serr + ")";
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
@@ -3998,7 +4061,7 @@ static void GreenEmbRpcInstanceCallTrampoline(
   req->args_sabs = std::move(qm.shared_array_buffers);
   if (!EmbRpcRoundTrip(req)) {
     std::string err = req->error;
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
         green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
     args.GetReturnValue().SetUndefined();
@@ -4010,7 +4073,7 @@ static void GreenEmbRpcInstanceCallTrampoline(
   if (req->promise_pending) {
     const uint64_t bridge_id = req->bridge_id;
     GreenResumeSet* owner_set = req->set;
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     v8::Local<v8::Promise::Resolver> gp_res;
     if (!v8::Promise::Resolver::New(gctx).ToLocal(&gp_res)) {
       green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
@@ -4040,7 +4103,7 @@ static void GreenEmbRpcInstanceCallTrampoline(
   std::string derr;
   v8::Local<v8::Value> result = EmbRpcDeserializeResult(
       green, gctx, req->result_wire, req->result_sabs, &derr);
-  delete req;
+  EMB_RPC_FREE_REQ(req);
   if (result.IsEmpty()) {
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
         green, ("green object RPC: " + derr).c_str(),
@@ -4311,7 +4374,7 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   // {kind:'instance'} marker path, everything else keeps today's clone path
   // (uncloneable non-functions keep the honest throw -- H14).
   if (!EmbRpcSerializeRpcArgs(green, gctx, argv_arr, &qm, &serr)) {
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     std::string msg =
         "green require RPC: arguments are not cloneable (" + serr + ")";
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
@@ -4323,7 +4386,7 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   req->args_sabs = std::move(qm.shared_array_buffers);
   if (!EmbRpcRoundTrip(req)) {
     std::string err = req->error;
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
         green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
     args.GetReturnValue().SetUndefined();
@@ -4344,7 +4407,7 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
     // stamped onto the table entry so the settle-capture / set-close drops
     // can find this entry when the body or its set goes away.
     GreenResumeSet* owner_set = req->set;
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     v8::Local<v8::Promise::Resolver> gp_res;
     if (!v8::Promise::Resolver::New(gctx).ToLocal(&gp_res)) {
       green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
@@ -4388,7 +4451,7 @@ static void GreenEmbRpcCallTrampoline(const FunctionCallbackInfo<Value>& args) {
   std::string derr;
   v8::Local<v8::Value> result = EmbRpcDeserializeResult(
       green, gctx, req->result_wire, req->result_sabs, &derr);
-  delete req;
+  EMB_RPC_FREE_REQ(req);
   if (result.IsEmpty()) {
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
         green, ("green require RPC: " + derr).c_str(),
@@ -4517,7 +4580,7 @@ static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
   if (*u != nullptr) req->module_name.assign(*u, static_cast<size_t>(u.length()));
   if (!EmbRpcRoundTrip(req)) {
     std::string err = req->error;
-    delete req;
+    EMB_RPC_FREE_REQ(req);
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
         green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
     args.GetReturnValue().SetUndefined();
@@ -4526,7 +4589,7 @@ static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
   GreenQueuedMessage qm;
   qm.data = std::move(req->result_wire);
   qm.shared_array_buffers = std::move(req->result_sabs);
-  delete req;
+  EMB_RPC_FREE_REQ(req);
   v8::Local<v8::Value> desc_v;
   if (!ConduitDeserializeMsg(green, gctx, qm, &desc_v) || !desc_v->IsObject()) {
     green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
