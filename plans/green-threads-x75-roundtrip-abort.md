@@ -66,24 +66,46 @@ the libc++abi "terminating due to uncaught exception of type X" message).
 4. Clock/deadline pathology in wait_for under system clock adjustment (least
    likely; would not produce EPERM-class corruption signature).
 
-## Next steps (own campaign item — not started)
-- **Evidence preservation LANDED (2026-12-09):** `conduit_acceptance.sh` run_one now
-  saves the FULL harness output (stdout+stderr) to `/tmp/gt_suite_fail_<name>.log`
-  on FAIL/TIMEOUT — the 27b run's discarded stderr is exactly what lost the
-  libc++abi "uncaught exception of type X" message. Verified: FAIL branch saves
-  the file + report line carries the path.
-- **Repro status (2026-12-09):** 1 abort in 46 runs total (2 suite runs + 44
-  standalone: 4 initial + 10 stress + 30 stress with stderr capture,
-  /tmp/gt_x75_stress_1..30.log all rc=0). Intermittent, load/timing-dependent;
-  brute-force repro is NOT the lever — the lldb + audit path below is.
-- lldb: breakpoint on __cxa_throw + on the abort; rerun the gate under load
-  until it fires; inspect req's mtx/cv state at throw.
-- Audit req lifetime under DriveGreenAsyncBodiesParallel specifically (the
-  crash stack's drive context), including the pump-thread servicer interplay
-  (both service contexts can live for one process — :3302-3310).
-- Same family as X7.3a (blocking RPC from a worker-thread continuation) but a
-  different failure mode (terminate vs lock-against-service hang). Fixes/design
-  for X7.3a (fiber-park on RPCs, candidate C) would likely subsume this too.
+## CAPTURED EVIDENCE (2026-12-09, suite run 27d — the evidence-preservation fix fired in production)
+`/tmp/gt_suite_fail_proxy_4-embodies-parallel-backpressure.log` (full output saved by
+the new run_one FAIL path):
+```
+libc++abi: terminating due to uncaught exception of type std::__1::system_error:
+condition_variable timed_wait failed: Invalid argument
+```
+=> pthread_cond_timedwait returned **EINVAL** inside EmbRpcRoundTrip's 50ms timed
+re-check (src/green_threads.cc:3540-3544). Abort context: right after CLIENT_CONNECT
+(early in the run), on the one-shot parallel-drive worker's body continuation —
+matches the 27b crash-report stack exactly. req is a FRESH `new GreenEmbRpcRequest`
+per call (:772-792; no pooling/freelist — audited), so its cond/mutex are properly
+initialized at construction; EINVAL mid-wait means the req memory was corrupted or
+the pair destroyed WHILE the worker waited. Queue audit: exactly ONE pop site
+(servicer :3320), one push (:3512), no teardown drain; all 10 delete-req sites are
+caller-side post-RoundTrip. No source-visible freer found => suspected UAF/overflow
+from an adjacent writer, masked standalone and unmasked under suite conditions.
+
+## Repro status + honest stop (2 strategies spent)
+- Suite runs: 27 pass, 27b ABORT, 27c pass, 27d ABORT => **2/4 (50%)**.
+- Standalone: **0/76** — 4 initial + 10 stress + 30 stress-stderr + 12 EXACT run_one
+  invocation (cwd=suite dir, timeout wrapper, pipe capture — /tmp/gt_x75_stress_*.log)
+  + 20 load-assisted (6 CPU spinners). Invocation shape and raw load RULED OUT as
+  the differentiator; same binary, same sequence, same invocation → suite-only.
+- Leading explanation: allocator/memory-pressure state after ~11 consecutive heavy
+  gates unmasks a latent adjacent-writer corruption (benign-UB standalone, visible
+  under suite). Per campaign discipline (two failed strategies → stop), reproduction
+  attempts STOP here; evidence recorded.
+
+## Remaining levers (for a future tick, in cost order)
+1. **The suite IS the reliable repro (50%)** and now preserves full output. Re-run
+   the suite with `MallocScribble=1 MallocPreScribble=1` exported — freed-memory
+   scribbling turns a latent UAF into an immediate visible failure (or raises the
+   abort rate); a changed signature pinpoints the corruption site class.
+2. lldb under the suite repro: breakpoint `__cxa_throw` (+ `EmbRpcRoundTrip`);
+   inspect req's mtx/cv bytes + who wrote them (watchpoint on the req address once
+   known from a repro).
+3. ASAN build (decisive but expensive: full sanitizer rebuild + suite run).
+4. X7.3a fix C (fiber-park on RPCs) would remove the blocking-wait shape entirely
+   and likely subsume this class — architectural, own item.
 
 ## Status
 - Queued as CEO.md item 13 (X7.5). Suite re-run ALL_GREEN 27/27 confirms no
