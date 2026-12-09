@@ -27,8 +27,7 @@ s.on('error', (e)   => { /* ... */ });
 
 Events are actually delivered into the parked body; backpressure (`pause`/`resume`)
 crosses the boundary. **No readline** — the body splits lines itself. (A2/readline is
-explicitly out of scope; it additionally needs green-realm timer/nextTick fidelity,
-which is broken — `setTimeout` in-body throws `ErrorCaptureStackTrace is not defined`.)
+explicitly out of scope; it additionally needs green-realm nextTick/setImmediate fidelity, still pending — the timer half was BROKEN (`setTimeout` in-body threw `ErrorCaptureStackTrace is not defined`) and is NOW FIXED by the X7.6 native green timer bridge (plans/green-threads-x76-green-timers.md).)
 
 ## Key finding: the delivery spine already exists (and the whole path works)
 

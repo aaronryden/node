@@ -257,6 +257,27 @@ run_one "concurrent-spawn:rpc-race" "$SUITE_DIR/gt_concurrent_spawn_rpc.js" "GT_
 # Also a post-X7.3a deadlock soak (the shape hung the process pre-fix).
 run_one "concurrent-lifecycle:destroy-on-settle" "$SUITE_DIR/gt_concurrent_stream_lifecycle.js" "GT_CONC_STREAM_LIFECYCLE_OK"
 
+# X7.6 regression gate: the native green timer bridge -- setTimeout /
+# setInterval / clearTimeout / clearInterval usable inside green spawn bodies.
+# Pre-fix the green realm lifted the embedding realm's setTimeout by RE-PARSING
+# its source (the mention-fallback), and the raw lib/timers.js function threw
+# `ReferenceError: ErrorCaptureStackTrace is not defined` on the first call (its
+# validateFunction closure lost the primordials-only ErrorCaptureStackTrace);
+# even with the variables present nothing could SERVICE a green-realm timer list
+# (green has no internalBinding('timers') / Environment / uv). The fix is a
+# NATIVE bridge (plans/green-threads-x76-green-timers.md): four natives
+# installed by InstallGreenAsyncGlobals on every green ctx before RelocateFunction
+# (the lift's pass-2b pre-install check now drops the broken re-parse), a
+# green-side registry + an emb-side uv_timer mailbox on the gloop daemon loop
+# (NOT uv_default_loop -- the one-shot drive blocks the main loop), kTimer
+# delivery over the existing green-call inbox spine, and body-scoped
+# cancel-on-settle. T1 fire-and-resume + handle shape, T2 clearTimeout no-op
+# semantics, T3 setInterval ticks + clearInterval freeze, T4 throwing-callback
+# stderr oracle (child process) + in-process survival, T5 settle-cancel prompt
+# resolve, T6 delay ordering, T7 persistent/conduit topology. Suite grows to 30
+# harnesses.
+run_one "green-timers:settimeout-setinterval" "$SUITE_DIR/gt_green_timers.js" "GT_GREEN_TIMERS_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

@@ -293,6 +293,20 @@ struct GreenCallData {
   // the body's own trampoline thread, consumed only by the settle drops.
   std::atomic<int> pending_green_calls{0};
   std::vector<uint64_t> green_call_handler_ids;
+  // X7.6: outstanding native green timer registrations this body issued
+  // (setTimeout/setInterval). Incremented at registration (GreenTimerSet) and
+  // read lock-free by the one-shot park's starved gate ("this body can be
+  // woken by a kTimer publish"); decremented exactly once per registry erase
+  // (delivery claim of a one-shot, clearTimeout/clearInterval, settle /
+  // drive-end cancel -- the pending_green_calls discipline; a REPEAT timer
+  // stays counted across fires because its registry work stays registered
+  // until a cancel erases it). timer_ids mirrors green_call_handler_ids:
+  // appended only by the body's own drive thread (every user-code
+  // registration runs there with g_green_driving_body pinned by the
+  // greenBody wrapper's leading await) and consumed only by the cancel-on-
+  // settle / drive-end walks.
+  std::atomic<size_t> pending_timers{0};
+  std::vector<uint64_t> timer_ids;
   // Pending conduit inbound reads (a green body's `await conn.read()`). The main
   // loop feeds payloads onto the endpoint's native in_pipe and re-arms the drive
   // set; the owning DriveResumePass resolves each finished read into this body's
@@ -995,6 +1009,19 @@ static std::mutex g_emb_rpc_service_mtx;
 // against a later PersistDrive re-arm for zero benefit.
 static uv_async_t g_emb_rpc_detached_async = {};
 static std::atomic<bool> g_emb_rpc_detached_armed{false};
+
+// X7.6 green timer bridge: the mailbox wake handle on the GREEN I/O loop
+// (GreenIOLoop, pumped by the gloop daemon -- NOT uv_default_loop: the
+// one-shot drive blocks the Node main loop inside RunTasks for its whole
+// duration, so a default-loop timer could never fire while a body is parked;
+// the daemon loop is the only loop guaranteed live across every green drive).
+// The handle is uv_async_init'd inside EnsureGloopDaemon's call_once BEFORE
+// the daemon thread is spawned (happens-before, same shape as the stop
+// handle). The full bridge (registry, mailbox, natives, delivery) lives in
+// the X7.6 section below StopGloopDaemonOnExit.
+static uv_async_t g_green_timer_async = {};
+static std::atomic<bool> g_green_timer_async_armed{false};
+static void GreenTimerMailboxCb(uv_async_t* handle);
 
 // Defensive prime check (Batch 3 / plan §4 Batch 3 item 2): true on the
 // thread that starts a drive round -- structurally the Node main-loop thread
@@ -1873,11 +1900,13 @@ struct GreenEmbRpcCallWork {
     kSerializeError,   // emb-side serialization failed: deliver a synthetic
                        // Error to the handler (never a silent drop, R8)
     kInstanceClosed,   // mark the instance cache entry inert ('close' fired)
-    kInstanceError     // mark the instance cache entry inert ('error' fired)
+    kInstanceError,    // mark the instance cache entry inert ('error' fired)
+    kTimer             // X7.6: a green timer fired -- invoke its callback
   };
   Kind kind;
   uint64_t handler_id = 0;   // kHandler / kSerializeError
   uint64_t instance_id = 0;  // kInstanceClosed / kInstanceError
+  uint64_t timer_id = 0;     // kTimer (X7.6): the registry id of the fired timer
   std::string ctor;          // instance notifications (inert error string)
   std::string error;         // kSerializeError: honest message
   std::string wire;          // kHandler: serialized event args
@@ -1955,9 +1984,13 @@ static std::atomic<size_t> g_emb_rpc_persist_inbox_len{0};
 // wakes happen outside.
 static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
   const bool is_persist = w->affinity.is_persist;
+  // X7.6: kTimer joins the WAKE-capable kinds -- a fired timer must rouse a
+  // parked body (the push to the owner's inbox is what the park predicate
+  // checks; the publish then Reactivates the owner's descriptor).
   const bool needs_wake =
       w->kind == GreenEmbRpcCallWork::kHandler ||
-      w->kind == GreenEmbRpcCallWork::kSerializeError;
+      w->kind == GreenEmbRpcCallWork::kSerializeError ||
+      w->kind == GreenEmbRpcCallWork::kTimer;
   // Capture the wake fields BEFORE any queueing: a successful push hands the
   // entry to the owner's retire (settle drop / drive-end deregistration),
   // which frees it under the inbox leaf lock -- the publisher must never
@@ -1991,8 +2024,8 @@ static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
       g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
     return;
   }
-  // One-shot. B5d (R9): a WAKE-capable entry (kHandler/kSerializeError)
-  // registers its drive-wake intent under the dedicated wake-intent leaf
+  // One-shot. B5d (R9): a WAKE-capable entry (kHandler/kSerializeError/kTimer,
+  // X7.6) registers its drive-wake intent under the dedicated wake-intent leaf
   // mutex, in the SAME critical section that re-checks g_async_drive_active
   // (the fast gate above is the common post-drive free path; this re-check is
   // the sound pair -- RunTasks drains the intent counter to zero under this
@@ -2097,6 +2130,11 @@ static void EmbRpcReclaimDeadGreenCallSlots() {
         w->kind == GreenEmbRpcCallWork::kSerializeError) {
       dead = table.find(w->handler_id) == table.end();
     } else {
+      // kInstanceClosed / kInstanceError / kTimer (X7.6): dead when no live
+      // set. An instance notification has no body to inert-mark once the last
+      // set closes; a queued kTimer's owning body settled WITH its set (the
+      // settle-capture drop already cancelled its registry work, so the entry
+      // is undeliverable -- a delivery would be a registry-miss no-op).
       dead = no_live_sets;
     }
     if (dead) {
@@ -5718,7 +5756,14 @@ static void LiftCapturedValues(Isolate* emb_isolate,
           // lookup runs under RelocateFunction's existing green scopes (it
           // entered green_iso and opened its HandleScope for the whole lift)
           // -- re-entering them here is NOT safe under the green-thread
-          // execution-state arming and crashes Isolate::Enter.
+          // execution-state arming and crashes Isolate::Enter. NOTE: this
+          // lookup executes with the EMBEDDING isolate current (pass 1's emb
+          // scope above), so it can under-report pre-installed names -- a
+          // green-heap Has() is not reliable cross-isolate. The
+          // authoritative pre-install check is pass 2b's (green isolate
+          // current), which drops any lifted function for a pre-installed
+          // name instead of installing it over the native; this check stays
+          // as a cheap early-out that also avoids the nested-walk work.
           bool preinstalled = false;
           {
             Local<String> gkey = String::NewFromUtf8(
@@ -5817,6 +5862,28 @@ static void LiftCapturedValues(Isolate* emb_isolate,
     // JSFunction so GC cannot move it mid-install.
     for (const LiftSpec& spec : specs) {
       if (!spec.is_fn) continue;
+      // Pre-installed green globals are canonical (X7.6): the async bridge
+      // (gtRead / require / __rpcLive / conduit), the native timer bridge
+      // (setTimeout / setInterval / clearTimeout / clearInterval), the
+      // binding shell, and the console guard are installed on EVERY green ctx
+      // before RelocateFunction runs (InstallGreenAsyncGlobals +
+      // InstallGreenBindingShell). A re-parse of the embedding same-name
+      // function would OVERWRITE them -- the lifted embedding setTimeout is
+      // exactly the X7.6 `ReferenceError: ErrorCaptureStackTrace is not
+      // defined` class (it calls Node-internal validateFunction, which is not
+      // a green global). This is the AUTHORITATIVE pre-install check: it runs
+      // with the green isolate current (pass 2's scope above), so
+      // Global()->Has() reliably sees the green heap. The pass-1
+      // mention-fallback lookup runs under the embedding scope and
+      // under-reports (see its note); a lifted function for a pre-installed
+      // name is dropped here, never installed over the native. Same
+      // fail-closed idiom as InstallModuleScopeReject.
+      Local<String> name_key = String::NewFromUtf8(
+          green_iso, spec.name.c_str(), v8::NewStringType::kNormal,
+          spec.name.length()).ToLocalChecked();
+      if (green_ctx->Global()->Has(green_ctx, name_key).FromMaybe(false)) {
+        continue;
+      }
       std::string program = "(function(){ return " + spec.fn_src + "; })();";
       // A failed Compile/Run leaves its exception PENDING on the isolate, and a
       // pending exception resurfaces as a spurious "Uncaught ..." report at the
@@ -5831,9 +5898,6 @@ static void LiftCapturedValues(Isolate* emb_isolate,
       if (compiled.IsEmpty()) continue;
       MaybeLocal<Value> lifted = compiled.ToLocalChecked()->Run(green_ctx);
       if (lifted.IsEmpty() || !lifted.ToLocalChecked()->IsFunction()) continue;
-      Local<String> name_key = String::NewFromUtf8(
-          green_iso, spec.name.c_str(), v8::NewStringType::kNormal,
-          spec.name.length()).ToLocalChecked();
       green_ctx->Global()->Set(green_ctx, name_key, lifted.ToLocalChecked()).Check();
     }
   }
@@ -5960,6 +6024,33 @@ static void EnsureGloopDaemon() {
       // pump_done handoff wait would surface the failure as a hang.
       return;
     }
+    // X7.6: the green timer mailbox rides the SAME daemon loop (uv_async_init
+    // here, BEFORE the thread spawns -- the same happens-before shape as the
+    // stop handle above: the handle is initialized on the loop by the thread
+    // that triggers the daemon start, so the daemon thread only ever sees a
+    // fully-initialized handle). Failure here is OOM-level: proceed with the
+    // daemon but WITHOUT the timer mailbox -- green timer registrations then
+    // cannot be serviced, and the first registration would hang the body's
+    // park (surfaced by the gate's watchdog) rather than corrupt anything.
+    if (uv_async_init(gloop, &g_green_timer_async, GreenTimerMailboxCb) != 0) {
+      // Honest degradation: mark unarmed so GreenTimerSet can throw instead of
+      // posting into a mailbox that will never drain.
+      g_green_timer_async_armed.store(false, std::memory_order_release);
+    } else {
+      // UNREF the mailbox: it is a pure wake-up signal (the same idiom as the
+      // detached-RPC async's uv_unref), NOT a loop-alive anchor. uv_async_init
+      // leaves handles ref'd by default; a ref'd mailbox would keep
+      // uv_run(UV_RUN_DEFAULT) from returning after GloopDaemonStopCb closes
+      // the stop handle (active-handle count stays >= 1), so the daemon thread
+      // would never exit and StopGloopDaemonOnExit's join would deadlock at
+      // process exit -- every green-timer program would hang on exit. An
+      // unref'd async still wakes the loop on uv_async_send (its fd stays in
+      // the event base); it only drops out of the active-handle count. This
+      // mirrors the uv-timer unref below (a pending green timer must never
+      // keep the process alive).
+      uv_unref(reinterpret_cast<uv_handle_t*>(&g_green_timer_async));
+      g_green_timer_async_armed.store(true, std::memory_order_release);
+    }
     g_gloop_daemon_started.store(true, std::memory_order_release);
     g_gloop_daemon = std::thread([] {
       uv_loop_t* gloop = GreenIOLoop();
@@ -5980,6 +6071,580 @@ static void StopGloopDaemonOnExit(void* /*arg*/) {
   g_gloop_daemon_stop_requested.store(true, std::memory_order_release);
   uv_async_send(&g_gloop_daemon_stop);
   if (g_gloop_daemon.joinable()) g_gloop_daemon.join();
+}
+
+// ============================================================================
+// X7.6 native green timer bridge -- setTimeout / setInterval / clearTimeout /
+// clearInterval inside green bodies.
+//
+// Problem: the green realm lifted the embedding realm's setTimeout by RE-
+// PARSING its source text (the mention-fallback in LiftCapturedValues), and
+// the raw lib/timers.js function lost its module-scope free variables -- the
+// first call threw `ReferenceError: ErrorCaptureStackTrace is not defined`.
+// Even with the variables present, nothing could SERVICE a green-realm timer
+// list: green has no internalBinding('timers') and no Environment/uv.
+//
+// Design (plans/green-threads-x76-green-timers.md):
+//   - Four natives installed by InstallGreenAsyncGlobals on every green ctx,
+//     BEFORE RelocateFunction -- the mention-fallback's pre-install Has()
+//     check then skips the broken lift (fail-closed, the gtRead/require/
+//     __rpcLive precedent).
+//   - Green side: a process-global registry of GreenTimerWork (V8 Persistents
+//     of the callback + args + the body's ctx, stamped with the owning body's
+//     RPC affinity). The registry mutex is a LEAF: never held across another
+//     lock, a V8 call, or a uv_async_send. Every erase site runs on the
+//     body's OWNING drive worker, so the Persistents are only ever reset on
+//     the thread that created them.
+//   - Emb side: a uv_async mailbox on the GREEN I/O loop (GreenIOLoop, pumped
+//     by the gloop daemon -- NOT uv_default_loop: the one-shot drive BLOCKS
+//     the Node main loop inside RunTasks for its whole duration, so a
+//     default-loop timer could never fire while a body is parked; the daemon
+//     loop is the only loop guaranteed live across every green drive). ADD /
+//     CANCEL messages serialize the emb-side uv_timer entries, which live
+//     ENTIRELY on the daemon thread (mailbox drain cb + expiry cb both run
+//     there -- the entry map needs no lock). The uv timers are UNREF'd: a
+//     pending green timer never keeps the process alive (the one-shot drive
+//     blocks the process regardless; a persistent set's ref'd arms are the
+//     loop-alive anchors while its bodies can still fire timers).
+//   - Delivery rides the existing green-call inbox spine: the expiry cb
+//     publishes a kTimer work through EmbRpcPublishGreenCall (a WAKE-capable
+//     kind -- the push + Reactivate rouse the parked body), and each drain
+//     site claims the registry work (one-shot: erase = terminal event;
+//     repeat: lookup-only, the work stays registered until a cancel) and
+//     invokes the callback under the handler-throw idiom (stderr report +
+//     drive continues).
+//   - Body-scoped timers (a DOCUMENTED difference from Node): a pending timer
+//     is cancelled when its body settles or its drive ends -- the X7.3
+//     destroy-on-settle philosophy applied to timers. In Node a timer
+//     outlives the async function that created it; here it does not.
+//   - v1 scope: queueMicrotask / setImmediate are NOT bridged (they have no
+//     green executor yet); the handle is a Timeout-like {__gtTimerId} object
+//     without ref()/unref() methods; extra setTimeout(fn, ms, ...args) args
+//     ARE supported (stored per work).
+// ============================================================================
+
+// --- green-side registry ----------------------------------------------------
+
+struct GreenTimerWork {
+  uint64_t id = 0;
+  v8::Persistent<v8::Function> cb_p;
+  // Extra setTimeout(fn, ms, ...args) callbacks. Persistent is non-copyable,
+  // so the vector holds unique_ptr entries -- the args_p idiom (GreenCallData).
+  std::vector<std::unique_ptr<v8::Persistent<v8::Value>>> arg_p;
+  v8::Persistent<v8::Context> ctx_p;             // the body's green ctx
+  v8::Isolate* iso = nullptr;  // the green isolate that created the handles
+  bool repeat = false;         // setInterval
+  double delay_ms = 0;
+  // The owning body's RPC affinity (stamped at registration): publish
+  // routing (gt -> one-shot inbox / is_persist -> persist inbox) + the
+  // owner-affinity check on clear (only the owning body may erase -- its
+  // worker owns the Persistents above).
+  GreenEmbRpcBodyCtx affinity;
+};
+
+// LEAF lock (settled_mtx discipline): claim/erase under it, ALL V8 work
+// (Persistent resets, deletes) and every uv_async_send OUTSIDE it. Never
+// nested with the inbox / wake-intent / mailbox / mutator locks. The
+// process-global map is the only cross-worker timer state; per-id operations
+// are single-threaded by construction (every erase site runs on the owning
+// body's worker -- clear enforces owner affinity, delivery is inbox-routed,
+// settle/drive-end cancels run on the owning worker).
+static std::mutex g_green_timer_registry_mtx;
+static std::unordered_map<uint64_t, GreenTimerWork*> g_green_timer_registry;
+static std::atomic<uint64_t> g_green_timer_next_id{1};
+
+// --- emb-side mailbox (drive worker -> gloop daemon) -------------------------
+
+struct GreenTimerEmbMsg {
+  enum Op : uint8_t { kAdd, kCancel };
+  Op op;
+  uint64_t id;
+  double delay_ms;  // kAdd
+  bool repeat;      // kAdd
+  GreenEmbRpcBodyCtx affinity;  // kAdd: stamped onto the published kTimer
+};
+
+// LEAF lock: push/pop only. uv_async_send ALWAYS runs outside it.
+static std::mutex g_green_timer_mailbox_mtx;
+static std::deque<GreenTimerEmbMsg> g_green_timer_mailbox;
+
+// --- emb-side uv timer entries (gloop daemon thread ONLY -- no lock) ---------
+
+struct GreenTimerEmbEntry {
+  uv_timer_t timer;
+  uint64_t id;
+  bool repeat;
+  double interval_ms;
+  GreenEmbRpcBodyCtx affinity;  // copied from the ADD message
+};
+
+// Daemon-thread-only id -> entry map. Mutated exclusively by the mailbox
+// drain cb and the close cb, both of which run on the gloop daemon thread
+// (the mailbox cb is the loop's async callback; the close cb fires from
+// uv_run on the same thread).
+static std::unordered_map<uint64_t, GreenTimerEmbEntry*>
+    g_green_timer_emb_entries;
+
+static void GreenTimerEmbEntryFreeCb(uv_handle_t* handle) {
+  // Runs on the daemon thread after libuv finalizes the handle: the entry is
+  // off the map already (the CANCEL drain erased it before uv_close).
+  delete static_cast<GreenTimerEmbEntry*>(handle->data);
+}
+
+static void GreenTimerExpiryCb(uv_timer_t* handle) {
+  // Daemon thread. Publish the kTimer through the existing green-call spine;
+  // the owner's drain claims the registry work and invokes the callback. A
+  // repeat timer is re-armed by libuv natively (uv_timer_start's repeat
+  // arg), so this cb only publishes -- no cross-thread re-post. A publish to
+  // an ended drive / retired gt frees at source inside EmbRpcPublishGreenCall
+  // (the stale discipline); a cancel that raced this fire leaves the delivery
+  // a registry-miss no-op.
+  GreenTimerEmbEntry* e = static_cast<GreenTimerEmbEntry*>(handle->data);
+  GreenEmbRpcCallWork* w = new GreenEmbRpcCallWork();
+  w->kind = GreenEmbRpcCallWork::kTimer;
+  w->timer_id = e->id;
+  w->affinity = e->affinity;
+  EmbRpcPublishGreenCall(w);
+}
+
+static void GreenTimerMailboxCb(uv_async_t* handle) {
+  // Daemon thread: drain the mailbox into a local (swap under the leaf, work
+  // outside it) and service each message. ADD arms an UNREF'd uv_timer on
+  // gloop; CANCEL stops + closes the emb entry (unknown / already-fired ids
+  // are no-ops -- Node semantics).
+  (void)handle;
+  std::deque<GreenTimerEmbMsg> local;
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_mailbox_mtx);
+    local.swap(g_green_timer_mailbox);
+  }
+  for (const GreenTimerEmbMsg& m : local) {
+    if (m.op == GreenTimerEmbMsg::kAdd) {
+      GreenTimerEmbEntry* e = new GreenTimerEmbEntry();
+      e->id = m.id;
+      e->repeat = m.repeat;
+      e->interval_ms = m.delay_ms;
+      e->affinity = m.affinity;
+      uv_timer_init(GreenIOLoop(), &e->timer);
+      e->timer.data = e;
+      // UNREF'd: the daemon loop is not the process loop; a ref'd timer would
+      // pin uv_run from returning at exit (the daemon join would hang).
+      uv_unref(reinterpret_cast<uv_handle_t*>(&e->timer));
+      const uint64_t delay = static_cast<uint64_t>(m.delay_ms);
+      uv_timer_start(&e->timer, GreenTimerExpiryCb, delay,
+                     m.repeat ? delay : 0);
+      g_green_timer_emb_entries[e->id] = e;
+    } else {
+      auto it = g_green_timer_emb_entries.find(m.id);
+      if (it != g_green_timer_emb_entries.end()) {
+        GreenTimerEmbEntry* e = it->second;
+        g_green_timer_emb_entries.erase(it);
+        uv_timer_stop(&e->timer);
+        uv_close(reinterpret_cast<uv_handle_t*>(&e->timer),
+                 GreenTimerEmbEntryFreeCb);
+      }
+      // Else: the timer already fired (one-shot closed itself) or the id was
+      // never armed -- no-op (Node semantics).
+    }
+  }
+}
+
+// --- registration ------------------------------------------------------------
+
+// Node's setTimeout delay ceiling (2^31-1 ms); beyond it Node overflows with
+// a warning -- green clamps honestly instead.
+static constexpr double kGreenTimerMaxDelayMs = 2147483647.0;
+
+static void GreenTimerSetImpl(const FunctionCallbackInfo<Value>& args,
+                              bool repeat) {
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> ctx = green->GetCurrentContext();
+  const char* fname = repeat ? "setInterval" : "setTimeout";
+
+  if (args[0].IsEmpty() || !args[0]->IsFunction()) {
+    green->ThrowException(v8::Exception::TypeError(
+        v8::String::NewFromUtf8(
+            green,
+            (std::string("green timer: ") + fname +
+             " requires a callback function")
+                .c_str(),
+            v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  double delay_ms = 1;  // Node default for a missing delay
+  if (args.Length() > 1 && !args[1]->IsUndefined()) {
+    if (!args[1]->IsNumber()) {
+      green->ThrowException(v8::Exception::TypeError(
+          v8::String::NewFromUtf8(
+              green,
+              (std::string("green timer: ") + fname +
+               " delay must be a number")
+                  .c_str(),
+              v8::NewStringType::kNormal)
+              .ToLocalChecked()));
+      return;
+    }
+    delay_ms = args[1].As<v8::Number>()->Value();
+    if (!std::isfinite(delay_ms)) {
+      green->ThrowException(v8::Exception::TypeError(
+          v8::String::NewFromUtf8(
+              green,
+              (std::string("green timer: ") + fname +
+               " delay must be finite")
+                  .c_str(),
+              v8::NewStringType::kNormal)
+              .ToLocalChecked()));
+      return;
+    }
+    if (delay_ms < 0) delay_ms = 0;  // Node semantics
+    if (delay_ms > kGreenTimerMaxDelayMs) delay_ms = kGreenTimerMaxDelayMs;
+  }
+
+  // Owner binding: every user-code registration runs on the body's drive
+  // worker with g_green_driving_body pinned (the greenBody wrapper's leading
+  // await makes prime-time registration impossible in practice; the null
+  // check is the honest guard). The affinity rides the body's descriptor +
+  // the stamped RPC body ctx (the persist set back-reference).
+  if (g_green_driving_body == nullptr) {
+    green->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8(
+            green,
+            (std::string("green timer: ") + fname +
+             " requires a driven body")
+                .c_str(),
+            v8::NewStringType::kNormal)
+            .ToLocalChecked()));
+    return;
+  }
+  GreenEmbRpcBodyCtx affinity;
+  affinity.gt = g_green_driving_body->gt;
+  affinity.sched = g_green_driving_body->drive_sched;
+  affinity.is_persist =
+      g_green_driving_body->drive_sched == g_persistent_drive_scheduler;
+  affinity.set = g_emb_rpc_body_ctx.set;
+
+  EnsureGloopDaemon();
+  if (!g_green_timer_async_armed.load(std::memory_order_acquire)) {
+    green->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8Literal(
+            green, "green timer: the timer service loop failed to start")));
+    return;
+  }
+
+  GreenTimerWork* tw = new GreenTimerWork();
+  tw->id = g_green_timer_next_id.fetch_add(1, std::memory_order_relaxed);
+  tw->cb_p.Reset(green, args[0].As<v8::Function>());
+  tw->ctx_p.Reset(green, ctx);
+  tw->iso = green;
+  tw->repeat = repeat;
+  tw->delay_ms = delay_ms;
+  tw->affinity = affinity;
+  for (uint32_t i = 2; i < static_cast<uint32_t>(args.Length()); i++) {
+    auto p = std::make_unique<v8::Persistent<v8::Value>>();
+    p->Reset(green, args[i]);
+    tw->arg_p.push_back(std::move(p));
+  }
+
+  // Registry insert BEFORE the mailbox post: the daemon can only arm the uv
+  // timer after receiving the ADD, so an expiry can never precede the
+  // registration. Body accounting: timer_ids + pending_timers are touched
+  // only by this body's drive thread (the same discipline as
+  // green_call_handler_ids / pending_green_calls).
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_registry_mtx);
+    g_green_timer_registry[tw->id] = tw;
+  }
+  g_green_driving_body->timer_ids.push_back(tw->id);
+  g_green_driving_body->pending_timers.fetch_add(1,
+                                                 std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_mailbox_mtx);
+    GreenTimerEmbMsg m;
+    m.op = GreenTimerEmbMsg::kAdd;
+    m.id = tw->id;
+    m.delay_ms = delay_ms;
+    m.repeat = repeat;
+    m.affinity = affinity;
+    g_green_timer_mailbox.push_back(std::move(m));
+  }
+  uv_async_send(&g_green_timer_async);  // OUTSIDE the mailbox leaf
+
+  // Timeout-like handle: { __gtTimerId: id }.
+  v8::Local<v8::Object> handle = v8::Object::New(green);
+  v8::Local<v8::String> id_key =
+      v8::String::NewFromUtf8Literal(green, "__gtTimerId");
+  handle->Set(ctx, id_key,
+              v8::Number::New(green, static_cast<double>(tw->id)))
+      .Check();
+  args.GetReturnValue().Set(handle);
+}
+
+static void GreenTimerSetTimeout(const FunctionCallbackInfo<Value>& args) {
+  GreenTimerSetImpl(args, false);
+}
+
+static void GreenTimerSetInterval(const FunctionCallbackInfo<Value>& args) {
+  GreenTimerSetImpl(args, true);
+}
+
+static void GreenTimerClearImpl(const FunctionCallbackInfo<Value>& args) {
+  // clearTimeout and clearInterval are interchangeable in Node (both cancel
+  // any timer); this bridge matches. Accepts the {__gtTimerId} handle or a
+  // raw numeric id; undefined / null / any other shape is a silent no-op
+  // (Node semantics -- T2 exercises exactly this).
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  uint64_t id = 0;
+  bool have = false;
+  if (args.Length() > 0 && !args[0]->IsUndefined() && !args[0]->IsNull()) {
+    v8::Local<v8::Value> idv;
+    if (args[0]->IsNumber()) {
+      idv = args[0].As<v8::Value>();
+    } else if (args[0]->IsObject()) {
+      v8::Local<v8::String> key =
+          v8::String::NewFromUtf8Literal(green, "__gtTimerId");
+      if (!args[0].As<v8::Object>()
+               ->Get(green->GetCurrentContext(), key)
+               .ToLocal(&idv) ||
+          !idv->IsNumber())
+        return;  // a non-handle object: Node ignores it
+    } else {
+      return;  // Node ignores non-timer values
+    }
+    const double d = idv.As<v8::Number>()->Value();
+    if (!std::isfinite(d) || d < 1) return;  // garbage id: no-op
+    id = static_cast<uint64_t>(d);
+    have = true;
+  }
+  if (!have) return;
+
+  // Claim under the leaf; the owner-affinity check keeps the erase on the
+  // owning body's worker (cross-isolate Persistent safety). Throw OUTSIDE
+  // the leaf.
+  GreenTimerWork* tw = nullptr;
+  bool foreign = false;
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_registry_mtx);
+    auto it = g_green_timer_registry.find(id);
+    if (it == g_green_timer_registry.end()) return;  // unknown: no-op
+    tw = it->second;
+    foreign = tw->affinity.gt != g_emb_rpc_body_ctx.gt ||
+              tw->affinity.is_persist != g_emb_rpc_body_ctx.is_persist ||
+              tw->affinity.set != g_emb_rpc_body_ctx.set;
+    if (!foreign) g_green_timer_registry.erase(it);
+  }
+  if (foreign) {
+    green->ThrowException(v8::Exception::TypeError(
+        v8::String::NewFromUtf8Literal(
+            green,
+            "green timer: cannot clear a timer owned by another body")));
+    return;
+  }
+  // Terminal event of the work: reset its Persistents (this thread owns
+  // them), free, and cancel the emb-side uv timer. pending_timers decrements
+  // exactly once per erase (the delivery-claim / settle / drive-end sites
+  // follow the same discipline).
+  tw->cb_p.Reset();
+  for (auto& ap : tw->arg_p) ap->Reset();
+  tw->ctx_p.Reset();
+  delete tw;
+  g_green_driving_body->pending_timers.fetch_sub(1,
+                                                 std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_mailbox_mtx);
+    GreenTimerEmbMsg m;
+    m.op = GreenTimerEmbMsg::kCancel;
+    m.id = id;
+    m.delay_ms = 0;
+    m.repeat = false;
+    g_green_timer_mailbox.push_back(std::move(m));
+  }
+  uv_async_send(&g_green_timer_async);  // OUTSIDE the mailbox leaf
+}
+
+static void GreenTimerClearTimeout(const FunctionCallbackInfo<Value>& args) {
+  GreenTimerClearImpl(args);
+}
+
+static void GreenTimerClearInterval(const FunctionCallbackInfo<Value>& args) {
+  GreenTimerClearImpl(args);
+}
+
+// --- cancel-on-settle / drive-end (body-scoped timers) -----------------------
+
+// Cancel + free every timer registered by `d`. Runs on the body's OWNING
+// worker (settle drop / drive-end teardown / persist settle-capture):
+// registry erase under the leaf, Persistents reset + free outside it, CANCEL
+// posted to the mailbox (uv_async_send outside the leaf). pending_timers
+// decrements exactly once per erased work; ids already consumed (delivered /
+// cleared) are registry misses -- no counter move, no CANCEL (the emb handle
+// is already closed).
+static void GreenTimerCancelBody(GreenCallData* d) {
+  if (d->timer_ids.empty()) return;
+  std::vector<uint64_t> cancel_ids;
+  for (uint64_t id : d->timer_ids) {
+    GreenTimerWork* tw = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(g_green_timer_registry_mtx);
+      auto it = g_green_timer_registry.find(id);
+      if (it != g_green_timer_registry.end()) {
+        tw = it->second;
+        g_green_timer_registry.erase(it);
+      }
+    }
+    if (tw == nullptr) continue;  // already consumed: no-op
+    tw->cb_p.Reset();
+    for (auto& ap : tw->arg_p) ap->Reset();
+    tw->ctx_p.Reset();
+    delete tw;
+    d->pending_timers.fetch_sub(1, std::memory_order_release);
+    cancel_ids.push_back(id);
+  }
+  d->timer_ids.clear();
+  if (cancel_ids.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_mailbox_mtx);
+    for (uint64_t id : cancel_ids) {
+      GreenTimerEmbMsg m;
+      m.op = GreenTimerEmbMsg::kCancel;
+      m.id = id;
+      m.delay_ms = 0;
+      m.repeat = false;
+      g_green_timer_mailbox.push_back(std::move(m));
+    }
+  }
+  uv_async_send(&g_green_timer_async);  // OUTSIDE the mailbox leaf
+}
+
+// Set-close sweep (persist, belt-and-suspenders mirror of the handler
+// sweep): the settle-capture drop already cancelled EVERY timer of every
+// settled body -- normally a no-op. It guarantees no registry entry outlives
+// its set on this worker. Runs on the persistent worker inside the pass's
+// AlwaysAllocate window (the same disposal context as the bridge sweep). Any
+// work found here is ORPHANED (set-close requires every body settled AND
+// handed off, and the settle-capture drop already moved each body's
+// pending_timers), so this sweep deliberately does NOT touch any body
+// counter -- the owning GreenCallData may be freed by the handed accounting.
+static void GreenTimerCancelSet(GreenResumeSet* rs) {
+  std::vector<GreenTimerWork*> dead;
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_registry_mtx);
+    for (auto it = g_green_timer_registry.begin();
+         it != g_green_timer_registry.end();) {
+      if (it->second->affinity.set == rs) {
+        dead.push_back(it->second);
+        it = g_green_timer_registry.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (dead.empty()) return;
+  std::vector<uint64_t> cancel_ids;
+  cancel_ids.reserve(dead.size());
+  for (GreenTimerWork* tw : dead) {
+    cancel_ids.push_back(tw->id);  // read BEFORE the free below
+    tw->cb_p.Reset();
+    for (auto& ap : tw->arg_p) ap->Reset();
+    tw->ctx_p.Reset();
+    delete tw;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_mailbox_mtx);
+    for (uint64_t id : cancel_ids) {
+      GreenTimerEmbMsg m;
+      m.op = GreenTimerEmbMsg::kCancel;
+      m.id = id;
+      m.delay_ms = 0;
+      m.repeat = false;
+      g_green_timer_mailbox.push_back(std::move(m));
+    }
+  }
+  uv_async_send(&g_green_timer_async);  // OUTSIDE the mailbox leaf
+}
+
+// --- delivery (both drain sites) ----------------------------------------------
+
+// Claim + invoke a fired timer. Registry claim under the leaf (one-shot:
+// erase = the work's terminal event; repeat: lookup-only -- the work stays
+// registered until a cancel erases it), ALL V8 work outside the leaf. The
+// callback runs under the handler-throw idiom (a throw is reported on stderr
+// and the drive continues). `owner` (may be null) is pinned as the driving
+// body for the invocation window so a callback that registers another timer
+// attributes to the timer's owner. Returns true when the work was found and
+// delivered (an unknown id -- cleared or already consumed -- is a no-op).
+static bool GreenTimerDeliver(uint64_t timer_id, v8::Isolate* iso,
+                              GreenCallData* owner) {
+  GreenTimerWork* tw = nullptr;
+  bool erase = false;
+  {
+    std::lock_guard<std::mutex> lk(g_green_timer_registry_mtx);
+    auto it = g_green_timer_registry.find(timer_id);
+    if (it != g_green_timer_registry.end()) {
+      tw = it->second;
+      if (!tw->repeat) {
+        g_green_timer_registry.erase(it);
+        erase = true;
+      }
+    }
+  }
+  if (tw == nullptr) return false;
+
+  auto invoke = [&]() {
+    // Stamp the owning body's RPC affinity for the invocation window (a
+    // callback that issues RPC attributes to the timer's owner), mirroring
+    // EmbRpcInvokeHandlerWork.
+    const GreenEmbRpcBodyCtx prior_body_ctx = g_emb_rpc_body_ctx;
+    g_emb_rpc_body_ctx = tw->affinity;
+    v8::Local<v8::Context> tctx =
+        v8::Local<v8::Context>::New(tw->iso, tw->ctx_p);
+    v8::Context::Scope cs(tctx);
+    v8::Local<v8::Function> cb =
+        v8::Local<v8::Function>::New(tw->iso, tw->cb_p);
+    std::vector<v8::Local<v8::Value>> argv;
+    argv.reserve(tw->arg_p.size());
+    for (const auto& ap : tw->arg_p) {
+      v8::Local<v8::Value> a = v8::Local<v8::Value>::New(tw->iso, *ap);
+      argv.push_back(a);
+    }
+    v8::TryCatch tc(tw->iso);
+    cb->Call(tctx, tctx->Global(), static_cast<int>(argv.size()),
+             argv.data());
+    if (tc.HasCaught()) {
+      v8::String::Utf8Value m(tw->iso, tc.Exception());
+      fprintf(stderr, "green timer: callback threw: %s\n",
+              (*m != nullptr) ? *m : "<no message>");
+    }
+    g_emb_rpc_body_ctx = prior_body_ctx;
+  };
+
+  GreenCallData* const prior_drv = g_green_driving_body;
+  if (owner != nullptr) g_green_driving_body = owner;
+  // Routing guarantees tw->iso == iso for every reachable case (the inbox
+  // key IS the owner gt, and the owner body runs on the draining worker);
+  // the extra scope mirrors the kHandler delivery idiom defensively.
+  if (tw->iso != iso) {
+    v8::Isolate::Scope extra_iso(tw->iso);
+    v8::HandleScope extra_hs(tw->iso);
+    invoke();
+  } else {
+    invoke();
+  }
+  g_green_driving_body = prior_drv;
+
+  if (erase) {
+    // The one-shot's terminal event: reset on this thread (it owns the
+    // handles), free, and move the body's park predicate exactly once.
+    tw->cb_p.Reset();
+    for (auto& ap : tw->arg_p) ap->Reset();
+    tw->ctx_p.Reset();
+    delete tw;
+    if (owner != nullptr)
+      owner->pending_timers.fetch_sub(1, std::memory_order_release);
+  }
+  return true;
 }
 
 // Outstanding green I/O requests, so the drive loop knows when external work is
@@ -6280,6 +6945,41 @@ static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_is
   // endpoint id (only the id crosses CoW; the endpoint itself is native state
   // outside the heap and is never duplicated by spawn).
   InstallGreenConduitGlobals(green_ctx, green_iso);
+  // X7.6: the native green timer bridge. Installed on EVERY green ctx before
+  // RelocateFunction runs for a body, so the mention-fallback's pre-install
+  // Has() check skips the broken embedding-realm setTimeout lift (the
+  // ReferenceError: ErrorCaptureStackTrace class) -- the same fail-closed
+  // precedent as gtRead / require / __rpcLive above.
+  {
+    Local<Function> st =
+        FunctionTemplate::New(green_iso, GreenTimerSetTimeout)
+            ->GetFunction(green_ctx)
+            .ToLocalChecked();
+    Local<String> st_key = String::NewFromUtf8(
+        green_iso, "setTimeout", v8::NewStringType::kNormal).ToLocalChecked();
+    green_ctx->Global()->Set(green_ctx, st_key, st).Check();
+    Local<Function> si =
+        FunctionTemplate::New(green_iso, GreenTimerSetInterval)
+            ->GetFunction(green_ctx)
+            .ToLocalChecked();
+    Local<String> si_key = String::NewFromUtf8(
+        green_iso, "setInterval", v8::NewStringType::kNormal).ToLocalChecked();
+    green_ctx->Global()->Set(green_ctx, si_key, si).Check();
+    Local<Function> ct =
+        FunctionTemplate::New(green_iso, GreenTimerClearTimeout)
+            ->GetFunction(green_ctx)
+            .ToLocalChecked();
+    Local<String> ct_key = String::NewFromUtf8(
+        green_iso, "clearTimeout", v8::NewStringType::kNormal).ToLocalChecked();
+    green_ctx->Global()->Set(green_ctx, ct_key, ct).Check();
+    Local<Function> ci =
+        FunctionTemplate::New(green_iso, GreenTimerClearInterval)
+            ->GetFunction(green_ctx)
+            .ToLocalChecked();
+    Local<String> ci_key = String::NewFromUtf8(
+        green_iso, "clearInterval", v8::NewStringType::kNormal).ToLocalChecked();
+    green_ctx->Global()->Set(green_ctx, ci_key, ci).Check();
+  }
   // Replace the V8-bootstrap console (a silent no-op stub without an isolate
   // console delegate) with the honest guard: any console.* use from a body
   // throws a descriptive Error naming the supported channels instead of
@@ -6933,6 +7633,16 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
               } else {
                 deliver();
               }
+            } else if (w->kind == GreenEmbRpcCallWork::kTimer) {
+              // X7.6: a fired green timer -- claim the registry work (the
+              // inbox key IS the owner) and invoke its callback under the
+              // handler-throw idiom. An unknown id (cleared, or consumed by a
+              // settle / drive-end cancel) is a no-op -- not progress, the
+              // dead-id drop discipline above.
+              if (!GreenTimerDeliver(w->timer_id, iso, owner)) {
+                delete w;
+                continue;
+              }
             } else {
               // kInstanceClosed / kInstanceError: mark the worker-local cache
               // entry inert (subsequent proxy method calls throw the honest
@@ -7001,6 +7711,15 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
               }
               d->green_call_handler_ids.clear();
             }
+            // X7.6 destroy-on-settle: the body settled -- it can never observe
+            // a timer callback again, and green timers are BODY-SCOPED (a
+            // documented difference from Node, where a timer outlives the
+            // async function). Cancel + free every pending timer of this body
+            // NOW (the one-shot mirror of the persist settle-capture drop).
+            // Runs on the owning worker inside the still-live isolate/handle
+            // scopes; a kTimer published before this cancel is a registry-miss
+            // no-op at its drain (the work is already erased).
+            GreenTimerCancelBody(d);
             // B5d (R9) settle-retire: the body settled -- deregister its gt
             // from the green-call inbox registry and drain its queued entries
             // under the retire fence. From the erase on, a late publish for
@@ -7065,9 +7784,16 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
           // Reactivates its gt), so it joins the blockable set. Batch 5a: a
           // body with outstanding handler registrations can also be
           // reactivated (the green-calls wake Reactivates the owner gt).
+          // X7.6: a body awaiting a green timer joins the blockable set too
+          // (the kTimer publish is WAKE-capable -- it Reactivates the owner
+          // gt; the park predicate's inbox-len clause is the steal-proof
+          // backstop). A live repeat interval keeps the body blockable for as
+          // long as it lives -- each tick wakes the worker to deliver, the
+          // Node event-loop semantics a green body already expects.
           if (d->pending_reads.empty() &&
               d->pending_bridges.load(std::memory_order_acquire) == 0 &&
-              d->pending_green_calls.load(std::memory_order_acquire) == 0) {
+              d->pending_green_calls.load(std::memory_order_acquire) == 0 &&
+              d->pending_timers.load(std::memory_order_acquire) == 0) {
             any_starved = true;
             continue;
           }
@@ -7196,6 +7922,14 @@ static bool DriveGreenAsyncBodiesParallel(Isolate* green,
       for (auto& kv : mtable) kv.second->name_p.Reset();
       mtable.clear();
     }
+    // X7.6 drive-end timer cancel (BOTH exits -- ALL_SETTLED and stall bail
+    // converge here): a body that settled already had its timers cancelled by
+    // the settle drop (timer_ids empty -> no-op); a body whose drive STALLED
+    // leaves its pending timers to be cancelled HERE -- the drive is over, no
+    // worker will ever drive that body again, and green timers are body-
+    // scoped. Runs inside the worker's isolate/handle scopes (still live), on
+    // the thread that owns the Persistents.
+    for (GreenCallData* d : bodies) GreenTimerCancelBody(d);
     return drive_ok;
   };
 
@@ -8793,6 +9527,24 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
             } else {
               deliver();
             }
+          } else if (w->kind == GreenEmbRpcCallWork::kTimer) {
+            // X7.6: a fired green timer under a persistent set -- claim the
+            // registry work and invoke its callback (handler-throw idiom).
+            // The owner is in rs->parked while its timer work is live (the
+            // settle-capture drop cancelled every timer at settle); a missing
+            // owner still delivers -- the work's own ctx rides the registry
+            // entry. An unknown id (cleared, or consumed by a settle /
+            // set-close cancel) is a no-op -- not progress.
+            GreenCallData* owner = nullptr;
+            for (GreenCallData* bd : rs->parked)
+              if (bd->gt == w->affinity.gt) {
+                owner = bd;
+                break;
+              }
+            if (!GreenTimerDeliver(w->timer_id, iso, owner)) {
+              delete w;
+              continue;
+            }
           } else {
             // kInstanceClosed / kInstanceError: inert-ify the worker-local
             // cache entry (subsequent proxy method calls throw the honest
@@ -8985,6 +9737,14 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
           }
           d->green_call_handler_ids.clear();
         }
+        // X7.6 destroy-on-settle (persist mirror): the body settled -- cancel
+        // + free every pending timer of this body NOW (green timers are
+        // BODY-SCOPED, a documented difference from Node). Runs on the
+        // persistent worker inside this body's isolate/handle scope (the same
+        // green-side disposal context as the bridge/handler drops above); a
+        // kTimer published before this cancel is a registry-miss no-op at the
+        // pass drain.
+        GreenTimerCancelBody(d);
         // X7.3 destroy-on-settle: a settled body can never observe a stream
         // event again, and its registered live objects (streams -- and their
         // fds) would otherwise sit in the emb object registry as Globals for
@@ -9144,6 +9904,11 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         }
       }
     }
+    // X7.6 set-close timer sweep (belt-and-suspenders mirror of the handler
+    // sweep above): the settle-capture drop already cancelled EVERY timer of
+    // every settled body of this set -- normally a no-op. It guarantees no
+    // registry entry outlives its set on this worker.
+    GreenTimerCancelSet(rs);
     rs->all_done.store(true, std::memory_order_release);
     uv_async_send(&rs->settle);
   }
