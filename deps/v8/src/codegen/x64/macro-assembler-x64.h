@@ -14,6 +14,9 @@
 #include "src/codegen/shared-ia32-x64/macro-assembler-shared-ia32-x64.h"
 #include "src/codegen/x64/assembler-x64.h"
 #include "src/common/globals.h"
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+#include "src/execution/execution-state.h"
+#endif
 #include "src/execution/frame-constants.h"
 #include "src/execution/isolate-data.h"
 #include "src/objects/contexts.h"
@@ -511,6 +514,36 @@ class V8_EXPORT_PRIVATE MacroAssembler
   void StoreRootRelative(int32_t offset, Register value) final;
 
   MemOperand AsMemOperand(IsolateFieldId id) {
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+    // Execution fields (context / exception / handler / c_entry_fp / pending
+    // handler / ...) live in THIS thread's ExecutionState block, reached through
+    // kExecutionStateRegister (r12) once it is armed at JS entry. Mirrors
+    // macro-assembler-arm64-inl.h:40-60. ExecutionState::FieldOffset(id) is
+    // top-relative and equals IsolateData::GetOffset(id) - GetOffset(kThreadLocalTop);
+    // with r12 == &thread_local_top_ this addresses exactly the same bytes as the
+    // shared kRootRegister path below, but per-worker, which is what keeps
+    // simultaneous mutators from clobbering each other's fields. Non-execution
+    // isolate fields keep the kRootRegister path. This is checked at codegen time
+    // (id is a compile-time constant), so there is no runtime branch in the
+    // generated builtin. The reroute returns before the DCHECK below: an
+    // execution-field operand is r12-relative and needs no root array.
+    //
+    // DEVIATION from arm64: kCFunction is EXCLUDED (stays root-relative). On x64
+    // r12 is dual-purpose -- dormant (bytecode-array base) in interpreted frames --
+    // and CEntry stores kCFunction via AsMemOperand on every runtime call
+    // (Generate_CEntry); rerouting that write through a dormant r12 would
+    // store through the bytecode-array base (heap corruption). kCFunction is
+    // profiling-only (TickSample::kIncludeCEntryFP), so root-relative is a safe
+    // degradation. See plans/green-threads-x64-transport-decision.md (divergence
+    // hazard, site 2). kIsOnCentralStackFlag stays whitelisted (rerouted) but its
+    // sole reader is gated out under green -- see the central-stack gating in
+    // builtins-x64.cc (site 5).
+    if (ExecutionState::is_execution_field(id) &&
+        id != IsolateFieldId::kCFunction) {
+      return MemOperand(kExecutionStateRegister,
+                        static_cast<int32_t>(ExecutionState::FieldOffset(id)));
+    }
+#endif
     DCHECK(root_array_available());
     return MemOperand(kRootRegister, IsolateData::GetOffset(id));
   }
@@ -669,6 +702,44 @@ class V8_EXPORT_PRIVATE MacroAssembler
   }
 #endif
 
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2: arch-neutral caller parity with arm64 (macro-assembler-arm64.h:236).
+  // The only x64 caller is code-generator.cc:338-339 (JIT prologue, invoked with
+  // no args -> default true -> arms r12), so every compiled function gets an
+  // armed execution-state register before its (now r12-relative) execution-field
+  // accesses. x64 CEntry never calls InitializeRootRegister -- r13+r12 are
+  // structurally reserved and inherited armed from the JS caller -- so no x64
+  // caller passes false today; the parameter mirrors arm64's CEntry
+  // InitializeRootRegister(false) for a future shared caller.
+  void InitializeRootRegister(bool arm_execution_state = true) {
+    ExternalReference isolate_root = ExternalReference::isolate_root(isolate());
+    Move(kRootRegister, isolate_root);
+#ifdef V8_COMPRESS_POINTERS
+    LoadRootRelative(kPtrComprCageBaseRegister,
+                     IsolateData::cage_base_offset());
+#endif
+    if (arm_execution_state) {
+      InitializeExecutionStateRegister();
+    }
+  }
+
+  // Arms r12 to this worker's ExecutionState block. Serial fast path: a
+  // root-relative lea to the shared ThreadLocalTop (byte-identical to upstream's
+  // kRootRegister field routing). Green multi-worker override: reloads r12 from
+  // the IsolateData execution_state_base_ mirror via a pure root-relative load
+  // (never a CallCFunction at entry -- that would spuriously trip the
+  // interpreter call-limit). Defined in macro-assembler-x64.cc; mirrors
+  // macro-assembler-arm64-inl.h:1236-1278.
+  void InitializeExecutionStateRegister();
+
+  // Per-worker execution-field accessors (r12-relative). Zero generated-code
+  // callers today -- mirrored from arm64 (macro-assembler-arm64.cc:2157-2180)
+  // as an API-parity surface so both transports expose the same MacroAssembler
+  // interface. Defined in macro-assembler-x64.cc.
+  void LoadExecutionField(Register destination, IsolateFieldId id);
+  void StoreExecutionField(IsolateFieldId id, Register value);
+  void LoadExecutionFieldAddress(Register destination, IsolateFieldId id);
+#else
   void InitializeRootRegister() {
     ExternalReference isolate_root = ExternalReference::isolate_root(isolate());
     Move(kRootRegister, isolate_root);
@@ -677,6 +748,7 @@ class V8_EXPORT_PRIVATE MacroAssembler
                      IsolateData::cage_base_offset());
 #endif
   }
+#endif
 
   void CallEphemeronKeyBarrier(Register object, Register slot_address,
                                SaveFPRegsMode fp_mode);

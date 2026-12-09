@@ -28,6 +28,21 @@ namespace internal {
   V(r14)                     \
   V(r15)
 
+// In phase ii (X2), r12 is reserved as kExecutionStateRegister (the per-worker
+// execution-state base) and must never be handed out by the register allocator
+// as scratch. ALLOC_R12(V) expands to V(r12) when the transport is OFF (default:
+// r12 stays an ordinary allocatable register, build byte-identical to upstream)
+// and to nothing when it is ON, so the ALWAYS_ALLOCATABLE list stays portable
+// across both build modes without an #ifdef inside the macro body. Mirrors
+// ALLOC_X25 in register-arm64.h. GENERAL_REGISTERS above keeps V(r12): r12 is
+// still a real register (kInterpreterBytecodeArrayRegister), just not an
+// allocator scratch under the flag.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+#define ALLOC_R12(V)
+#else
+#define ALLOC_R12(V) V(r12)
+#endif
+
 #define ALWAYS_ALLOCATABLE_GENERAL_REGISTERS(V) \
   V(rax)                                        \
   V(rbx)                                        \
@@ -38,7 +53,7 @@ namespace internal {
   V(r8)                                         \
   V(r9)                                         \
   V(r11)                                        \
-  V(r12)                                        \
+  ALLOC_R12(V)                                  \
   V(r15)
 
 #ifdef V8_COMPRESS_POINTERS
@@ -320,6 +335,21 @@ constexpr Register kRootRegister = r13;  // callee save
 constexpr Register kPtrComprCageBaseRegister = r14;  // callee save
 #else
 constexpr Register kPtrComprCageBaseRegister = no_reg;
+#endif
+
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+// Per-worker execution-state base register (candidate b, phase ii / X2). r12 is
+// reserved here: it is dropped from ALWAYS_ALLOCATABLE via ALLOC_R12() so the
+// register allocator never hands it out, and its interpreter / callee-save /
+// central-stack conflicts are resolved in X2 so generated code and the runtime
+// both treat r12 as the stable per-worker base loaded at JS entry. Mirrors
+// ALIAS_REGISTER(Register, kExecutionStateRegister, x25) in register-arm64.h
+// (x64 has no ALIAS_REGISTER macro, so this is a plain constexpr alias).
+// NOTE: kInterpreterBytecodeArrayRegister stays r12 above -- r12 is dual-purpose
+// (dormant bytecode-array base in interpreted frames, armed execution-state base
+// in JIT/wasm/entry frames); the dormancy gap is documented in
+// plans/green-threads-x64-transport-decision.md (Addendum 2).
+constexpr Register kExecutionStateRegister = r12;
 #endif
 
 constexpr DoubleRegister kFPReturnRegister0 = xmm0;

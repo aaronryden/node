@@ -36,14 +36,21 @@
 
 #include "src/base/platform/mutex.h"
 #include "src/common/globals.h"
+#include "src/execution/execution-state.h"
 #include "src/execution/green-thread.h"
 #include "src/execution/green-thread-cow.h"
 #include "src/execution/green-thread-scheduler.h"
 #include "src/execution/heap-ref-table.h"
+#include "src/execution/isolate-data.h"
+#include "src/execution/thread-local-top.h"
 #include "src/objects/heap-object.h"
 #include "src/objects/compressed-slots.h"
 #include "src/objects/compressed-slots-inl.h"
 #include "testing/gtest/include/gtest/gtest.h"
+
+#if V8_TARGET_ARCH_X64
+#include "src/codegen/x64/register-x64.h"
+#endif
 
 namespace v8 {
 namespace internal {
@@ -1041,6 +1048,84 @@ TEST(X64Test, SaveFillsBufferAndZeroesTail) {
   EXPECT_TRUE(xmm_written) << "xmm area still poisoned -- save did not run?";
 #endif
 }
+
+// Regression test (X2): the x64 execution-state transport register contract.
+// Under the green worker execution-state flag r12 is reserved as
+// kExecutionStateRegister (the per-worker ExecutionState base reached by
+// generated code): the alias must exist and BE r12, and r12 must be absent
+// from the allocatable scratch pool (ALLOC_R12 in register-x64.h) so no code
+// generator can clobber the armed transport. ExecutionState::FieldOffset(id)
+// must derive solely from IsolateData::GetOffset(id) minus the ThreadLocalTop
+// holder offset (invariant 2 of the transport design, spec E3), landing on the
+// same bytes as offsetof(ThreadLocalTop, <field>). With the flag OFF (default
+// x64) r12 stays allocatable and the alias does not exist, so the build is
+// byte-identical to upstream.
+//
+// The docker x64 verification compiles this TU with the green defines but
+// cannot run it, so the contract is pinned with static_assert (compile-time),
+// not only EXPECT (which would never execute there).
+#if V8_TARGET_ARCH_X64
+
+// r12 membership in the allocatable pool, evaluated through the same
+// ALWAYS_ALLOCATABLE_GENERAL_REGISTERS list the register allocator consumes.
+constexpr bool R12InAllocatableSet() {
+  bool found = false;
+#define CHECK_ALLOCATABLE(R) \
+  if ((R).code() == r12.code()) found = true;
+  ALWAYS_ALLOCATABLE_GENERAL_REGISTERS(CHECK_ALLOCATABLE)
+#undef CHECK_ALLOCATABLE
+  return found;
+}
+
+// Invariant 2: FieldOffset derives solely from IsolateData::GetOffset minus
+// the TLT holder offset, and lands on the embedded ThreadLocalTop's own
+// bytes. execution-state.h pins kContext / kException /
+// kTopmostScriptHavingContext / kCEntryFP / kHandler / kJSEntrySP /
+// kIsOnCentralStackFlag itself; these are the remaining whitelisted fields.
+// Flag-independent: the ABI identity holds in both build modes.
+#define CHECK_EXECUTION_FIELD(ID, MEMBER)                                     \
+  static_assert(                                                              \
+      ExecutionState::FieldOffset(IsolateFieldId::ID) ==                      \
+          IsolateData::GetOffset(IsolateFieldId::ID) -                        \
+              ExecutionState::ThreadLocalTopHolderOffset(),                   \
+      "FieldOffset must derive from GetOffset minus the holder offset");      \
+  static_assert(ExecutionState::FieldOffset(IsolateFieldId::ID) ==            \
+                    offsetof(ThreadLocalTop, MEMBER),                         \
+                "FieldOffset must equal offsetof(ThreadLocalTop, " #MEMBER ")")
+CHECK_EXECUTION_FIELD(kCFunction, c_function_);
+CHECK_EXECUTION_FIELD(kPendingHandlerContext, pending_handler_context_);
+CHECK_EXECUTION_FIELD(kPendingHandlerEntrypoint, pending_handler_entrypoint_);
+CHECK_EXECUTION_FIELD(kPendingHandlerConstantPool,
+                      pending_handler_constant_pool_);
+CHECK_EXECUTION_FIELD(kPendingHandlerFP, pending_handler_fp_);
+CHECK_EXECUTION_FIELD(kPendingHandlerSP, pending_handler_sp_);
+CHECK_EXECUTION_FIELD(kNumFramesAbovePendingHandler,
+                      num_frames_above_pending_handler_);
+#undef CHECK_EXECUTION_FIELD
+
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+static_assert(kExecutionStateRegister.code() == r12.code(),
+              "x64 execution-state transport register must be r12");
+static_assert(!R12InAllocatableSet(),
+              "r12 must be reserved (ALLOC_R12) under the green flag");
+#else
+static_assert(R12InAllocatableSet(),
+              "flag-OFF x64 must stay byte-identical to upstream: r12 stays "
+              "an ordinary allocatable register");
+#endif  // V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+
+TEST(X64Test, ExecutionStateRegisterReservation) {
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  EXPECT_EQ(kExecutionStateRegister.code(), r12.code());
+  EXPECT_FALSE(R12InAllocatableSet())
+      << "ALLOC_R12 must drop r12 from the allocatable pool under the flag";
+#else
+  EXPECT_TRUE(R12InAllocatableSet())
+      << "flag-OFF x64 must keep r12 allocatable (upstream identity)";
+#endif
+}
+
+#endif  // V8_TARGET_ARCH_X64
 
 // ================================================================
 // COW write barrier integration tests

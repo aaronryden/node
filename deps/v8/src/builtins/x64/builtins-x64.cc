@@ -407,6 +407,46 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
 #endif
   }
 
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2 sites 3/4: arm the per-worker execution-state transport register (r12) at
+  // JS entry, AFTER the entry frame + root register are set up (the
+  // NoRootArrayScope above is closed, so the defensive else-branch can read the
+  // root-relative mirror) and BEFORE the first execution-field access (kCEntryFP,
+  // now r12-relative via the AsMemOperand reroute). Mirrors builtins-arm64.cc:
+  // 688-711. Under true-parallel green mode each OS worker carries its OWN
+  // ExecutionState* in a caller register, so r12 is armed to THIS worker's block
+  // instead of the shared IsolateData::execution_state_base_ mirror -- that
+  // shared-mirror read is what desynced the transport across workers. r12 is
+  // callee-saved and was pushed in the prologue (above), so the incoming value is
+  // restored on exit; the arm overwrites it only for this JS invocation. The
+  // three entry_trampoline values are exactly the three callers of
+  // Generate_JSEntryVariant (:547/:551/:556); the else is a defensive fallback
+  // (unreachable today).
+  //   kRunMicrotasksTrampoline: execution_state_base is the 3rd C arg
+  //     (kCArgRegs[2]; execution.cc:496-498), surviving the prologue -- which
+  //     writes only rbp/r13/r14 and preserves the callee-saves by push, so
+  //     kCArgRegs[2] (rdx on SysV, r8 on Win) is untouched.
+  //   kJSEntry/kJSConstructEntry: execution_state_base is the 7th arg, on the
+  //     stack -- SysV [rbp+16] (retaddr then arg7), Win [rbp+64] (retaddr +
+  //     32-byte home space for rcx/rdx/r8/r9, then argc/argv/exec_state; cf.
+  //     EntryFrameConstants::kArgcOffset=48/kArgvOffset=56 in
+  //     frame-constants-x64.h). execution.cc:457-459 passes
+  //     CurrentExecutionStateBase() as arg 7.
+  if (entry_trampoline == Builtin::kRunMicrotasksTrampoline) {
+    __ movq(kExecutionStateRegister, kCArgRegs[2]);
+  } else if (entry_trampoline == Builtin::kJSEntryTrampoline ||
+             entry_trampoline == Builtin::kJSConstructEntryTrampoline) {
+#ifdef V8_TARGET_OS_WIN
+    static constexpr int kExecutionStateArgOffset = 8 * kSystemPointerSize;
+#else
+    static constexpr int kExecutionStateArgOffset = 2 * kSystemPointerSize;
+#endif
+    __ movq(kExecutionStateRegister, Operand(rbp, kExecutionStateArgOffset));
+  } else {
+    __ InitializeExecutionStateRegister();
+  }
+#endif  // V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+
   // Save copies of the top frame descriptor on the stack.
   Operand c_entry_fp_operand = __ AsMemOperand(IsolateFieldId::kCEntryFP);
 
@@ -1563,7 +1603,15 @@ void Builtins::Generate_InterpreterPushArgsThenFastConstructFunction(
   // Push arguments + implicit receiver.
   Register argc_without_receiver = r11;
   __ leaq(argc_without_receiver, Operand(rax, -kJSArgcReceiverSlots));
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2 site 6: r12 is the execution-state transport register under the flag, so
+  // it cannot be the push-args scratch. r9 substitutes (r11 is taken by
+  // argc_without_receiver; r9 is free in this live range -- Generate_FastConstruct
+  // does not otherwise use r9).
+  GenerateInterpreterPushArgs(masm, argc_without_receiver, rcx, r9);
+#else
   GenerateInterpreterPushArgs(masm, argc_without_receiver, rcx, r12);
+#endif
   // Implicit receiver as part of the arguments (patched later if needed).
   __ PushRoot(RootIndex::kTheHoleValue);
 
@@ -2433,10 +2481,21 @@ void Builtins::Generate_CallOrConstructVarargs(MacroAssembler* masm,
   // rcx: Number of arguments to make room for.
   // rax: Number of arguments already on the stack.
   // r8: Points to first free slot on the stack after arguments were shifted.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2 site 6: r12 is the execution-state transport register under the flag; r11
+  // substitutes for scratch2 (r9 is live as `current` in the copy loop below).
+  Generate_AllocateSpaceAndShiftExistingArguments(masm, rcx, rax, r8, r9, r11);
+#else
   Generate_AllocateSpaceAndShiftExistingArguments(masm, rcx, rax, r8, r9, r12);
+#endif
   // Copy the additional arguments onto the stack.
   {
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+    // X2 site 6: r11 substitutes for the copy-loop value register (r12 reserved).
+    Register value = r11;
+#else
     Register value = r12;
+#endif
     Register src = rbx, dest = r8, num = rcx, current = r9;
     __ Move(current, 0);
     Label done, push, loop;
@@ -2516,8 +2575,16 @@ void Builtins::Generate_CallOrConstructForwardVarargs(MacroAssembler* masm,
     // r8: Number of arguments to make room for.
     // rax: Number of arguments already on the stack.
     // r9: Points to first free slot on the stack after arguments were shifted.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+    // X2 site 6: r12 is the execution-state transport register under the flag;
+    // r11 substitutes for scratch1 (r15 stays scratch2; r9 is the live
+    // first-free-slot pointer, so r11 is the free substitute).
+    Generate_AllocateSpaceAndShiftExistingArguments(masm, r8, rax, r9, r11,
+                                                    r15);
+#else
     Generate_AllocateSpaceAndShiftExistingArguments(masm, r8, rax, r9, r12,
                                                     r15);
+#endif
 
     // Point to the first argument to copy (skipping receiver).
     __ leaq(rcx, Operand(rcx, times_system_pointer_size,
@@ -2699,10 +2766,20 @@ void Generate_PushBoundArguments(MacroAssembler* masm) {
       // offset in order to be able to move decl(rbx) right before the loop
       // condition. This is necessary in order to avoid flags corruption by
       // pointer decompression code.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+      // X2 site 6: r12 is the execution-state transport register under the flag;
+      // r11 substitutes for the bound-arg value (the live set here is
+      // rax/rbx/rcx/r10/r8, so r11 is free).
+      __ LoadTaggedField(
+          r11, FieldOperand(rcx, rbx, times_tagged_size,
+                            OFFSET_OF_DATA_START(FixedArray) - kTaggedSize));
+      __ Push(r11);
+#else
       __ LoadTaggedField(
           r12, FieldOperand(rcx, rbx, times_tagged_size,
                             OFFSET_OF_DATA_START(FixedArray) - kTaggedSize));
       __ Push(r12);
+#endif
       __ decl(rbx);
       __ j(greater, &loop);
     }
@@ -4077,6 +4154,15 @@ void Builtins::Generate_WasmOnStackReplace(MacroAssembler* masm) {
   __ jmp(kScratchRegister);
 }
 
+// X2 site 5: the central-stack switch below uses r12 (kOldSPRegister) as the
+// saved-SP holder / switch flag. Under the green execution-state flag r12 is the
+// transport register and can be DORMANT (bytecode-array base) when an
+// interpreted-JS->wasm chain reaches here, so the switch is gated out (option
+// (a) of the kIsOnCentralStackFlag decision; see Addendum 2). The frame-layout
+// constant kSwitchToTheCentralStackSlots is KEPT so the exit-frame size is
+// unchanged. Residual risk: wasm+JSPI runtime calls under green x64 flag-ON lose
+// the runtime-call stack switch (unexercised by the conduit suite).
+#if !defined(V8_ENABLE_GREEN_WORKER_EXECUTION_STATE)
 namespace {
 static constexpr Register kOldSPRegister = r12;
 
@@ -4174,6 +4260,7 @@ void SwitchFromTheCentralStackIfNeeded(MacroAssembler* masm,
 }
 
 }  // namespace
+#endif  // !V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
 
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -4220,9 +4307,9 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   const int kReservedStackSlots = kSwitchToTheCentralStackSlots;
   CHECK_LE(result_size, kMaxRegisterResultSize);
 #endif  // V8_TARGET_OS_WIN
-#if V8_ENABLE_WEBASSEMBLY
+#if V8_ENABLE_WEBASSEMBLY && !defined(V8_ENABLE_GREEN_WORKER_EXECUTION_STATE)
   const int kR12SpillSlot = kReservedStackSlots - 1;
-#endif  // V8_ENABLE_WEBASSEMBLY
+#endif  // V8_ENABLE_WEBASSEMBLY && !V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
 
   __ EnterExitFrame(kReservedStackSlots, builtin_exit_frame
                                              ? StackFrame::BUILTIN_EXIT
@@ -4248,11 +4335,11 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   // rax: number of arguments including receiver
   // r15: argv pointer (C callee-saved).
 
-#if V8_ENABLE_WEBASSEMBLY
+#if V8_ENABLE_WEBASSEMBLY && !defined(V8_ENABLE_GREEN_WORKER_EXECUTION_STATE)
   if (switch_to_central_stack) {
     SwitchToTheCentralStackIfNeeded(masm, kR12SpillSlot);
   }
-#endif  // V8_ENABLE_WEBASSEMBLY
+#endif  // V8_ENABLE_WEBASSEMBLY && !V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
 
   // Check stack alignment.
   if (v8_flags.debug_code) {
@@ -4302,11 +4389,11 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   __ CompareRoot(rax, RootIndex::kException, ComparisonMode::kFullPointer);
   __ j(equal, &exception_returned);
 
-#if V8_ENABLE_WEBASSEMBLY
+#if V8_ENABLE_WEBASSEMBLY && !defined(V8_ENABLE_GREEN_WORKER_EXECUTION_STATE)
   if (switch_to_central_stack) {
     SwitchFromTheCentralStackIfNeeded(masm, kR12SpillSlot);
   }
-#endif  // V8_ENABLE_WEBASSEMBLY
+#endif  // V8_ENABLE_WEBASSEMBLY && !V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
 
   // Check that there is no exception, otherwise we
   // should have returned the exception sentinel.

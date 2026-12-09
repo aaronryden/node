@@ -304,10 +304,249 @@ flag-ON regions builtins-arm64.cc:688/:980/:4510 — x64 mirrors inside its own
 flag-ON regions); zero V8_ENABLE_GREEN_WORKER_EXECUTION_STATE hits in any x64
 .cc file ✓ (surface is arch-neutral C++ + arm64-only pre-X2, as expected).
 
+## Addendum 2 — X2 as-built: r12 reserved as the x64 execution-state transport (2026-12-09)
+
+Landed on `feature/green-threads` (base HEAD 821b043c0a6). 8 files, +423/−7, every
+change under `#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE` (explicit per-site
+`#ifdef`, not constexpr substitution) so flag-OFF x64 builds are byte-identical to
+upstream. `tools/v8_gypfiles/features.gypi` x64 gate untouched (X5's job). The
+arch-neutral C++ infra (execution.cc 7th-arg, execution-state.h, PerIsolateThreadData,
+isolate.cc, deoptimizer.cc re-arm) was already present and needed no change.
+
+### Per-site as-built outcomes (binding list 1–13, Addendum 1)
+
+1. **register-x64.h** — `ALLOC_R12(V)` macro pair (empty under the flag / `V(r12)`
+   otherwise) inserted before `ALWAYS_ALLOCATABLE_GENERAL_REGISTERS`; only that list's
+   `V(r12)` → `ALLOC_R12(V)` (the `GENERAL_REGISTERS` list at :26 keeps `V(r12)` — it is
+   the literal-register list, not the allocator pool). `constexpr Register
+   kExecutionStateRegister = r12;` under the flag after the kPtrComprCageBaseRegister
+   block. x64 has NO `ALIAS_REGISTER` macro (grep: zero hits) — the spec's wording is
+   shorthand; a plain `constexpr` matches the `kRootRegister` style.
+   `kInterpreterBytecodeArrayRegister` stays r12 (the dormancy source).
+2. **macro-assembler-x64.h** — `#include "src/execution/execution-state.h"` under the
+   flag (sorted position; include is cycle-free — pulls only isolate-data.h +
+   thread-local-top.h). `AsMemOperand` reroute returns BEFORE the
+   `DCHECK(root_array_available())` (rerouted operands are r12-relative, need no root
+   array), mirroring arm64-inl.h:40-60 ordering, with `&& id !=
+   IsolateFieldId::kCFunction` (kCFunction stays root-relative — see Deviations).
+   `InitializeRootRegister(bool arm_execution_state = true)` as an `#ifdef/#else` dual
+   inline (ON: arms via `InitializeExecutionStateRegister()` after the cage load; OFF:
+   byte-identical upstream signature — no default arg in the OFF build, so the mangled
+   name is unchanged). Declarations for `InitializeExecutionStateRegister`,
+   `LoadExecutionField`, `StoreExecutionField`, `LoadExecutionFieldAddress`.
+3. **builtins-x64.cc JSEntry arm** — inserted at **:410**, i.e. AFTER the
+   `NoRootArrayScope` closes (:408) and BEFORE the first execution-field access
+   (`AsMemOperand(kCEntryFP)` at :451). A 3-branch mirror of builtins-arm64.cc:688-711:
+   `kRunMicrotasksTrampoline` → `movq(kExecutionStateRegister, kCArgRegs[2])`;
+   `kJSEntryTrampoline`/`kJSConstructEntryTrampoline` → `movq` from the 7th-arg stack
+   slot (SysV `[rbp+16]`, Win `[rbp+64]`); **else → `InitializeExecutionStateRegister()`**
+   (arm64's defensive fallback, mirrored faithfully — NOT `UNREACHABLE`). r12 is pushed
+   in the prologue (:370) and popped at the epilogue (:575), so the arm overwrites the
+   incoming callee-save only for this JS invocation.
+4. **RunMicrotasks arm** — the `kCArgRegs[2]` branch lives inside
+   `Generate_JSEntryVariant` (which dispatches all three `entry_trampoline` values;
+   callers :547/:551/:556). See Reconciliations.
+5. **builtins-x64.cc CEntry** — central-stack path gated (option (a), see Deviations):
+   the `namespace { kOldSPRegister = r12; SwitchTo/SwitchFromTheCentralStackIfNeeded }`
+   block is wrapped `#if !defined(V8_ENABLE_GREEN_WORKER_EXECUTION_STATE)` (:4165–4263),
+   and both call sites (`SwitchToTheCentralStackIfNeeded` :4340, `SwitchFrom…` :4394) +
+   `kR12SpillSlot` are gated `#if V8_ENABLE_WEBASSEMBLY && !defined(…)`. The frame-layout
+   constant `kSwitchToTheCentralStackSlots` is KEPT so the exit-frame size is unchanged.
+   x64 CEntry never calls `InitializeRootRegister` (r13 + r12 are structurally reserved →
+   armed by inheritance); `InitializeRootRegister(bool)` was still added for arch-neutral
+   parity (code-generator.cc:338-339 calls the no-arg form → default `true` → arms).
+6. **builtins-x64.cc scratch moves** (4 sites, each `#ifdef/#else` so the flag-OFF line
+   is byte-identical): `Generate_InterpreterPushArgsThenFastConstructFunction` push-args
+   scratch r12→**r9** (r11 is taken by `argc_without_receiver`; r9 free in the live
+   range); `Generate_CallOrConstructVarargs` shift-args 6th-arg + copy-loop `value`
+   r12→**r11** (r9 live as `current`); `Generate_CallOrConstructForwardVarargs` shift-args
+   5th-arg r12→**r11** (r15 stays scratch2; r9 is the live first-free-slot pointer);
+   `Generate_PushBoundArguments` bound-arg value r12→**r11** (live set rax/rbx/rcx/r10/r8).
+7. **liftoff-assembler-defs.h** — `kLiftoffAssemblerGpCacheRegs` drops r12 under the flag
+   (9 remain: `{rax,rcx,rdx,rbx,rsi,rdi,r8,r9,r15}`); `kLiftoffFrameSetupFunctionReg`
+   r12→**r8**. r8 satisfies every constraint: it is in the cache list, NOT a wasm GP param
+   reg `{rsi,rax,rdx,rcx,rbx,r9}` (liftoff-assembler-x64-inl.h:202-206 static_assert), not
+   a scratch reg (r10/r11), and ≠ rsi/r13/r14 (defs.h:158-162 asserts). `kMaxGpRegCode`
+   (= `…last().code()`, liftoff-register.h:123) is unaffected — r15 stays last in both
+   lists. **frame-constants-x64.h** `WasmDebugBreakFrameConstants::kPushedGpRegs` synced
+   (drops r12 under the flag) — WasmDebugBreak pushes/pops exactly the Liftoff GP cache
+   regs, so the two lists must agree (coupling is by comment convention,
+   frame-constants-x64.h:112-114, not a static_assert).
+8. **baseline-assembler-x64-inl.h** — `kScratchRegisters[]` drops r12 under the flag
+   (`{r8,r9,r11,r15}`). Every `AcquireScratch` site in baseline/x64 takes at most a few
+   per (possibly nested) scope, well under the 4-register pool.
+9. **macro-assembler-x64.cc CallApiFunctionAndReturn** — incoming r12 spilled with
+   `pushq(r12)` + `AllocateStackSpace(kSystemPointerSize)` (net −16, preserves 16-byte
+   alignment across `call(function_address)`) before the HandleScope block; restored with
+   `addq(rsp, Immediate(kSystemPointerSize))` THEN `popq(r12)` (LIFO: addq skips the alloc
+   slot, popq reads the pushed value) after `bind(&leave_exit_frame)`. The spill point is
+   verified: `prev_next_address_reg = r12` is only *declared* there (no codegen); the first
+   clobber is after the spill. Normal + delete paths both arrive at the restore with
+   rsp = −16; the exception path (TailCallRuntime) bypasses it — the unwinder resets rsp to
+   the JS handler SP, discarding the transient bytes. arm64 got this for free (x19/x20/w21
+   for HandleScope, macro-assembler-arm64.cc:4916-4918, leaving x25 untouched); x64 has no
+   free callee-save (rbx caller-held, r13/r14 root/cage), so r12 must be explicitly spilled.
+10. **macro-assembler-x64.cc** — `kGreenExecutionModeBit = 2` (file-scope static
+    constexpr, mirrors arm64-inl.h:1240) + `InitializeExecutionStateRegister()` + the three
+    execution-field accessors, inserted after `StoreRootRelative` in one `#ifdef` block.
+    `InitializeExecutionStateRegister`: `leaq(kExecutionStateRegister, Operand(kRootRegister,
+    IsolateData::GetOffset(kThreadLocalTop)))`, then `movb(kScratchRegister,
+    AsMemOperand(kExecutionMode))` + `testb(…, 1 << kGreenExecutionModeBit)` +
+    `j(zero, &done)` + `movq(kExecutionStateRegister, AsMemOperand(kExecutionStateBase))` +
+    `bind(&done)`. `movb(Register, Operand)` (assembler-x64.cc:1938-1948) emits MOV r8,r/m8
+    with 32-bit REX → loads into r10d zero-extending; the low byte is the mode byte and the
+    bit-2 test is correct regardless of upper bits. r10 (kScratchRegister) is safe at the
+    only caller (codegen prologue, no live r10). `LoadExecutionField`/`StoreExecutionField`/
+    `LoadExecutionFieldAddress` mirror macro-assembler-arm64.cc:2157-2180 (the x64 Operand
+    takes `int32_t`, so `LoadExecutionFieldAddress` adds an explicit `static_cast<int32_t>`).
+    **Zero generated-code callers** — an explicit per-worker API-parity surface (the caller
+    opts in); documented, not dead code to remove.
+11. **NO edits (verified)** — reseed exclusion (x64 JSEntry never reseeds callee-saves),
+    regexp x64 (r12 is push/backup/restore around matches, wrapper-safe), copy candidates
+    (arm64-only — code-generator-x64.cc has ZERO r12 refs), deoptimizer.cc re-arm
+    (arch-neutral, compiles once the alias exists), features.gypi (site 12).
+12. **features.gypi x64 gate STAYS OFF** — `tools/v8_gypfiles/features.gypi:565-570`
+    untouched (the `-D` emit is gated `v8_target_arch=="arm64"`; flipping it is X5).
+    Flag-OFF x64 byte-identity is via the `ALLOC_R12` macro pattern + per-site `#ifdef/#else`.
+13. **Tests + risk/verify** — `green-thread-tests.cc` gains
+    `X64Test.ExecutionStateRegisterReservation` (under `#if V8_TARGET_ARCH_X64`) with
+    namespace-scope `static_assert`s: `kExecutionStateRegister.code() == r12.code()` +
+    r12 absent from `ALWAYS_ALLOCATABLE_GENERAL_REGISTERS` under the flag / present without;
+    and `ExecutionState::FieldOffset(id) == IsolateData::GetOffset(id) −
+    GetOffset(kThreadLocalTop)` baking for the 7 whitelisted fields NOT already pinned by
+    execution-state.h's header asserts (kCFunction, kPendingHandler{Context,Entrypoint,
+    ConstantPool,FP,SP}, kNumFramesAbovePendingHandler), each cross-checked against
+    `offsetof(ThreadLocalTop, member)`. docker x64 is compile-only, so `static_assert` (not
+    `EXPECT`) is the real check. The r12 literal audit is complete: grep across
+    codegen/x64, baseline/x64, wasm/baseline/x64, interpreter/x64, builtins/x64 leaves only
+    the flag-OFF `#else` branches.
+
+### Deviations & reconciliations from the binding site list
+
+- **kCFunction stays root-relative (spec-mandated deviation, Addendum 1 :233-237/:258).**
+  `AsMemOperand` reroute excludes `kCFunction`. The CEntry write `movq(AsMemOperand
+  (kCFunction), rbx)` (builtins-x64.cc:4319) therefore stays root-relative even when r12 is
+  dormant — a dormant-r12 write through CEntry would corrupt the bytecode array. kCFunction
+  is profiling-only, so root-relative is a safe degradation. arm64 reroutes it; x64 does not.
+- **kIsOnCentralStackFlag — option (a): gate the central-stack path under green.** The
+  `kIsOnCentralStackFlag` READ (builtins-x64.cc:4187) sits inside
+  `SwitchToTheCentralStackIfNeeded`, which uses r12 (`kOldSPRegister`) as the saved-SP
+  holder / switch flag. Under the flag r12 can be DORMANT when an interpreted-JS→wasm chain
+  reaches CEntry, so `kOldSPRegister` would carry the bytecode array as "old SP". Chosen
+  resolution (a): compile the whole central-stack namespace out under the flag
+  (:4165–4263) + gate both call sites; KEEP `kSwitchToTheCentralStackSlots` so the exit-frame
+  size is unchanged (its sole reader, the gated `cmpb`, is compiled out). The field stays in
+  the whitelist (harmless — no ungated reader). Residual: wasm+JSPI runtime calls under green
+  x64 flag-ON lose the runtime-call stack switch (unexercised by the conduit suite).
+- **Win 7th-arg offset = `[rbp+64]`.** frame-constants-x64.h:66-68 documents
+  `kArgcOffset = 6*kSystemPointerSize` (48) / `kArgvOffset = 7*…` (56) as "Stack offsets for
+  arguments passed to JSEntry" (Win) ⟹ the 7th arg (execution_state_base) is `[rbp+64]` on
+  Win, `[rbp+16]` on SysV (retaddr then arg7). execution.cc confirms: Call/Construct 7-arg
+  signature :410-419 passes `isolate->CurrentExecutionStateBase()` as arg 7 (:457-459);
+  RunMicrotasks 3-arg :472-479 passes it as arg 3 (:496-498). `kCArgRegs[2]` is the 3rd arg
+  on both ABIs (Win {rcx,rdx,r8,r9} register-x64.h:116; SysV {rdi,rsi,rdx,rcx,r8,r9} :126).
+- **Site 4 reconciliation — the arm is in the variant, not :691-695.** The spec's
+  "builtins-x64.cc:691-695 — RunMicrotasks trampoline arm from kCArgRegs[2]" points at
+  `Generate_RunMicrotasksTrampoline` (:731), which is a *different* builtin (it reads
+  `kCArgRegs[1]` → queue reg and tail-calls kRunMicrotasks). The x64 arming for ALL three
+  entry types lives in `Generate_JSEntryVariant` (the `entry_trampoline ==
+  kRunMicrotasksTrampoline` branch), mirroring arm64 where the arm is in the JSEntry variant
+  (builtins-arm64.cc:688-711), not in a separate trampoline. Functionally equivalent; the
+  spec line ref was a location shorthand.
+- **Site 3 arm placement — :410, not the ":399-407 region".** The defensive else-branch
+  calls `InitializeExecutionStateRegister()`, whose fallback reads
+  `AsMemOperand(kExecutionMode/kExecutionStateBase)` — NOT whitelisted → root-relative →
+  `DCHECK(root_array_available())`. Inside the `NoRootArrayScope` (closes :408) that DCHECK
+  would fire. Placing the arm AFTER the scope closes (:410) is safe for both branches; the
+  main arm path (pure `movq`) works in either position and the reachable paths are identical.
+  The spec's ":399-407 region" is read as "after root init", which :410 satisfies.
+- **Load/StoreExecutionField are zero-caller.** They are an explicit per-worker accessor
+  surface (mirroring arm64) that generated code does not yet call; kept for API parity and
+  future callers, documented as such (not stubs).
+
+### Dormancy gap — the key X2 finding (residual risk, LATENT)
+
+The `AsMemOperand` reroute is **field-granular and context-blind**: with the flag ON, every
+whitelisted field (except kCFunction) is r12-relative at EVERY use site, regardless of
+whether r12 currently holds an `ExecutionState*` (armed) or the interpreter bytecode-array
+base (dormant — `kInterpreterBytecodeArrayRegister`, Addendum 1 :214-219). The two sites
+Addendum 1 explicitly flagged are mitigated (kCFunction excluded; central-stack gated). The
+following whitelisted-field consumers remain rerouted and are **NOT context-guarded**, so an
+interpreted-JS→wasm→runtime-call chain that reaches them while r12 is dormant would read /
+write through the bytecode-array base:
+
+- **EnterExitFrame / LeaveExitFrame** (macro-assembler-x64.cc — MacroAssembler methods, not
+  builtins): `:4696` kCEntryFP + `:4697` kContext (Enter), `:4721`/`:4723` kContext +
+  `:4727` kCEntryFP (Leave). Called from the ungated `Generate_CEntry` (:4314/:4410) and the
+  CallApiCallback/CallApiAccessor exit-frame paths.
+- **Generate_CEntry pending-handler / exception path** (builtins-x64.cc): `:4404` kException,
+  `:4437` kNumFramesAbovePendingHandler, `:4444-4446` kPendingHandler{Context,SP,FP},
+  `:4457` kCEntryFP, `:4460` kPendingHandlerEntrypoint.
+- Further consumers in the deopt / debug-break / exception-epilogue regions
+  (builtins-x64.cc `Generate_DeoptimizationEntry` :4950, `Generate_DumpFrame` :5195,
+  `Generate_DeoptimizationEntry_LazyAfterFastCall` :5375) — debug/deopt paths, same class.
+
+kHandler (macro-assembler-x64.cc:3949/:3952/:3957) is **not** part of the gap: its only
+callers are the JSEntry boundary (armed region).
+
+**Why this is LATENT, not a live x64 bug:** the x64 feature gate is OFF until X5
+(features.gypi :565-570), X2 verification is compile-only, and the conduit suite runs on
+arm64 (where the same field-granular reroute exists and passes 30/30 — the suite does not
+exercise an interpreted-JS→wasm→runtime-call→exception chain with a dormant transport
+register). No x64 flag-ON runtime path is enabled today.
+
+**Resolution options:** a field-granular predicate cannot exclude these without also
+excluding JSEntry's armed-region uses of the *same* fields (kCEntryFP/kContext are written
+by EnterExitFrame in both armed and dormant contexts), so a per-field carve-out is not
+sound. The principled fix is **topology-dependent**: under Design A (own-heap Node isolates,
+AGENTS.md green-spawn requirement 3) the transport register is never dormant — each body has
+its own armed `ExecutionState*` for the frame's life — so the gap dissolves. Until Design A
+lands, the gap is a documented residual for X5/X6 (enabling + runtime-hardening) to close,
+either by arming r12 at the CEntry/exit-frame boundary or by a context predicate keyed on the
+green execution-state mode.
+
+### Verification (X2, 2026-12-09)
+
+- **arm64 build**: `ninja -C out/Release node -j20` → `[51/51] LINK node, POSTBUILDS`;
+  zero `error:`/`FAILED:`/`ninja: build stopped` (log `/tmp/gt_x2_build.log`). The shared
+  header consumers (liftoff-assembler.o, deoptimizer.o, code-generator.o, builtins-arm64.o)
+  recompiled through the arm64 preprocessor — the x64-branch edits are preprocessor-skipped,
+  so arm64 is unaffected. No zombie nodes.
+- **conduit acceptance**: `tests/green-threads-conduit/conduit_acceptance.sh` → **ALL_GREEN,
+  30/30 harnesses rc=0** (log `/tmp/gt_x2_acceptance.log`).
+- **setTimeout repro**: `/tmp/gt_settimeout_repro.js` → `REPRO_DONE`, **rc=0 in both modes**
+  (default parallel + `GT_SHARED_HEAP=1` serial); no 15s watchdog wedge; no zombie nodes.
+- **x64 force-compile** (docker `node-x64-build:latest`, linux/amd64 under QEMU): the touched
+  TUs re-invoked from `ninja -t compdb cxx` with `-DV8_ENABLE_GREEN_THREADS
+  -DV8_ENABLE_GREEN_WORKER_EXECUTION_STATE` force-added (the flags are OFF on x64 until X5, so
+  a normal compile would skip every `#ifdef` path), `-fsyntax-only` (compiler-side TUs — clang
+  type-checks the Assembler instruction-stream construction but never executes codegen, so
+  syntax-only exercises the identical C++/template/static_assert/`#ifdef` checking a full `-c`
+  would). Targets: builtins-x64.cc, macro-assembler-x64.cc, code-generator-x64.cc,
+  liftoff-compiler.cc, baseline-compiler.cc, liftoff-assembler.cc. **Result: 6/6 TUs compile
+  clean with the green defines** (log `/tmp/gt_x2_x64_verify.log`). code-generator-x64.cc's
+  `v8_compiler_for_mksnapshot_source_set` entry first failed on a missing
+  `absl/numeric/int128.h` include — that source-set's standalone compdb command lacks
+  `-I…/deps/v8/third_party/abseil-cpp` (the normal build supplies it via a config; the header
+  exists in-tree). Adding the include made BOTH code-generator-x64.cc source-sets compile — an
+  environmental include-path artifact, flag-independent, unrelated to X2 (the `v8_compiler`
+  source-set compiled clean throughout, proving the r12/macro-assembler changes type-check in
+  that TU).
+- **flag-OFF identity**: the `ALLOC_R12` macro + per-site `#ifdef/#else` keep flag-OFF x64
+  byte-identical to upstream (no default arg in the OFF `InitializeRootRegister` → mangled
+  name unchanged).
+
 ## Open items
 
 - Register choice: RESOLVED — r12 (Addendum 1).
+- **X2 (r12 reservation): LANDED** (Addendum 2, 2026-12-09) — compile-verified on x64,
+  arm64 regression green. Residual for X5/X6: the dormancy gap (Addendum 2) — the ungated
+  EnterExitFrame/LeaveExitFrame + CEntry pending-handler execution-field consumers — closes
+  under Design A or by arming r12 at the exit-frame boundary; LATENT until the x64 gate flips.
+- X5 (features.gypi x64 gate flip) and X6 (runtime hardening) remain; the x64 `-D` emit is
+  still gated `v8_target_arch=="arm64"` (features.gypi:565-570).
 - macOS x64: out of scope (port plan :14-16). (a) is arch-pure, so it would work if
   macOS x64 ever enters scope.
 - Design-A migration (own-heap isolates) remains the main green-threads arc per
-  AGENTS.md; when it lands, the transport reservation becomes removable (decision 2).
+  AGENTS.md; when it lands, the transport reservation becomes removable (decision 2) and the
+  dormancy gap dissolves (Addendum 2).
