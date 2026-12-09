@@ -1,12 +1,17 @@
 # X7 — Bridge async stream events into the green body (Fix A1)
 
-Status: **designed, not started.** Arch-independent (works on arm64 today); it is
-about the green↔main boundary, not the x64 port. Cross-ref:
+Status: **X7.1 DISPROVEN on first contact (2026-12-09).** In-body push streams
+(`createReadStream` + `'data'`/`'end'`/`'error'`) already work end-to-end on the
+current build, in BOTH topologies. The "emission gap" that motivated X7.1 was a
+measurement artifact — see "Correction" below. Remaining work is re-scoped to
+X7.2–X7.4 (backpressure semantics, terminal lifecycle + leak test, driver +
+example). Arch-independent (works on arm64 today); it is about the green↔main
+boundary, not the x64 port. Cross-ref:
 `plans/green-threads-x64-port-plan.md` (X0–X6 = arch port; X0 SHIPPED).
 
 Derived from a read-only architecture investigation of `src/green_threads.cc`,
 `src/green_conduit_endpoint.cc`, `deps/v8/src/execution/green-thread-scheduler.cc`,
-and `lib/green_threads.js` on 2026-12-09 (current arm64 binary).
+and `lib/green_threads.js` on 2026-12-08/09 (current arm64 binary).
 
 ## Goal
 
@@ -25,7 +30,7 @@ crosses the boundary. **No readline** — the body splits lines itself. (A2/read
 explicitly out of scope; it additionally needs green-realm timer/nextTick fidelity,
 which is broken — `setTimeout` in-body throws `ErrorCaptureStackTrace is not defined`.)
 
-## Key finding: the delivery spine already exists
+## Key finding: the delivery spine already exists (and the whole path works)
 
 The push channel is fully wired and battle-hardened (campaign Batch 5 / B5b / B5c / B5d):
 
@@ -47,47 +52,75 @@ The push channel is fully wired and battle-hardened (campaign Batch 5 / B5b / B5
 - Pre-subscription `'error'`/`'end'` races are already handled (auto-error snapshot/replay
   `:2132`/`:3142`; live results register with `auto_error_listener` `:2367`).
 
-**The gap — why the probe saw 0 `'data'` events — is the EMISSION side.** Nothing makes
-the real `ReadStream` flow and keep emitting while the body consumes:
+## Correction (2026-12-09): there is no emission gap
 
-- *One-shot topology:* main blocks joining the drive (`RunTasks`) and the pump never
-  `uv_run`s (`:5636-5640`) → libuv fd-read completions are never processed → the stream
-  can never emit. Fundamental deadlock for push streams.
-- *Persistent topology:* the detached cb drains `nextTick` (`:3367-3393`) and the main
-  loop is alive, but the stream may not be `resume()`d/flowing; once it emits, the
-  kHandler delivery chain above should fire.
+The original design said "THE GAP = the EMISSION side — nothing makes the real stream
+flow", based on probes showing an in-body `createReadStream` delivering zero `'data'`
+events. **That conclusion was a measurement artifact, disproven by direct probes:**
 
-## Design decision: persistent/conduit topology only
+- `/tmp/gt_x71_repro.js` (persistent conduit spawn `{ res }` + in-body
+  `createReadStream`): **301 `'data'` events, 76890/76890 bytes byte-exact, `'end'`
+  fired, no error.** The stream flows and events are delivered.
+- `/tmp/gt_x71_verify.js` P1 (chunk shape): the chunk that crosses is a **green-realm
+  `Uint8Array`** (`[object Uint8Array]`, ctor `Uint8Array`). `chunk.toString('utf8')`
+  returns `"120,55,49,45,...`" — comma-joined byte values (TypedArray toString ignores
+  the encoding argument; `Buffer` is NOT a green-realm global). The original probes
+  split lines with `chunk.toString('utf8')` → no `\n` ever found → zero lines →
+  misread as "zero data events". `TextDecoder` decodes the same chunk correctly.
+- `/tmp/gt_x71_verify.js` P2 (full example-body shape): in-body `createReadStream` +
+  `TextDecoder` (stream mode) + line split + sync-handler queue + per-line
+  `await conn.write` → **2000/2000 lines, parks=19, 76890/76890 bytes exact,
+  `X71_VERIFY_PASS`.**
+- One-shot push streams were ALSO already working: `gt_green_live_objects.js` T2/T3/T5
+  (acceptance gate, `failures=0`) assemble a file byte-exact from `'data'` events with
+  faithful ENOENT rejection and real pause/resume backpressure. The earlier claim that
+  the one-shot pump "never `uv_run`s → fundamental deadlock" was wrong.
 
-X7 targets the persistent spawn (`{ res }` conduit) / `conduit()+bind+conduitDrive`
-topology, where the main event loop is provably alive (`GreenEmbRpcDetachedCb` `:3360`
-services RPC + drains ticks). **One-shot spawn is documented as unsupported for push
-streams** (the emission deadlock is fundamental — no `uv_run`). This matches the
-feature's home: streaming into a live `res` needs a live main loop anyway.
+**The decode rule for green bodies (product knowledge):** stream chunks cross as
+green-realm `Uint8Array`s. Decode with `require('util').TextDecoder` in **stream mode**
+(`{ stream: true }` — multi-byte chars straddle chunk boundaries). Do NOT use
+`chunk.toString('utf8')` (comma-joined numbers) and `Buffer` statics are unavailable
+in-body.
 
-## Build items (small and surgical — completion, not a new mechanism)
+**Consequence:** X7.1 (flow-activation pump) needs no C++ — emission + delivery already
+work. The remaining X7 phases below are re-scoped accordingly.
 
-1. **Main-side stream pump (flow activation).** On `.on('data')` bind of a Readable:
-   ensure `resume()` and that the emb loop processes fs/libuv completions + `nextTick`.
-   Touch: `EmbRpcServiceInstanceCall` (`:2872` region) / `EmbRpcRegisterObject` (`:2217`)
-   for flow activation; `GreenEmbRpcHandlerCb` (`:2475`) consults a pause flag before
-   queueing.
-2. **`pause()`/`resume()` credit semantics.** v1 = **push-unbounded but ordered** (the
-   inbox is already per-owner FIFO) + the body cooperatively awaits between chunks
-   (mirroring conduit's "cooperative body keeps overflow ~1 chunk" contract,
-   `green_conduit_endpoint.cc:22-32`). `pause()` sets a flag the publisher checks under
-   the dead-handler set (`:2497` idiom) — pausing drops the *wake*, not the event.
-   Later: a bounded inbound-credit model mirroring the outbound budget (`kBudgetDepth` /
-   `kResWrite` `:622`; `kOutOverflowCapBytes` honest-failure `:652`).
-3. **Terminal lifecycle.** After `'end'`/`'error'`: the proxy is inert (calls throw
-   "is closed", `:3726-3742`); the body's read loop breaks on a sentinel (mirror
-   conduit's EOF→null, `:8267`). **destroy-on-settle / destroy-on-set-close** — today the
-   emb registry holds Globals for process lifetime (`:952-957`), so a live fs fd
-   outliving the body leaks until GC-notify (`:3460-3484`). Bind stream lifetime to the
-   body/set; `destroy()` registered streams on set close.
-4. **Thin JS driver** (`lib/green_threads.js`): e.g. `spawnReadable(path, body)` or
-   `conn.attachStream(id)` — binds the persistent set, arms the detached service,
-   forwards terminal state. All the plumbing is persistent-mode already.
+## Design decision: persistent/conduit topology is the supported home
+
+Both topologies deliver push-stream events today (one-shot: T2/T3/T5; persistent: the
+X7.1 probes). The persistent/conduit topology (`{ res }` conduit spawn /
+`conduit()+bind+conduitDrive`, where the main event loop is provably alive and
+`GreenEmbRpcDetachedCb` `:3360` services RPC + drains ticks) remains the supported home
+for streaming into a live `res`. One-shot spawn cannot bind `res`, so it cannot stream
+into a live HTTP response — that, not an emission deadlock, is the one-shot limitation.
+
+## Remaining build items (re-scoped)
+
+1. ~~Main-side stream pump (flow activation)~~ — **NOT NEEDED** (disproven; emission
+   works). If future regressions appear, re-probe with `/tmp/gt_x71_repro.js` first.
+2. **`pause()`/`resume()` credit semantics (X7.2).** The push path is fire-and-forget:
+   the sync `'data'` handler keeps queueing lines while the body is parked on
+   `conn.write`, so inbound queue growth is bounded only by the stream's read-ahead
+   (hwm) — fine for finite files, but a product-grade contract needs it spelled out.
+   v1 = **push-unbounded but ordered** (the inbox is already per-owner FIFO) + the body
+   cooperatively awaits between chunks (mirroring conduit's "cooperative body keeps
+   overflow ~1 chunk" contract, `green_conduit_endpoint.cc:22-32`). Later: a bounded
+   inbound-credit model mirroring the outbound budget (`kBudgetDepth` / `kResWrite`
+   `:622`; `kOutOverflowCapBytes` honest-failure `:652`), with `pause()` setting a flag
+   the publisher checks under the dead-handler set (`:2497` idiom).
+3. **Terminal lifecycle (X7.3).** After `'end'`/`'error'`: the proxy is inert (calls
+   throw "is closed", `:3726-3742`); the body's read loop breaks on a sentinel (mirror
+   conduit's EOF→null, `:8267`). **destroy-on-settle / destroy-on-set-close** — the emb
+   registry holds Globals for process lifetime (`:952-957`), so a stream (and its fd)
+   outliving the body leaks until GC-notify (`:3460-3484`) — *source-read claim, not yet
+   proven; X7.3 opens with a leak test* (fd count before/after streams outliving
+   bodies). Bind stream lifetime to the body/set; `destroy()` registered streams on set
+   close.
+4. **Thin JS driver + example rewrite (X7.4).** The example rewrite is the immediate
+   payoff: `examples/gt_conduit_http_file_stream_example.js` body switches from the
+   `readSync`-over-SAB chunk loop to a true async stream read (verified shape: P2
+   above). A `spawnReadable`/`attachStream` driver in `lib/green_threads.js` remains
+   optional polish.
 
 ## Race / edge risks (invariants the design must hold)
 
@@ -95,7 +128,7 @@ feature's home: streaming into a live `res` needs a live main loop anyway.
   wake-intent mutex (`:641`, `:1877-1889`), retire fence (`:1916-1934`). Do NOT add a
   second wake route that bypasses these.
 - **Data-before-end ordering:** guaranteed only via the per-owner FIFO (`:1761-1774`).
-  No inline fast path (the `FnConduitRecv` fast path `:1496` would reorder). X7 delivery
+  No inline fast path (the `FnConduitRecv` fast path `:1496` would reorder). Delivery
   stays inbox-only.
 - **Error before subscription** (fs ENOENT before the `.on('error')` RPC lands): handled
   by auto-error snapshot/replay (`:2132-2161`, `:3142-3171`); register streams with
@@ -119,33 +152,36 @@ feature's home: streaming into a live `res` needs a live main loop anyway.
 
 ## Verification
 
-- **New harness** (`tests/green-threads-conduit/`): persistent conduit spawn + in-body
-  `createReadStream` + `.on('data')` chunk count + `.on('end')`; assert byte-exact
-  assembly and terminal-event delivery. Plus a backpressure test (`pause`/`resume`
-  honored between chunks) and a **leak test** (fd count before/after a stream outlives
-  the body → destroy-on-settle works).
-- **Multibyte / UTF-8 straddle:** chunks splitting a multibyte char (reuse the TextDecoder
-  stream-mode pattern from the chunked file-stream example).
-- **Example payoff:** rewrite `examples/gt_conduit_http_file_stream_example.js` body from
-  the `readSync` chunk loop to a true async stream read (`createReadStream` + manual line
-  split, or `for await` if an async iterator surfaces).
+- **X7.1 probes (DONE, 2026-12-09):** `/tmp/gt_x71_repro.js` + `/tmp/gt_x71_verify.js`
+  (P1 chunk shape / P2 full body shape) — both pass; promotion candidates for
+  `tests/green-threads-conduit/` as a permanent regression gate.
+- **X7.2:** persistent-topology backpressure test (pause/resume honored between chunks;
+  queue-growth bound).
+- **X7.3:** leak test (fd count before/after a stream outlives the body →
+  destroy-on-settle works).
+- **Multibyte / UTF-8 straddle:** chunks splitting a multibyte char (TextDecoder
+  stream mode; the file-stream example's UTF-8 test covers it end-to-end).
+- **Example payoff:** `examples/gt_conduit_http_file_stream_example.js` body on a true
+  async stream read (ships with this correction's follow-up commit).
 
-## Phasing
+## Phasing (re-scoped 2026-12-09)
 
-- **X7.1** — flow-activation pump (persistent topology) + basic `'data'`/`'end'` delivery
-  harness → prove in-body `createReadStream` emits. (Smallest first win; validates the
-  emission-gap hypothesis before any backpressure work.)
-- **X7.2** — `pause()`/`resume()` credit semantics + backpressure harness.
-- **X7.3** — terminal lifecycle (destroy-on-settle, EOF sentinel, inert proxy) + leak harness.
-- **X7.4** — thin JS driver + example rewrite.
+- ~~**X7.1** — flow-activation pump + delivery proof~~ — **DISPROVEN on first contact:
+  nothing to build; emission + delivery already work** (probes above).
+- **X7.2** — backpressure semantics (persistent topology): spell out the
+  push-unbounded-but-ordered + cooperative-await contract; bounded inbound-credit model
+  after.
+- **X7.3** — terminal lifecycle: leak test first, then destroy-on-settle + EOF sentinel
+  + inert-after-close proxy.
+- **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
+  driver (`spawnReadable`/`attachStream`).
 
 ## Bottom line
 
-X7 completes an already-built mechanism. The green-side delivery spine (handler
-registration → emb wrapper → ordered per-owner inbox → fiber wake → green invocation)
-exists and is proven. What must be built is surgical: (1) a main-side flow-activation
-pump, (2) pause/resume credit on top of the inbox, (3) terminal-lifecycle binding,
-(4) a thin JS driver. Key files: `src/green_threads.cc` (flow activation at
-`EmbRpcServiceInstanceCall`/`EmbRpcRegisterObject`; pause flag in `GreenEmbRpcHandlerCb`),
-`lib/green_threads.js` (driver), and possibly a per-stream inbound-credit struct beside
-`GreenInboundWork` (`green_threads.cc:211`).
+The feature the campaign set out to build — streaming events crossing the green↔main
+boundary — **already exists and works**; the original probes were defeated by a
+green-realm decode artifact (`chunk.toString('utf8')` on a `Uint8Array`). What remains
+is hardening: a spelled-out backpressure contract (X7.2), lifecycle/leak proof (X7.3),
+and the example/driver payoff (X7.4). Key files if hardening lands:
+`src/green_threads.cc` (inbound-credit struct beside `GreenInboundWork` `:211`;
+destroy-on-settle at the registry `:952-957`), `lib/green_threads.js` (driver).
