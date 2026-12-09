@@ -6174,7 +6174,6 @@ struct GreenTimerEmbEntry {
   uv_timer_t timer;
   uint64_t id;
   bool repeat;
-  double interval_ms;
   GreenEmbRpcBodyCtx affinity;  // copied from the ADD message
 };
 
@@ -6187,7 +6186,8 @@ static std::unordered_map<uint64_t, GreenTimerEmbEntry*>
 
 static void GreenTimerEmbEntryFreeCb(uv_handle_t* handle) {
   // Runs on the daemon thread after libuv finalizes the handle: the entry is
-  // off the map already (the CANCEL drain erased it before uv_close).
+  // off the map already (the CANCEL drain or the one-shot expiry self-close
+  // erased it before uv_close).
   delete static_cast<GreenTimerEmbEntry*>(handle->data);
 }
 
@@ -6205,6 +6205,20 @@ static void GreenTimerExpiryCb(uv_timer_t* handle) {
   w->timer_id = e->id;
   w->affinity = e->affinity;
   EmbRpcPublishGreenCall(w);
+  if (!e->repeat) {
+    // One-shot self-close: libuv auto-stops a fired repeat=0 timer, but the
+    // handle stays initialized and the map entry stays -- and nobody else
+    // will ever close it (the delivery-claim erase posts no CANCEL; a later
+    // settle/drive-end cancel sees a registry miss). Close it HERE so a
+    // delivered one-shot does not leak its emb entry + uv handle for the
+    // process lifetime (unbounded growth for a per-event setTimeout server).
+    // Legal on this thread: the expiry cb runs on the daemon loop that owns
+    // the entry map. Publish first so w copied id/affinity before e retires.
+    g_green_timer_emb_entries.erase(e->id);
+    uv_timer_stop(&e->timer);  // explicit no-op (already fired + stopped)
+    uv_close(reinterpret_cast<uv_handle_t*>(&e->timer),
+             GreenTimerEmbEntryFreeCb);
+  }
 }
 
 static void GreenTimerMailboxCb(uv_async_t* handle) {
@@ -6223,7 +6237,6 @@ static void GreenTimerMailboxCb(uv_async_t* handle) {
       GreenTimerEmbEntry* e = new GreenTimerEmbEntry();
       e->id = m.id;
       e->repeat = m.repeat;
-      e->interval_ms = m.delay_ms;
       e->affinity = m.affinity;
       uv_timer_init(GreenIOLoop(), &e->timer);
       e->timer.data = e;
@@ -6409,16 +6422,31 @@ static void GreenTimerClearImpl(const FunctionCallbackInfo<Value>& args) {
                ->Get(green->GetCurrentContext(), key)
                .ToLocal(&idv) ||
           !idv->IsNumber())
-        return;  // a non-handle object: Node ignores it
+        // A throwing __gtTimerId getter leaves a pending exception that
+        // propagates to the caller (Node does the same); a non-number value
+        // is a silent no-op.
+        return;
     } else {
       return;  // Node ignores non-timer values
     }
     const double d = idv.As<v8::Number>()->Value();
     if (!std::isfinite(d) || d < 1) return;  // garbage id: no-op
+    // Fractional ids truncate toward zero; real ids are integers by
+    // construction (the registry counter), so this is unreachable in practice.
     id = static_cast<uint64_t>(d);
     have = true;
   }
   if (!have) return;
+
+  // Mirror Set's driven-body guard: the decrement below touches the driving
+  // body's counter. Unreachable today (the clear natives only run with a
+  // driving body pinned) but the asymmetry with Set was a latent null-deref.
+  if (g_green_driving_body == nullptr) {
+    green->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8Literal(
+            green, "green timer: clearTimeout requires a driven body")));
+    return;
+  }
 
   // Claim under the leaf; the owner-affinity check keeps the erase on the
   // owning body's worker (cross-isolate Persistent safety). Throw OUTSIDE
@@ -6478,9 +6506,10 @@ static void GreenTimerClearInterval(const FunctionCallbackInfo<Value>& args) {
 // worker (settle drop / drive-end teardown / persist settle-capture):
 // registry erase under the leaf, Persistents reset + free outside it, CANCEL
 // posted to the mailbox (uv_async_send outside the leaf). pending_timers
-// decrements exactly once per erased work; ids already consumed (delivered /
-// cleared) are registry misses -- no counter move, no CANCEL (the emb handle
-// is already closed).
+// decrements exactly once per erased work; ids already consumed (one-shot
+// delivered / cleared) are registry misses -- no counter move, no CANCEL (the
+// emb handle is already closed: the one-shot expiry self-close closes it, a
+// clear closes it via CANCEL).
 static void GreenTimerCancelBody(GreenCallData* d) {
   if (d->timer_ids.empty()) return;
   std::vector<uint64_t> cancel_ids;

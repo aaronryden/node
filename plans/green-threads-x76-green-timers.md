@@ -4,6 +4,8 @@
 harness `tests/green-threads-conduit/gt_green_timers.js`). Acceptance ALL_GREEN 30/30.
 One commit (see git log). C++ surface: `src/green_threads.cc` only.
 
+**REVIEW ROUND (post-ship, independent review SHIP-with-fixes):** F1 one-shot emb-entry leak fixed + `GreenTimerClearImpl` null-guard mirrored + gate de-confounded and expanded to T1-T10 (section 9); reviewer residuals F6/F7 documented (section 10).
+
 ---
 
 ## 1. Problem (pre-fix)
@@ -258,3 +260,79 @@ delivery is unaffected (T1–T7 already passed; only *exit* hung). Both exit rep
 - One-shot drain `kTimer` branch + settle drop; persist drain `kTimer` branch +
   settle-capture drop + set-close sweep; drive-end walk; starved-gate
   `pending_timers` clause.
+- `GreenTimerExpiryCb` one-shot self-close (section 9 F1): for `!repeat`, erase the emb entry + `uv_timer_stop` + `uv_close` after publishing (no per-event emb-entry leak).
+- `GreenTimerClearImpl` driven-body null-guard (section 9 F5), mirroring `GreenTimerSetImpl`.
+
+
+## 9. Review round (post-ship): F1 one-shot leak + gate de-confounding + coverage
+
+An independent reviewer traced the full ship diff and returned **SHIP-with-fixes**
+(core sound: ownership/free exactly-once, leaf-lock discipline clean, delivery
+id-based so queued-kTimer-after-free is a registry-miss no-op, `pending_timers`
+accounting consistent, all four deviations verified justified, serial-mode claims
+honest). Fixes applied on top (one conventional commit):
+
+- **F1 (MEDIUM, real leak - the common path).** `GreenTimerExpiryCb` published the
+  `kTimer` work but never erased the `g_green_timer_emb_entries` map entry nor
+  closed the uv handle for **non-repeat** timers. libuv auto-STOPs a fired
+  repeat=0 timer but the handle stays initialized and the map entry stays; no
+  CANCEL is ever posted for a delivered one-shot (the delivery-claim erase posts
+  none; `GreenTimerCancelBody` sees a registry miss). Result: **every normally-
+  delivered one-shot timer leaked one `GreenTimerEmbEntry` + uv handle for the
+  process lifetime** - unbounded growth for a per-event `setTimeout` server.
+  **Fix:** in the expiry cb, when `!e->repeat`: publish first (so `w` copied
+  id/affinity before `e` retires), then erase from the map, `uv_timer_stop`,
+  `uv_close` with the existing entry-free callback (legal - the expiry cb runs on
+  the daemon loop that owns the map). This made the `GreenTimerCancelBody` /
+  mailbox comments ("the emb handle is already closed" for delivered ids) true;
+  wording updated.
+- **F5 (LOW, hardening).** `GreenTimerClearImpl` decremented
+  `g_green_driving_body->pending_timers` with no null check while
+  `GreenTimerSetImpl` guards. Mirrored Set's guard (descriptive throw
+  `"green timer: clearTimeout requires a driven body"` if no driving body) -
+  unreachable today but the asymmetry was a latent null-deref.
+- **F8 (cosmetic).** Removed the dead `GreenTimerEmbEntry::interval_ms` field
+  (written, never read - native repeat owns the interval). Made the `ClearImpl`
+  getter-throw comment honest (a throwing `__gtTimerId` getter propagates, as in
+  Node; a non-number value is a silent no-op). Noted fractional-id truncation
+  (unreachable in practice; real ids are integers by construction).
+- **Gate de-confounded + expanded (F2/F3/F4).** T2 now sleeps 260 ms PAST the
+  200 ms delay (an un-cleared timer would observably fire - the old 60 ms sleep
+  passed with a completely broken clear). T5b added: a child-process
+  cancellation oracle (the child settles the body, then stays ALIVE past the
+  5000 ms timer via a main-realm timer; the callback writes a marker file AND
+  touches the console guard - either observable fails the oracle; the child
+  exits 0 only if neither fired). T8 clear edges (raw numeric id, double-clear
+  interval, `clearTimeout` inside a timer callback). T9 concurrent multi-body
+  (4 bodies spawned concurrently, per-body counters prove the process-global
+  registry has no cross-talk). T10 foreign clear (conduit body A held while
+  one-shot body B clears id 1 -> the owner-affinity TypeError, and A's timer
+  STILL fires; both halves asserted). **T10 design note:** body A MUST be a
+  conduit (persistent) body - a one-shot A would block `native.spawn` (the main
+  thread blocks inside RunTasks for the whole drive) and settle before B could
+  run, so B would hit a registry miss, not the foreign throw.
+
+The gate is now **T1-T10** (this supersedes section 6's ship-time T1-T7
+description).
+
+### Review-round verification
+
+Build 0 `error:` + `LINK node` (`/tmp/gt_timers_fix_build.log`); gate T1-T10
+failures=0 in default mode (`/tmp/gt_timers_fix_gate_serial.log`) AND
+GT_SHARED_HEAP=1 (`/tmp/gt_timers_fix_gate_shared.log`); 300-one-shot leak repro
+rc=0 (`/tmp/gt_leak_repro.js` - every delivered one-shot rides the F1 self-close
+path, clean exit, no wedge); acceptance ALL_GREEN 30/30
+(`/tmp/gt_timers_fix_acceptance.log`), no zombies, no X7.5 terminate.
+
+## 10. Residuals (reviewer findings, documented - behavior unchanged)
+
+- **F6 (prime-time clear on a RAW async body).** A prime-time `clearTimeout` on
+  a raw (unwrapped `native.spawn`) async body throws a bogus foreign TypeError
+  because `g_emb_rpc_body_ctx` is not stamped during main-thread prime (only the
+  driving body is pinned). **Unreachable via the public API** (the
+  `greenBody`/`greenConduitBody` leading await makes prime-time
+  registration/clear impossible in practice). Documented, not fixed.
+- **F7 (pass-2b first-lift-wins on the shared persist ctx).** Two persist bodies
+  with same-named different module-scope helpers: the second body resolves the
+  FIRST's version (previously last-wins). Fail-closed direction (a helper name
+  collides rather than silently shadowing). Documented, not fixed.
