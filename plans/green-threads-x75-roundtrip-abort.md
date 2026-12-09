@@ -203,6 +203,27 @@ from an adjacent writer, masked standalone and unmasked under suite conditions.
   caller-side delete sites that deletes an in-flight req -> the deleter-
   cooperation live-req registry (lever 3) is the decisive instrumentation; the
   scribble+canary suite run (lever 2) is in flight (/tmp/gt_scribble_canary_1..4.log).
+
+**LEVER 2 RESULT (scribble+canary): 4/4 ALL_GREEN** (/tmp/gt_scribble_canary_1..4.log) -- no abort,
+signature never converted. Sharp read: under scribble a UAF'd req's `done` field reads
+0x55... = TRUE -> the wait loop would exit early with garbage fields; that never happened
+-> the free-during-wait simply never occurred in those runs (timing shift; 4 passes at
+~50% base is not decisive).
+
+**LEVER 3 SHIPPED (acaabda311c): deleter-cooperation live-req registry.** A req is inserted
+from EmbRpcRoundTrip entry (after canary stamps) until its single exit (erase before
+`return req->ok`); all 10 caller-side `delete req;` sites became EMB_RPC_FREE_REQ(req)
+(__LINE__ tag): if the req is STILL registered at delete time, that is the in-flight
+delete -- the log names it (site line + kind/ok/done/promise_pending/bridge_id/instance_id
++ all four canaries) and deletes anyway (behavior preserved). Build clean; transparency
+verified (proxy + hardening gates RC=0, zero GT-REQ-CANARY lines).
+
+**REGISTRY LOOP RESULT: 6/6 ALL_GREEN** (/tmp/gt_registry_suite_1..6.log) at base rate --
+six clean runs at the historical ~50% base is a 1.6% coincidence, so the instrumented
+build has either suppressed the race (timing/layout shift) or the repro is dormant.
+NOT claiming fixed: the registry is ARMED -- any future abort is named at the deleter.
+A 10-run soak continues in background (/tmp/gt_registry_soak_7..16.log). Remaining levers
+if it fires: bisect (preceding-gate), ASAN (decisive/expensive), X7.3a fix C subsumption.
 - Crash report preserved: ~/Library/Logs/DiagnosticReports/node-2026-12-09-004516.ips
 - Evidence notes: /tmp/flake_notes.md (superseded by this doc), suite logs
   27b (FAIL) / 27c (ALL_GREEN) / 27d (FAIL + captured EINVAL) / 27e (scribble
