@@ -56,21 +56,42 @@ main (spawn #N+1, PersistDrive) waits g_green_mutator_lock
   acquisition), not 4 sequential g.spawn calls.
 - The leak probe's tight synchronous 8x g.spawn loop maximizes the window.
 
-## Candidate fixes (need design + build + harness; NOT started)
+## Candidate fixes -- AUDITED 2026-12-09 (PersistDrive-setup safety audit DONE)
 A. Worker releases g_green_mutator_lock around the EmbRpcRoundTrip cv wait (check
    g_tls_green_mutator_held; unlock before wait, relock after; keep TLS flag in sync).
-   While parked the worker touches no isolate state, so main's spawn setup interleaving
-   should be safe -- MUST verify PersistDrive's under-lock setup (EnsureGreenContext /
-   EnsureWorkerIsolates / handle arming) is safe against a parked worker. Affects ALL
-   RPC-issuing workers (one-shot included) -> audit one-shot pump interplay.
+   **REJECT -- UNSAFE (audit evidence):** PersistDrive's locked region (:9244-9274)
+   runs FULL JS ON THE GREEN ISOLATE under the lock (GreenEnterAlwaysAllocation arming
+   + SetupAndRunGreenAsyncBody prime: RelocateFunction -> LiftCapturedValues ->
+   Runtime_DefineClass + the body's first sync segment). The worker holds
+   Isolate::Scope + HandleScope + Context::Scope + armed execution state for the ENTIRE
+   per-body iteration (ScopeMut :8256 wraps the checkpoint resume; invariant comment
+   :8254 "at most one mutator ever touches the green heap"). Releasing the mutex while
+   the worker is parked mid-isolate would let main enter the SAME green isolate and run
+   prime JS = concurrent isolate entry = guaranteed heap corruption whenever the window
+   hits -- it turns a rare hang into a corruption crash.
 B. PersistDrive avoids/defers the mutator lock when no worker is mid-iteration -- racy
    (TOCTOU), likely wrong.
 C. Architectural: continuations PARK THE FIBER on RPCs instead of blocking the OS worker
-   thread (worker moves to the next body/set; main services; fiber wakes). Correct but a
-   scheduler-level change (pass must yield mid-iteration) -- big.
-D. Main-side: service pending RPCs before blocking on the mutator lock in PersistDrive
-   (drain g_emb_rpc_queue inline) -- changes service ownership, risky.
-Recommendation: A (smallest, localizes the fix to the wait site) pending the safety audit.
+   thread (worker moves to the next body/set; RPC results delivered via the existing
+   inbox + fiber-wake spine; main/pump services). Correct, preserves the one-mutator
+   invariant, and likely subsumes X7.5's blocking-wait abort class -- but a
+   scheduler-level change (the trampoline becomes a park point; result ordering vs
+   handler delivery). BIG; the architectural follow-up.
+D''. PersistDrive: `while (!try_lock) { service_pending_RPCs(); }` -- main services
+   (emb-isolate JS only; safe concurrent with parked green workers per the detached-cb
+   precedent) until the worker's iteration ends and the lock frees. Localized, violates
+   no invariant, and DOES close the window (main never blocks; each service advances
+   the worker one RPC); but it busy-spins while the worker runs long pure-JS segments
+   and re-enters emb JS inside the spawn native call. Fallback.
+E. Event-loop-deferred spawn: pre-create the caller-facing Promise resolvers on the
+   CALLER (emb) isolate -- no lock needed -- and return rows synchronously; DEFER the
+   locked green setup (SetupAndRunGreenAsyncBody + set registration + handle arming) to
+   a uv_async retry loop that try_locks. Main's loop stays responsive between retries,
+   so the detached cb services worker RPCs -> no deadlock, no spin, no invariant
+   violation; cleanest semantics. Moderate surgery: split SetupAndRunGreenAsyncBody
+   (resolver/caller-side creation vs green-isolate prime) + PersistDrive prologue.
+Recommendation: **E for the immediate fix; C as the architectural follow-up** (C also
+subsumes X7.5's abort class if it is the same blocking-wait family).
 
 ## Status / queue
 - Recorded as campaign item X7.3a (CEO.md). Blocks the leak probe's original concurrent

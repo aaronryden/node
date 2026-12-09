@@ -108,9 +108,40 @@ from an adjacent writer, masked standalone and unmasked under suite conditions.
    and likely subsume this class — architectural, own item.
 
 ## Status
-- Queued as CEO.md item 13 (X7.5). Suite re-run ALL_GREEN 27/27 confirms no
-  regression from the tick's diff; the abort is a latent intermittent product
-  bug, observed once.
+- Queued as CEO.md item 13 (X7.5). Repro stats (2026-12-09): suite aborts 3/5
+  runs (27b, 27d, scribble-27f) vs standalone 0/76 (10x plain + 30x
+  stderr-captured + 12x exact run_one invocation + 20x load-assisted with 6
+  spinners + 4x initial repro). Two repro strategies spent; honest stop per
+  discipline -- remaining levers below.
+- **EXCEPTION TYPE CAPTURED (27d; run_one now preserves full harness output):**
+  /tmp/gt_suite_fail_proxy_4-embodies-parallel-backpressure.log (8 lines):
+  HANDLER_START idx-bodies=4 -> CLIENT_CONNECT -> `libc++abi: terminating due to
+  uncaught exception of type std::__1::system_error: condition_variable timed_wait
+  failed: Invalid argument`. pthread_cond_timedwait returned EINVAL: the cond/mutex
+  pair was invalid or corrupted while the worker waited (libc++ computes the abstime
+  as now+50ms, so a malformed deadline is unlikely).
+- **SCRIBBLE TEST (lever 1, DONE):** MallocScribble=1 MallocPreScribble=1 suite
+  runs: 27e ALL_GREEN (/tmp/gt_acceptance_27e_scribble.log); 27f SUITE_FAILED with
+  the IDENTICAL EINVAL signature (/tmp/gt_acceptance_27f_scribble.log + preserved
+  fail log). The abort SURVIVES freed-memory scribbling -> a simple UAF-on-freed-req
+  is WEAKENED (scribbled 0x55 cond/mutex bytes would change the failure mode).
+  Leading suspects now: a LIVE adjacent-allocation overflow, or a stray write from
+  green machinery into the malloc region holding req.
+- Remaining levers (cost-ordered):
+  1. CANARY-INSTRUMENTED BUILD (cheapest decisive): a magic field in
+     GreenEmbRpcRequest + validation at push / lock / pre-wait / each 50ms recheck /
+     post-wake; on mismatch throw an honest diagnostic (struct hexdump, kind,
+     instance_id, owner gt) instead of dying with EINVAL -> a few suite runs (50%
+     base rate) identify WHICH bytes corrupt -> the pattern names the overrunning
+     writer.
+  2. PRECEDING-GATE BISECT (cheap): loop "phase4c then proxy gate" (suite
+     neighbors) -- if the abort rate jumps, tmpdir/port interference from a prior
+     gate is a factor.
+  3. ASAN build (decisive but expensive: full V8+node rebuild with
+     -fsanitize=address; heap-buffer-overflow caught AT THE WRITE SITE).
+  4. X7.3a fix C (fiber-park on RPCs) would likely subsume the whole
+     blocking-wait family if the corruption ties to the fiber/park interplay.
 - Crash report preserved: ~/Library/Logs/DiagnosticReports/node-2026-12-09-004516.ips
 - Evidence notes: /tmp/flake_notes.md (superseded by this doc), suite logs
-  /tmp/gt_acceptance_27b.log (FAIL) + /tmp/gt_acceptance_27c.log (ALL_GREEN).
+  27b (FAIL) / 27c (ALL_GREEN) / 27d (FAIL + captured EINVAL) / 27e (scribble
+  ALL_GREEN) / 27f (scribble FAIL + captured EINVAL).
