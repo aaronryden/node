@@ -98,3 +98,29 @@ subsumes X7.5's abort class if it is the same blocking-wait family).
   shape; X7.3 leak test can proceed with a SEQUENTIAL spawn shape (spawn -> await settle
   + drain -> next) which never re-enters PersistDrive during an RPC window.
 - Probe zombie killed (kill -9 61605/61606); evidence preserved in /tmp/probe_sample.txt.
+## Addendum — SCOPE CORRECTION: the persistent-path lock is UNCONDITIONAL (2026-12-09)
+
+The fix-E regression gate (tests/green-threads-conduit/gt_concurrent_spawn_rpc.js,
+30 rounds x K=8 tight synchronous g.spawn) hung PRE-FIX IN BOTH MODES: default AND
+GT_SHARED_HEAP=1 (rc=124 via external `timeout`; logs /tmp/gt_concspawn_prefix_shared.log,
+_shared2.log, _serial.log — all EMPTY: no round completes; NO_ZOMBIE after each kill).
+
+Source proof: the persistent path's worker-side ScopeMut (:8450) and PersistDrive
+(:9438) both take `&g_green_mutator_lock` UNCONDITIONALLY. The
+`per_worker_isolates ? nullptr : ...` opt-out (:6681; GT_ASYNC_WORKER_ISOLATES
+default ON per :491) gates only the ONE-SHOT path. GT_SHARED_HEAP is IRRELEVANT
+to this deadlock.
+
+Consequences:
+- The deadlock reproduces in EVERY GC mode for the persistent/conduit topology —
+  broader than this finding originally stated (:27 and :45 above described the lock
+  as shared-isolate-only; that gating applies to the one-shot/M2Probe paths, NOT
+  the persistent path).
+- Product risk is HIGHER than recorded: ANY overlapping concurrent g.spawn (e.g.
+  overlapping HTTP requests through the conduit example) deadlocks the process
+  process-lifetime, regardless of GT_SHARED_HEAP.
+- Fix E is unaffected: it try-locks from a uv_async retry ON the main loop — the
+  persistent-path lock stays, but main is never blocked on it inside a native
+  call, so the RPC servicer always runs between attempts.
+- The gate is a valid pre-fix failure in BOTH modes (rc=124); post-fix both must
+  pass (token GT_CONC_SPAWN_RPC_OK).
