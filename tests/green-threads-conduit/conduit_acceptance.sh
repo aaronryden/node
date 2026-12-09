@@ -250,6 +250,13 @@ run_one "lifecycle:destroy-on-settle" "$SUITE_DIR/gt_inbody_stream_lifecycle.js"
 # Suite grows to 28 harnesses.
 run_one "concurrent-spawn:rpc-race" "$SUITE_DIR/gt_concurrent_spawn_rpc.js" "GT_CONC_SPAWN_RPC_OK"
 
+# Gate 29: concurrent-spawn STREAM lifecycle -- the combined shape (the ONLY
+# gate covering concurrent persistent spawns AND stream fd accounting).
+# T1: K=8 tight-sync spawns, bodies pause-abandon mid-read => destroy-on-settle
+# (X7.3) must close every fd even under concurrent settles; T2: EOF control.
+# Also a post-X7.3a deadlock soak (the shape hung the process pre-fix).
+run_one "concurrent-lifecycle:destroy-on-settle" "$SUITE_DIR/gt_concurrent_stream_lifecycle.js" "GT_CONC_STREAM_LIFECYCLE_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

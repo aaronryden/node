@@ -194,6 +194,16 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   gt_inbody_stream_lifecycle.js` (token `GT_INBODY_STREAM_LIFECYCLE_OK`; T1
   pause-abandon fds==0, T2 eof control idempotent destroy; both modes in one
   process; green in both GC modes; wired into `conduit_acceptance.sh` → 27).
+- **X7.3 concurrent-shape re-run (DONE, 2026-12-09 -- post X7.3a D'' fix):** the
+  original K-concurrent maximizer (K=8 tight-sync spawns -- the exact shape that
+  hung pre-fix in EVERY GC mode) now completes AND destroy-on-settle holds under
+  concurrent settles (/tmp/gt_x73_concurrent_leak.js): pause RC=0, spawnMs=91,
+  `INPUT-fds-open=0` (NO_LEAK, both GC modes); eof RC=0, spawnMs=306,
+  `INPUT-fds-open=0` (CONTROL_CLEAN). **Gate 29 LANDED:**
+  `tests/green-threads-conduit/gt_concurrent_stream_lifecycle.js` (token
+  `GT_CONC_STREAM_LIFECYCLE_OK`; T1 concurrent pause-abandon fds==0 + T2
+  concurrent EOF control -- the ONLY gate covering concurrent spawns AND fd
+  accounting; green both GC modes; wired into `conduit_acceptance.sh` -> 29).
 - **Multibyte / UTF-8 straddle:** chunks splitting a multibyte char (TextDecoder
   stream mode; the file-stream example's UTF-8 test covers it end-to-end).
 - **Example payoff:** `examples/gt_conduit_http_file_stream_example.js` body on a true
@@ -216,7 +226,9 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   return self, no throws) and the proxy already matches; codified as gate-27 T3 --
   now accepting BOTH faithful outcomes (permissive value OR the bridge's honest
   "is closed" throw, racing on the auto-'close' notify; see design item 3).
-  **X7.3 COMPLETE.**
+  **X7.3 COMPLETE** (concurrent-shape re-run post-X7.3a D'' fix:
+  clean both GC modes, destroy-on-settle holds under concurrent
+  settles -- gate 29).
 - **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
   driver (`spawnReadable`/`attachStream`).
 
