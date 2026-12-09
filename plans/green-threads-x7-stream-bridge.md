@@ -114,7 +114,14 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
     conduit's EOF-null; and the inert-after-close goal 'calls throw is closed' was
     WRONG -- Node itself is permissive here (`read() -> null`, chainable methods
     return `this`, no throws; double-destroy is legitimate), and the proxy already
-    matches it faithfully (T3 guard in gate 27). **destroy-on-settle /
+    matches it faithfully (T3 guard in gate 27). **T3 RACE CODEDIFIED
+    (2026-12-09):** the post-'end' probes race the bridge's auto-'close'
+    notify (which marks the instance closed -- R9/R10 inert-proxy
+    semantics); the first suite FAIL showed the honest "is closed" throw
+    winning the race on read/pause. Gate 27 T3 now accepts BOTH faithful
+    outcomes (permissive value OR bridge-closed throw); write stays a
+    deterministic green-realm TypeError (no RPC involved).
+    **destroy-on-settle /
     destroy-on-set-close** -- the emb
    registry holds Globals for process lifetime (`:1445-1470` entry; no erase sites,
    no destroy calls anywhere in the file), so a stream (and its fd) outliving the
@@ -206,7 +213,9 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   inert-after-close proxy polish~~ — **DONE (probed 2026-12-09):** the EOF sentinel
   is the `'end'` event + `read() -> null` (already faithful); the inert-after-close
   "throws 'is closed'" goal was WRONG — Node is permissive (read→null, chainables
-  return self, no throws) and the proxy already matches; codified as gate-27 T3.
+  return self, no throws) and the proxy already matches; codified as gate-27 T3 --
+  now accepting BOTH faithful outcomes (permissive value OR the bridge's honest
+  "is closed" throw, racing on the auto-'close' notify; see design item 3).
   **X7.3 COMPLETE.**
 - **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
   driver (`spawnReadable`/`attachStream`).

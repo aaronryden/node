@@ -123,10 +123,32 @@ from an adjacent writer, masked standalone and unmasked under suite conditions.
 - **SCRIBBLE TEST (lever 1, DONE):** MallocScribble=1 MallocPreScribble=1 suite
   runs: 27e ALL_GREEN (/tmp/gt_acceptance_27e_scribble.log); 27f SUITE_FAILED with
   the IDENTICAL EINVAL signature (/tmp/gt_acceptance_27f_scribble.log + preserved
-  fail log). The abort SURVIVES freed-memory scribbling -> a simple UAF-on-freed-req
-  is WEAKENED (scribbled 0x55 cond/mutex bytes would change the failure mode).
-  Leading suspects now: a LIVE adjacent-allocation overflow, or a stray write from
-  green machinery into the malloc region holding req.
+  fail log). CORRECTION (2026-12-09, after the canary first fire): the original
+  inference ("a scribbled 0x55 cond/mutex would change the failure mode -> UAF
+  weakened") was WRONG -- pthread_cond_timedwait returns EINVAL for ANY invalid
+  cond state, whether the bytes are freed-and-scribbled (0x55...) or
+  freed-but-byte-preserved (a destroy()d cond). The signature cannot separate
+  UAF from in-place corruption; both remain live.
+- **CANARY FIRST FIRE (2026-12-09, canary-suite loop run 2):** the abort hit a
+  DIFFERENT gate -- `hardening:r9-r10-unsub-close-hook` rc=134 (timing-random
+  across gates, consistent with a stray writer, not a gate-specific bug) -- and
+  the chained terminate handler delivered the named diagnostic
+  (/tmp/gt_suite_fail_hardening_r9-r10-unsub-close-hook.log):
+  `site=terminate-in-wait bad_mask=0 kind=2(kInstanceCall) instance_id=6
+  done=0 ok=1 promise_pending=1 bridge_id=6 is_persist=0 set=0x0` + method
+  string "delay" (hexdump +56). KEY READ: **bad_mask=0 -- all four magic words
+  INTACT** = NOT a struct-boundary overflow. But intact canaries do NOT rule
+  out UAF: `delete req` runs ~GreenEmbRpcRequest (destroys mtx/cv) then frees
+  the block, and free PRESERVES bytes (no scribble in this run) -> canaries
+  intact + cond DESTROYED = exactly the invalid state that yields EINVAL.
+  Leading hypothesis: **req deleted (or its cond destroyed) while the worker
+  waits**. Field snapshot (ok=1, done=0, promise_pending=1) is consistent with
+  mid-service state or reuse garbage -- done=true is set ONLY at the servicer
+  (:3442, after the service fn returns); ok is set inside the service fns.
+  Gate context: the hardening harness runs 5 R9 pairs CONCURRENTLY on one
+  drive and documents "a second one-shot drive in this process wedges on the
+  settled-slot promise bridge (pre-existing at HEAD)" -- the in-flight req is
+  the promise-bridge shape.
 - Remaining levers (cost-ordered):
   1. CANARY-INSTRUMENTED BUILD -- **SHIPPED (5db7a373a05)**, awaits a suite FAIL to
      deliver the diagnostic: four magic words in GreenEmbRpcRequest (struct head/tail
@@ -141,16 +163,31 @@ from an adjacent writer, masked standalone and unmasked under suite conditions.
      (which of the four words failed = corruption shape) + scalar fields + 256-byte
      hexdump, then aborts -- the message lands in the preserved suite fail log (run_one
      merges stderr). Verified transparent (proxy x2 / gates 26+27 RC=0, zero
-     GT-REQ-CANARY lines; incremental build 0 errors). Suite loop (up to 4 runs, stop
-     on first FAIL): /tmp/gt_canary_suite_1..4.log.
-  2. PRECEDING-GATE BISECT (cheap): loop "phase4c then proxy gate" (suite
-     neighbors) -- if the abort rate jumps, tmpdir/port interference from a prior
-     gate is a factor.
-  3. ASAN build (decisive but expensive: full V8+node rebuild with
-     -fsanitize=address; heap-buffer-overflow caught AT THE WRITE SITE).
-  4. X7.3a fix C (fiber-park on RPCs) would likely subsume the whole
-     blocking-wait family if the corruption ties to the fiber/park interplay.
+      GT-REQ-CANARY lines; incremental build 0 errors). **FIRED on the first
+      suite loop (run 2, hardening gate) -- analysis in Status above:
+      bad_mask=0, UAF leading.**
+   2. SCRIBBLE + CANARY suite run (cheapest discriminator now): under
+      MallocScribble=1, a free BEFORE service-pop/complete makes the canary
+      checks fire with a 0x55 bad-mask (names the site, confirms UAF); a
+      still-raw EINVAL means the free lands DURING the wait (the syscall sees
+      the destroyed cond first) -> go to lever 3.
+   3. DELETER-COOPERATION INSTRUMENTATION: a live-req registry (insert at
+      RoundTrip entry / queue push, remove at RoundTrip exit); every delete
+      site asserts the req is NOT in-flight -- an in-flight delete names
+      itself honestly instead of being a silent UAF.
+   4. PRECEDING-GATE BISECT (cheap): loop "phase4c then proxy gate" (suite
+      neighbors) -- if the abort rate jumps, tmpdir/port interference from a
+      prior gate is a factor.
+   5. ASAN build (decisive but expensive: full V8+node rebuild with
+      -fsanitize=address; heap-buffer-overflow AND use-after-free caught AT
+      THE SITE).
+   6. X7.3a fix C (fiber-park on RPCs) would likely subsume the whole
+      blocking-wait family if the corruption ties to the fiber/park interplay.
 - Crash report preserved: ~/Library/Logs/DiagnosticReports/node-2026-12-09-004516.ips
 - Evidence notes: /tmp/flake_notes.md (superseded by this doc), suite logs
   27b (FAIL) / 27c (ALL_GREEN) / 27d (FAIL + captured EINVAL) / 27e (scribble
-  ALL_GREEN) / 27f (scribble FAIL + captured EINVAL).
+  ALL_GREEN) / 27f (scribble FAIL + captured EINVAL) / canary loop run 1
+  (ALL_GREEN) + run 2 (FAIL: hardening rc=134 WITH canary diagnostic + lifecycle T3
+  race FAIL -- the T3 post-close probe races the bridge's auto-'close' notify; the
+  gate now codifies BOTH faithful outcomes: permissive value OR honest "is closed"
+  throw; write stays deterministic green-realm TypeError).
