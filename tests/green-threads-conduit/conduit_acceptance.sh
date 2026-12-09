@@ -23,7 +23,10 @@ set -u
 
 NODE="${CONDUIT_NODE:-/Users/aryden/dev/node-v26/out/Release/node}"
 TIMEOUT="${TIMEOUT:-20}"          # per-harness timeout (s)
-SUITE_DIR="${SUITE_DIR:-/tmp}"
+# Harnesses live next to this script; the old /tmp default made the bare
+# `./conduit_acceptance.sh` invocation from the README fail with "harness
+# missing" unless every harness had been manually copied to /tmp first.
+SUITE_DIR="${SUITE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
 GREEN=0   # 0 = all green so far, 1 = at least one failure
 declare -a REPORT=()
