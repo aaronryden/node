@@ -8,7 +8,10 @@ backpressure — and exits with `STARTER_OK`. Runnable servers live in this dire
 [`green_threads_http.js`](./green_threads_http.js) and
 [`green_threads_http_parallel.js`](./green_threads_http_parallel.js). The self-contained
 conduit streaming example (real socket, real backpressure, prints `RESULT: ... PASS`) is
-[`gt_conduit_real_http_example.js`](./gt_conduit_real_http_example.js).
+[`gt_conduit_real_http_example.js`](./gt_conduit_real_http_example.js). Per-request
+green-thread streaming of a real FILE line-by-line into the response (slow-client
+backpressure included) is
+[`gt_conduit_http_file_stream_example.js`](./gt_conduit_http_file_stream_example.js).
 
 ## Contents
 - [What green threads are](#what-green-threads-are)
@@ -419,6 +422,19 @@ conduit bound to a real `res`, with observed socket backpressure. It prints
 
 ```sh
 GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_real_http_example.js
+```
+
+The file-streaming variant — one green body per request consuming a real async file
+read line-by-line (inbound channel; the read side stays on the main loop because
+streams are handles) and writing each line straight to `res` — is
+[`gt_conduit_http_file_stream_example.js`](./gt_conduit_http_file_stream_example.js).
+It self-checks integrity (every line present exactly once, byte-exact relay,
+server single-write proof) and prints `FILE_STREAM_OK`:
+
+```sh
+GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_http_file_stream_example.js
+# or serve-only, then: curl --limit-rate 100k 'http://127.0.0.1:8125/stream'
+BUILT_IN_CLIENT=0 GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_http_file_stream_example.js
 ```
 
 ## Pitfalls (learned the hard way)
