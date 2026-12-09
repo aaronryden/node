@@ -20,6 +20,13 @@
 //       res, parks > 0 (conduit-budget backpressure).
 //   T4  error fidelity: createReadStream(missing) -> 'error' delivered in-body
 //       with a faithful ENOENT Error.
+//   T5  X7.2 contract clause -- pause/resume honored between chunks: pause at
+//       chunk 3 (RPC from inside a delivered handler), cooperative yield
+//       (per-line conn.write), resume, then EOF: the remaining data arrives
+//       exactly-once and in order (byte-exact relay across the pause
+//       boundary). Delivery may LAG the pause (already-queued inbox events
+//       still deliver); the contract is ordering + exactly-once, not an
+//       instant stop.
 //
 // Run: GT_SHARED_HEAP=1 out/Release/node tests/green-threads-conduit/
 //      gt_inbody_stream_events.js   (acceptance gate 26)
@@ -182,6 +189,73 @@ async function t4Body(badPath) {
   return out;
 }
 
+// --- T5: pause/resume cycle (X7.2 contract clause) --------------------------
+// Pause at chunk 3 from inside a delivered handler, cooperative yield (the
+// consumer's per-line conn.write), resume, then flow to EOF. Contract: the
+// RPCs land without wedging and the remaining data arrives exactly-once and
+// in order across the pause boundary (byte-exact). Small hwm so the fixture
+// yields many chunks (the pause clause needs chunk 3 to exist).
+async function t5Body(filePath, expectedLines, conn) {
+  const fs = require('fs'); // RPC path, in-body
+  const util = require('util');
+  const queue = [];
+  let waiter = null;
+  let ended = false;
+  let sawErr = null;
+  let buf = '';
+  let chunks = 0;
+  let pauseReturned = false;
+  let resumeReturned = false;
+  let resumed = false;
+  const decoder = new util.TextDecoder();
+  const s = fs.createReadStream(filePath, { highWaterMark: 256 });
+  s.on('data', (chunk) => {
+    chunks += 1;
+    if (chunks === 3 && !resumed) {
+      s.pause(); // RPC; events already in the inbox still deliver (lag is OK)
+      pauseReturned = true;
+    }
+    buf += decoder.decode(chunk, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      queue.push(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+    }
+    if (waiter) { const w = waiter; waiter = null; w(); }
+  });
+  s.on('end', () => { ended = true; if (waiter) { const w = waiter; waiter = null; w(); } });
+  s.on('error', (e) => {
+    sawErr = String((e && e.message) || e);
+    ended = true;
+    if (waiter) { const w = waiter; waiter = null; w(); }
+  });
+  let lines = 0;
+  let parks = 0;
+  for (;;) {
+    while (queue.length === 0 && !ended && !sawErr) {
+      await new Promise((res) => { waiter = res; });
+    }
+    if (sawErr) break;
+    if (queue.length === 0) break;
+    const line = queue.shift();
+    if (pauseReturned && !resumed) {
+      // Resume after one cooperative yield past the pause (the conn.write
+      // park below IS the yield); resume on an ended stream is a safe no-op.
+      s.resume(); // RPC
+      resumeReturned = true;
+      resumed = true;
+    }
+    const r = conn.write(line + '\n');
+    if (r && r.then) parks += 1; // thenable => the write parked over budget
+    await r;
+    lines += 1;
+    if (lines > expectedLines + 100) {
+      return { lines, parks, sawErr: 'LOOP_GUARD', chunks, pauseReturned, resumeReturned };
+    }
+  }
+  return { lines, parks, sawErr, chunks, pauseReturned, resumeReturned };
+}
+
 // Persistent-spawn helper: spawn OWNS the conduit; res bound before the body's
 // first await; conn injected as the body's LAST argument. Drains the relay's
 // queued output, then closes (close ends res).
@@ -243,6 +317,20 @@ async function main() {
     'T4 error delivered in-body (faithful ENOENT)',
     t4.isErr === true && /ENOENT/.test(t4.msg || ''),
     `isErr=${t4.isErr} msg='${(t4.msg || '').slice(0, 60)}'`,
+  );
+
+  // T5 -- X7.2 contract clause: pause/resume honored between chunks; the
+  // remaining data lands exactly-once and in order across the pause boundary.
+  const t5 = await runPersistent(t5Body, [FIXTURE, LINES], 4096);
+  check(
+    'T5 pause/resume cycle -> exactly-once ordered relay across the boundary',
+    t5.result.sawErr === null && t5.result.pauseReturned === true &&
+      t5.result.resumeReturned === true && t5.result.lines === LINES &&
+      t5.got === EXPECTED,
+    `chunks=${t5.result.chunks} pause=${t5.result.pauseReturned} ` +
+    `resume=${t5.result.resumeReturned} lines=${t5.result.lines}/${LINES} ` +
+    `parks=${t5.result.parks} exact=${t5.got === EXPECTED} ` +
+    `err=${t5.result.sawErr || 'none'}`,
   );
 
   try { fsMain.unlinkSync(FIXTURE); } catch (_) { /* best-effort */ }

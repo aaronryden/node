@@ -98,16 +98,39 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
 
 1. ~~Main-side stream pump (flow activation)~~ — **NOT NEEDED** (disproven; emission
    works). If future regressions appear, re-probe with `/tmp/gt_x71_repro.js` first.
-2. **`pause()`/`resume()` credit semantics (X7.2).** The push path is fire-and-forget:
-   the sync `'data'` handler keeps queueing lines while the body is parked on
-   `conn.write`, so inbound queue growth is bounded only by the stream's read-ahead
-   (hwm) — fine for finite files, but a product-grade contract needs it spelled out.
-   v1 = **push-unbounded but ordered** (the inbox is already per-owner FIFO) + the body
-   cooperatively awaits between chunks (mirroring conduit's "cooperative body keeps
-   overflow ~1 chunk" contract, `green_conduit_endpoint.cc:22-32`). Later: a bounded
-   inbound-credit model mirroring the outbound budget (`kBudgetDepth` / `kResWrite`
-   `:622`; `kOutOverflowCapBytes` honest-failure `:652`), with `pause()` setting a flag
-   the publisher checks under the dead-handler set (`:2497` idiom).
+2. **`pause()`/`resume()` credit semantics (X7.2) — CONTRACT DOCUMENTED 2026-12-09.**
+   The v1 contract (what the build guarantees today; gate mapping per clause):
+   - **Emission is unthrottled by body consumption.** The push path is fire-and-forget:
+     the emb stream flows off the main loop's uv reads; each 'data' emission is
+     serialized once and queued to the per-owner inbox. There is NO cross-boundary
+     credit: a slow/parked body does not slow the emitter.
+   - **Ordering + exactly-once per stream.** The inbox is per-owner FIFO; delivered
+     events preserve stream order; no event delivers twice (dead-handler drops are
+     terminal). Events queued-but-undelivered at settle are dropped (X7.3
+     destroy-on-settle + dead-handler marking) — a settled body never observes a
+     late event. [gate 26 T1/T3/T5: byte-exact ordered relay]
+   - **Delivery may LAG pause.** `s.pause()` is a real RPC to the emb stream (lands
+     without wedging from inside a delivered handler — X7.3a diag V2); events
+     already in the inbox still deliver after it returns. The contract guarantees
+     ordering + exactly-once across the pause boundary, not an instant stop.
+     [gate 26 T5: pause/resume cycle]
+   - **Cooperative await is the body's backpressure tool.** The consumer loop awaits
+     between chunks (`await conn.write(line)` parks over the conduit budget); the
+     park delays CONSUMPTION, not EMISSION (mirroring conduit's "cooperative body
+     keeps overflow ~1 chunk" contract, `green_conduit_endpoint.cc:22-32` — the
+     outbound side). [gate 26 T3/T5: parks > 0 + byte-exact]
+   - **Memory bound (honest limit).** Inbound queue growth while the body is parked
+     is bounded only by the stream's read-ahead (hwm per chunk): fine for finite
+     files (the example's use case); UNBOUNDED for a fast infinite source with a
+     stalled consumer. The body's own escape hatch is `s.pause()`/`s.resume()`
+     (real flow control at the source).
+   - **Deferred: bounded inbound-credit model** (decision 2026-12-09): mirror the
+     outbound budget (`kBudgetDepth` / `kResWrite` `:622`; `kOutOverflowCapBytes`
+     honest-failure `:652`) — fixed inbound credit; the publisher checks a paused
+     flag under the dead-handler set (`:2497` idiom); credit exhaustion pauses the
+     source stream. TRIGGERS to build it: (a) an infinite/live source with a slow
+     consumer observed in a product workload, (b) a DoS-shaped pattern (parked body
+     + unbounded inbox growth). Not needed for the finite-file HTTP example.
  3. **Terminal lifecycle (X7.3).** After `'end'`/`'error'` -- **PROBED 2026-12-09,
     both goals resolved, one corrected:** the EOF sentinel is the `'end'` event
     itself (delivered in-body) plus `read() -> null` after end -- exactly mirroring
@@ -181,8 +204,12 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   artifact; TextDecoder decodes), T3 full line-at-a-time body shape (byte-exact
   relay + parks), T4 faithful in-body ENOENT. Green in both GC modes
   (GT_SHARED_HEAP=1 + default); wired into `conduit_acceptance.sh`.
-- **X7.2:** persistent-topology backpressure test (pause/resume honored between chunks;
-  queue-growth bound).
+- **X7.2 (DONE, 2026-12-09):** contract spelled out (item 2 above; bounded
+  inbound-credit DEFERRED with explicit triggers). The one previously unverified
+  clause closed: gate 26 **T5** pause/resume cycle (pause at chunk 3 from inside a
+  delivered handler, cooperative yield, resume, then EOF — 1000/1000 lines
+  byte-exact exactly-once across the boundary; parks 3-4; green in both GC modes).
+  Queue-growth bound is a documented honest limit (read-ahead only), not a gate.
 - **X7.3 leak test (DONE, 2026-12-09 — LEAK CONFIRMED, then FIXED + GATED):**
   `/tmp/gt_x73_leak_probe.js` v3 (sequential spawn shape, self-contained bodies):
   MODE=pause → `INPUT-fds-open=8` (K=8; one leaked fd per abandoned paused stream,
@@ -213,9 +240,11 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
 
 - ~~**X7.1** — flow-activation pump + delivery proof~~ — **DISPROVEN on first contact:
   nothing to build; emission + delivery already work** (probes above).
-- **X7.2** — backpressure semantics (persistent topology): spell out the
-  push-unbounded-but-ordered + cooperative-await contract; bounded inbound-credit model
-  after.
+- ~~**X7.2** — backpressure semantics (persistent topology): spell out the
+  push-unbounded-but-ordered + cooperative-await contract; bounded inbound-credit
+  model after.~~ — **DONE 2026-12-09: contract documented (item 2) + gate-26 T5
+  codifies the pause/resume clause; bounded inbound-credit model deferred with
+  triggers.**
 - **X7.3** — terminal lifecycle: ~~leak test first~~ **DONE: LEAK CONFIRMED** (pause
   8/8 fds leaked, eof control clean — Verification section); ~~destroy-on-settle~~
   **SHIPPED** (owner stamp + O(k) owner index + settle-drop destroy queue +
