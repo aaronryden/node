@@ -11,8 +11,9 @@
 // Model C': spawn OWNS the conduit -- `res` is bound BEFORE the body's first
 // await, the green-local `conn` is injected as the body's LAST argument, and
 // spawn returns { promise, channel }. Inside the body, require('fs') rides the
-// in-body RPC path and openSync/readSync over a SHARED SharedArrayBuffer do
-// the chunked read IN THE GREEN WORKER; every `await conn.write(line + '\n')`
+// in-body RPC path and fs.createReadStream does a TRUE ASYNC STREAM read IN
+// THE GREEN WORKER ('data'/'end'/'error' events are marshalled across the
+// boundary and delivered into the body); every `await conn.write(line + '\n')`
 // is a real yield.
 //
 // Backpressure chain against a live socket:
@@ -23,17 +24,18 @@
 // The stats print the genuine evidence: res.write()===false count, 'drain'
 // count, and the body's park count.
 //
-// How the worker reads the file IN CHUNKS (probed 2026-12-08 against this
-// build): the in-body RPC path SHARES SharedArrayBuffer backing stores, so
-// the body allocates a SAB, calls fs.openSync/fs.readSync over a Uint8Array
-// view of it, and the main loop's read lands directly in the body's view --
-// a real chunked read owned by the worker (memory bounded by CHUNK). It
-// decodes in-body with util's TextDecoder in stream mode (a multi-byte char
-// can straddle a chunk boundary) and splits lines itself. What does NOT
-// cross: createReadStream event streams (they end immediately with zero
-// 'data' events under the conduit-driven hosts; they work only under ONE-SHOT
-// spawn drive -- gt_green_live_objects.js T2/T3/T5 -- which cannot bind res)
-// and fs.promises.open FileHandles (DataCloneError -- a live object).
+// How the worker reads the file (probed + verified 2026-12-09 against this
+// build): the body builds fs.createReadStream over the in-body RPC path --
+// the factory returns a green-local proxy over the REAL main-thread stream --
+// and registers 'data'/'end'/'error' handlers; those events are marshalled
+// across the green<->main boundary and delivered into the body, waking its
+// fiber. Decode rule: chunks cross as green-realm Uint8Arrays -- decode with
+// util's TextDecoder in STREAM mode (multi-byte chars can straddle chunk
+// boundaries); never chunk.toString('utf8') (on a TypedArray that is
+// comma-joined numbers -- the earlier 'zero data events' probes were exactly
+// this artifact) and Buffer statics do not cross. What still does NOT cross:
+// fs.promises.open FileHandles (DataCloneError -- a live object). Full
+// boundary picture: plans/green-threads-x7-stream-bridge.md.
 //
 // Run (GT_SHARED_HEAP=1 is the persistent-drive conduit path):
 //   GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_http_file_stream_example.js
@@ -78,54 +80,74 @@ if (!fs.existsSync(INPUT)) {
 FILE_BYTES = fs.statSync(INPUT).size;
 
 // --- the green body (conn is injected LAST) --------------------------------
-// The worker owns the file read outright, IN CHUNKS: openSync/readSync ride
-// the in-body RPC path over a SHARED SharedArrayBuffer (the bridge shares SAB
-// backing stores, so the main loop's read lands directly in the body's view),
-// util's TextDecoder decodes in-body (stream mode: multi-byte chars may
-// straddle a chunk boundary). Memory is bounded by CHUNK, not by the file.
-// The write side is line-at-a-time async -- conn.write() parks past the
-// conduit budget, and that park IS the backpressure. INPUT crosses as a spawn
-// arg (module scope never crosses). Returns plain data.
+// The worker owns the file read outright, as a TRUE ASYNC STREAM: the body
+// builds fs.createReadStream over the in-body RPC path (the factory returns a
+// green-local proxy over the REAL main-thread stream) and registers
+// 'data'/'end'/'error' handlers -- those events are marshalled across the
+// green<->main boundary and delivered into the body, waking its fiber. The
+// handler stays SYNCHRONOUS (decode + line-split + queue only); the body's
+// consumer loop does the awaits: every `await conn.write(line)` is a real
+// yield, and conn.write() parks past the conduit budget -- that park IS the
+// backpressure. Decode rule: chunks cross as green-realm Uint8Arrays, so
+// decode with util's TextDecoder in STREAM mode (multi-byte chars can
+// straddle a chunk boundary); never chunk.toString('utf8') and Buffer
+// statics do not cross. INPUT crosses as a spawn arg (module scope never
+// crosses). Returns plain data.
 async function fileStreamBodyWorker(inputPath, expectedLines, conn) {
-  const CHUNK = 64 * 1024;
   const fs = require('fs'); // RPC path, in-body
-  const util = require('util'); // RPC path (Buffer statics do not cross)
-  const view = new Uint8Array(new SharedArrayBuffer(CHUNK));
+  const util = require('util'); // RPC path (TextDecoder; Buffer statics do not cross)
+  const queue = [];
+  let waiter = null;
+  let ended = false;
+  let sawErr = null;
+  let buf = '';
   const decoder = new util.TextDecoder();
-  const fd = fs.openSync(inputPath, 'r');
+  const wake = () => {
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w();
+    }
+  };
+  const s = fs.createReadStream(inputPath, { highWaterMark: 64 * 1024 });
+  s.on('data', (c) => {
+    buf += decoder.decode(c, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      queue.push(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+    }
+    wake();
+  });
+  s.on('end', () => {
+    buf += decoder.decode(); // flush; final line may lack a trailing '\n'
+    if (buf.length > 0) queue.push(buf);
+    buf = '';
+    ended = true;
+    wake();
+  });
+  s.on('error', (e) => {
+    sawErr = String((e && e.message) || e);
+    ended = true;
+    wake();
+  });
   let lines = 0;
   let parks = 0;
-  let pos = 0;
-  let pending = ''; // trailing INCOMPLETE line (decoder holds partial chars)
-  try {
-    for (;;) {
-      const n = fs.readSync(fd, view, 0, CHUNK, pos);
-      if (n === 0) break; // EOF
-      pos += n;
-      const text =
-        pending + decoder.decode(view.subarray(0, n), { stream: true });
-      let start = 0;
-      let nl;
-      while ((nl = text.indexOf('\n', start)) >= 0) {
-        const r = conn.write(text.slice(start, nl) + '\n');
-        if (r && r.then) parks += 1; // thenable => the write parked over budget
-        await r;
-        lines += 1;
-        if (lines > expectedLines + 100)
-          return { lines, parks, sawErr: 'LOOP_GUARD' };
-        start = nl + 1;
-      }
-      pending = text.slice(start);
+  for (;;) {
+    while (queue.length === 0 && !ended && !sawErr) {
+      await new Promise((res) => {
+        waiter = res;
+      });
     }
-    const tail = pending + decoder.decode(); // flush; final line w/o trailing '\n'
-    if (tail.length > 0) {
-      const r = conn.write(tail + '\n');
-      if (r && r.then) parks += 1;
-      await r;
-      lines += 1;
-    }
-  } finally {
-    fs.closeSync(fd);
+    if (sawErr) return { lines, parks, sawErr };
+    if (queue.length === 0) break;
+    const line = queue.shift();
+    const r = conn.write(line + '\n');
+    if (r && r.then) parks += 1; // thenable => the write parked over budget
+    await r;
+    lines += 1;
+    if (lines > expectedLines + 100)
+      return { lines, parks, sawErr: 'LOOP_GUARD' };
   }
   return { lines, parks, sawErr: null };
 }

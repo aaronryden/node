@@ -424,10 +424,10 @@ conduit bound to a real `res`, with observed socket backpressure. It prints
 GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_real_http_example.js
 ```
 
-The file-streaming variant — one green body per request that owns its async file
-read outright, IN CHUNKS (in-body `fs.openSync`/`fs.readSync` over a SHARED
-SharedArrayBuffer + in-body `TextDecoder` decode; `createReadStream` event
-streams do not cross under a conduit-driven host — the probed boundary is
+The file-streaming variant — one green body per request that owns a TRUE ASYNC
+STREAM read outright (in-body `fs.createReadStream` — its `'data'`/`'end'`/`'error'`
+events are marshalled across the green↔main boundary and delivered into the body;
+chunks decode in-body with `TextDecoder` stream mode — the boundary picture is
 documented in the file header) and writes each line straight to `res` under
 real socket backpressure — is
 [`gt_conduit_http_file_stream_example.js`](./gt_conduit_http_file_stream_example.js).
