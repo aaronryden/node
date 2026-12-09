@@ -306,3 +306,48 @@ Remaining levers (cost-ordered):
    the whole abort class dies with it (architectural; pairs with X7.3a).
 3. ASAN build (decisive for stack/heap OOB; expensive full rebuild).
 Rate: ~6% under instrumentation (1/16); instrumentation ARMED; NOT fixed.
+
+## Addendum 3 -- LEVER 1 SHIPPED: raw-pthread wait instrumentation (2026-12-09)
+
+As-built (src/green_threads.cc only):
+
+1. `GreenEmbRpcRequest` completion pair converted to RAW pthread primitives:
+   `pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;` /
+   `pthread_cond_t cv = PTHREAD_COND_INITIALIZER;` (canary brackets unchanged --
+   canary_mtx still precedes the pair, canary_cv still follows it).
+2. Servicer completion (was `{lock_guard; done=true;} notify_all`):
+   `pthread_mutex_lock; done=true; unlock; pthread_cond_broadcast` -- same
+   ordering (broadcast outside the critical section).
+3. Waiter loop (was `cv.wait_for(lk, 50ms, pred)` + outer while): explicit
+   `pthread_mutex_lock`, then per-tick: compute abstime on the waiter's OWN
+   stack frame (`clock_gettime(CLOCK_REALTIME)` + 50ms), PRE-VALIDATE
+   (`0 <= tv_nsec < 1e9`, `tv_sec > 0`), `pthread_cond_timedwait`, check rc.
+   rc==0 (broadcast/spurious) and ETIMEDOUT both re-check `done` under the
+   mutex -- semantics identical to the std predicate loop; the mutex is held
+   across the loop exactly like the old `unique_lock`.
+4. Diagnostics: new `EmbRpcReqWaitFailDiag` prints `GT-REQ-WAIT-FAIL` with
+   rc, the abstime VALUE and ADDRESS, req pointer, canary bad_mask,
+   done/kind/method_id, thread -- then delegates to `EmbRpcReqCanaryDiag`
+   (hexdump + abort, same discipline as every canary site). TWO call sites
+   discriminate the hypotheses:
+   - `why=abstime-invalid-precall`: the stack-resident timespec was ALREADY
+     garbage before pthread saw it -> supports the green-fiber stack-frame
+     overlap suspect (heap canaries/scribble cannot see it, as observed).
+   - `why=rc-unexpected`: abstime was valid on input, pthread still rejected
+     -> points at kernel-level cond state or the mutex's internals.
+5. REMOVED as dead: the chained `std::terminate` handler
+   (`EmbRpcReqTerminateHandler`, `g_tls_emb_rpc_wait_req`,
+   `g_prev_emb_rpc_terminate`, its `call_once` arm) -- the raw wait RETURNS rc
+   instead of throwing, so the terminate path it diagnosed cannot fire here
+   anymore. The live-req registry (in-flight-delete naming) and all canary
+   checks/stamps stay ARMED unchanged.
+
+What the next abort proves (rate unchanged ~6% suite-only; NOT fixed, NOT
+claimed): the failing input is NAMED. precall-invalid => stack corruption of
+the abstime (pivot: fiber stack instrumentation / fix C subsumption);
+rc-unexpected-with-valid-abstime => pthread/kernel cond state (pivot: ASAN for
+the kernel-visible fields, or fix C). Either way the anonymous
+`std::system_error` abort class is now a two-line diagnosis.
+
+Verification: full acceptance suite (30/30) + gate runs both GC modes on the
+instrumented build -- every RPC in the suite exercises the new wait loop.

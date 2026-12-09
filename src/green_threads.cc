@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <string>
 #include <cstdlib>
+#include <cerrno>
 #include <ctime>
 #include <pthread.h>
 #include <execinfo.h>
@@ -811,9 +812,17 @@ struct GreenEmbRpcRequest {
   std::vector<std::shared_ptr<v8::BackingStore>> args_sabs;
   uint64_t canary_mtx = 0; // X7.5 bracket: completion-state pair (see head)
   // Completion state: written by the pump under req->mtx, read by the blocked
-  // worker after cv.wait(done) -- the mutex gives the happens-before edge.
-  std::mutex mtx;
-  std::condition_variable cv;
+  // worker after the wait loop -- the mutex gives the happens-before edge.
+  // X7.5: RAW pthread primitives (not std::mutex/condition_variable). The
+  // intermittent EINVAL abort escaped libc++'s cv.wait_for as an uncatchable
+  // std::system_error (this TU is -fno-exceptions: it reached std::terminate
+  // through a non-unwinding frame). EmbRpcRoundTrip now calls
+  // pthread_cond_timedwait directly with a self-computed, PRE-VALIDATED
+  // abstime -- naming the stack-resident-timespec suspect instead of guessing
+  // -- and diagnoses any rc outside {0, ETIMEDOUT} with the full wait context
+  // before the canary hexdump + abort.
+  pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
   uint64_t canary_cv = 0; // X7.5 bracket: completion-state pair (see head)
   bool done = false;
   bool ok = false;
@@ -912,32 +921,35 @@ static void EmbRpcReqCanaryCheck(GreenEmbRpcRequest* req, const char* site) {
   EmbRpcReqCanaryDiag(req, site, "magic-mismatch", bad);
 }
 
-// X7.5: the worker's current cv-wait context, for the chained terminate
-// handler. This TU compiles with -fno-exceptions: an exception escaping
-// cv.wait_for cannot be caught locally -- it reaches std::terminate through a
-// non-unwinding frame (the original anonymous abort). The handler runs on the
-// terminating thread, reads THIS thread's wait context, and diagnoses.
-static thread_local GreenEmbRpcRequest* g_tls_emb_rpc_wait_req = nullptr;
-static std::terminate_handler g_prev_emb_rpc_terminate = nullptr;
-
-static void EmbRpcReqTerminateHandler() {
-  GreenEmbRpcRequest* req = g_tls_emb_rpc_wait_req;
-  if (req != nullptr) {
-    const uint32_t bad = EmbRpcReqCanaryBadMask(req);
-    // Aborts inside (never returns): the diagnostic IS the exit.
-    EmbRpcReqCanaryDiag(req, "terminate-in-wait",
-                        "std::terminate with this thread inside cv.wait_for",
-                        bad);
-  }
-  // Not inside a wait: chain to the previous handler (libc++abi prints its
-  // own message then aborts) -- the default behavior is preserved exactly.
-  if (g_prev_emb_rpc_terminate != nullptr) {
-    g_prev_emb_rpc_terminate();
-    return;
-  }
-  fprintf(stderr, "GT-REQ-CANARY-FAIL site=terminate why=not-in-wait\n");
+// X7.5 raw-pthread wait diagnostic (replaces the std::terminate chain: the
+// roundtrip wait no longer throws -- pthread_cond_timedwait RETURNS rc, so an
+// unexpected rc is diagnosed HERE with the full wait context, then the canary
+// hexdump + abort follow). The abstime is computed on the waiter's own stack
+// frame: printing its value AND address names the stack-resident-timespec
+// suspect (green-fiber frame overlap) instead of guessing, and the two call
+// sites distinguish "corrupted BEFORE pthread saw it" (abstime-invalid-precall)
+// from "pthread rejected it" (rc-unexpected).
+static void EmbRpcReqWaitFailDiag(GreenEmbRpcRequest* req, const char* site,
+                                  const char* why, int rc,
+                                  const struct timespec* ts) {
+  const uint32_t bad = EmbRpcReqCanaryBadMask(req);
+  fprintf(stderr,
+          "GT-REQ-WAIT-FAIL site=%s why=%s rc=%d (ETIMEDOUT=%d) "
+          "abstime={sec=%lld,nsec=%ld}@%p req=%p bad_mask=%u done=%d "
+          "kind=%u method_id=%u thread=%p\n",
+          site, why, rc, ETIMEDOUT,
+          static_cast<long long>(ts->tv_sec),
+          static_cast<long>(ts->tv_nsec),
+          static_cast<const void*>(ts),
+          static_cast<const void*>(req), bad,
+          static_cast<int>(req->done),
+          static_cast<unsigned>(req->kind),
+          static_cast<unsigned>(req->method_id),
+          static_cast<const void*>(pthread_self()));
   fflush(stderr);
-  abort();
+  // Hexdump + abort (the diagnostic IS the exit -- same discipline as the
+  // canary failure path).
+  EmbRpcReqCanaryDiag(req, site, why, bad);
 }
 
 static std::deque<GreenEmbRpcRequest*> g_emb_rpc_queue;
@@ -3475,11 +3487,10 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
     // X7.5 canary: re-check after servicing -- a stray write during the
     // (possibly long) service call is exactly the window we need to catch.
     EmbRpcReqCanaryCheck(req, "service-complete");
-    {
-      std::lock_guard<std::mutex> lk(req->mtx);
-      req->done = true;
-    }
-    req->cv.notify_all();
+    pthread_mutex_lock(&req->mtx);
+    req->done = true;
+    pthread_mutex_unlock(&req->mtx);
+    pthread_cond_broadcast(&req->cv);
   }
 }
 
@@ -3708,13 +3719,6 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   // (erased before the single return below). Any delete of a still-registered
   // req is the in-flight-delete UAF -- EmbRpcReqFree names it at the site.
   EmbRpcReqLiveInsert(req);
-  // X7.5: chain the process terminate handler once (first RPC; V8/Node are
-  // fully initialized by then) so an exception escaping cv.wait_for is
-  // diagnosed instead of dying anonymously.
-  static std::once_flag terminate_arm_once;
-  std::call_once(terminate_arm_once, [] {
-    g_prev_emb_rpc_terminate = std::set_terminate(EmbRpcReqTerminateHandler);
-  });
   // Batch 4 P1/P2: capture the calling body's RPC affinity from THIS worker's
   // thread-local body context (pinned around each body iteration by the drive
   // loops -- run_partition one-shot, PersistentDriveSetPass persist). Null
@@ -3749,7 +3753,7 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   // old failure mode died inside pthread_cond_timedwait with no context; this
   // names the site + which magic failed + dumps the bytes instead.
   EmbRpcReqCanaryCheck(req, "roundtrip-prelock");
-  std::unique_lock<std::mutex> lk(req->mtx);
+  pthread_mutex_lock(&req->mtx);
   EmbRpcReqCanaryCheck(req, "roundtrip-locked");
   // Lost-wakeup hardening: the (req->mtx, req->cv, req->done) protocol is
   // textbook-correct, yet under multi-worker contention this platform was
@@ -3757,19 +3761,41 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   // forensics: the servicer set done=true under req->mtx and called
   // notify_all while the waiter provably held no lock -- it was inside the
   // condvar wait -- and the waiter recovered ONLY via a timeout predicate
-  // re-check, 5s later). A bare cv.wait turned that rare miss into a
-  // permanent worker hang; the bounded timed re-check self-heals within one
-  // tick with negligible cost (the normal path still wakes on the notify).
-  // X7.5: stamp the wait context so the chained terminate handler can
-  // diagnose an exception escaping cv.wait_for (this TU is -fno-exceptions;
-  // a local catch is illegal and the throw reaches std::terminate).
-  g_tls_emb_rpc_wait_req = req;
+  // re-check, 5s later). A bare wait turned that rare miss into a permanent
+  // worker hang; the bounded timed re-check self-heals within one tick with
+  // negligible cost (the normal path still wakes on the broadcast).
+  // X7.5 raw-pthread instrumentation: the 50ms tick + done re-check now runs
+  // on pthread_cond_timedwait DIRECTLY, with the abstime computed on THIS
+  // frame and validated pre-call. An rc outside {0, ETIMEDOUT} -- the
+  // intermittent EINVAL abort class -- is named with the full wait context
+  // (GT-REQ-WAIT-FAIL: rc, abstime value+address, canary mask, thread) and
+  // then hexdump+aborts. Semantics are identical to the std wait_for loop:
+  // rc==0 (broadcast or spurious) and ETIMEDOUT both re-check done under the
+  // mutex; the mutex is held across the loop exactly like the old
+  // unique_lock (pthread_cond_timedwait releases/re-acquires internally).
   while (!req->done) {
-    if (req->cv.wait_for(lk, std::chrono::milliseconds(50),
-                         [req] { return req->done; }))
-      break;
+    struct timespec ts;
+    // pthread_cond's default clock is CLOCK_REALTIME with an ABSOLUTE abstime
+    // (the same conversion libc++'s cv.wait_for did internally).
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 50 * 1000 * 1000; // the 50ms lost-wakeup tick
+    if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec += ts.tv_nsec / 1000000000L;
+      ts.tv_nsec %= 1000000000L;
+    }
+    // Pre-call sanity: an out-of-range tv_nsec (or sec <= 0) means the
+    // stack-resident abstime was corrupted BEFORE pthread ever saw it --
+    // the fiber-frame-overlap suspect, named rather than guessed.
+    if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L || ts.tv_sec <= 0) {
+      EmbRpcReqWaitFailDiag(req, "roundtrip-wait",
+                            "abstime-invalid-precall", 0, &ts);
+    }
+    const int rc = pthread_cond_timedwait(&req->cv, &req->mtx, &ts);
+    if (rc != 0 && rc != ETIMEDOUT) {
+      EmbRpcReqWaitFailDiag(req, "roundtrip-wait", "rc-unexpected", rc, &ts);
+    }
   }
-  g_tls_emb_rpc_wait_req = nullptr;
+  pthread_mutex_unlock(&req->mtx);
   EmbRpcReqCanaryCheck(req, "roundtrip-postwake");
   // X7.5 deleter-cooperation: single exit -- unregister before handing the
   // result back; the caller-side delete that follows is then NOT in-flight.
