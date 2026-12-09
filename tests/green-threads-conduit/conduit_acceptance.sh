@@ -54,9 +54,20 @@ run_one() {
   if [ $rc -eq 0 ] && [ -n "$ev" ]; then
     REPORT+=("  [ ok ] $name -> rc=$rc  evidence: $ev")
   elif [ $rc -eq 124 ]; then
-    fail; REPORT+=("  [FAIL] $name: TIMEOUT after ${TIMEOUT}s (rc=124)")
+    local safename ev_file
+    safename="$(printf '%s' "$name" | tr ':/ ' '___')"
+    ev_file="/tmp/gt_suite_fail_${safename}.log"
+    printf '%s\n' "$out" > "$ev_file"
+    fail; REPORT+=("  [FAIL] $name: TIMEOUT after ${TIMEOUT}s (rc=124) full-output: $ev_file")
   else
-    fail; REPORT+=("  [FAIL] $name: rc=$rc evidence='${ev:-<none>}'")
+    # X7.5: preserve the FULL harness output (stdout+stderr) on failure --
+    # a discarded stderr lost the libc++abi "uncaught exception of type X"
+    # message that names the aborting exception (X7.5 finding).
+    local safename ev_file
+    safename="$(printf '%s' "$name" | tr ':/ ' '___')"
+    ev_file="/tmp/gt_suite_fail_${safename}.log"
+    printf '%s\n' "$out" > "$ev_file"
+    fail; REPORT+=("  [FAIL] $name: rc=$rc evidence='${ev:-<none>}' full-output: $ev_file")
   fi
 }
 

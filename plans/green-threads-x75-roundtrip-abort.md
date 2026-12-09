@@ -67,9 +67,15 @@ the libc++abi "terminating due to uncaught exception of type X" message).
    likely; would not produce EPERM-class corruption signature).
 
 ## Next steps (own campaign item — not started)
-- Reproduce with stderr CAPTURED (stress loop wrapping the gate, tee stderr to
-  /tmp; raise suite visibility: run_one could tee output on FAIL) to get the
-  exact exception type from libc++abi.
+- **Evidence preservation LANDED (2026-12-09):** `conduit_acceptance.sh` run_one now
+  saves the FULL harness output (stdout+stderr) to `/tmp/gt_suite_fail_<name>.log`
+  on FAIL/TIMEOUT — the 27b run's discarded stderr is exactly what lost the
+  libc++abi "uncaught exception of type X" message. Verified: FAIL branch saves
+  the file + report line carries the path.
+- **Repro status (2026-12-09):** 1 abort in 46 runs total (2 suite runs + 44
+  standalone: 4 initial + 10 stress + 30 stress with stderr capture,
+  /tmp/gt_x75_stress_1..30.log all rc=0). Intermittent, load/timing-dependent;
+  brute-force repro is NOT the lever — the lldb + audit path below is.
 - lldb: breakpoint on __cxa_throw + on the abort; rerun the gate under load
   until it fires; inspect req's mtx/cv state at throw.
 - Audit req lifetime under DriveGreenAsyncBodiesParallel specifically (the
