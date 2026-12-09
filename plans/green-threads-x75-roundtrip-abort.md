@@ -128,12 +128,21 @@ from an adjacent writer, masked standalone and unmasked under suite conditions.
   Leading suspects now: a LIVE adjacent-allocation overflow, or a stray write from
   green machinery into the malloc region holding req.
 - Remaining levers (cost-ordered):
-  1. CANARY-INSTRUMENTED BUILD (cheapest decisive): a magic field in
-     GreenEmbRpcRequest + validation at push / lock / pre-wait / each 50ms recheck /
-     post-wake; on mismatch throw an honest diagnostic (struct hexdump, kind,
-     instance_id, owner gt) instead of dying with EINVAL -> a few suite runs (50%
-     base rate) identify WHICH bytes corrupt -> the pattern names the overrunning
-     writer.
+  1. CANARY-INSTRUMENTED BUILD -- **SHIPPED (5db7a373a05)**, awaits a suite FAIL to
+     deliver the diagnostic: four magic words in GreenEmbRpcRequest (struct head/tail
+     + a bracket around the (mtx, cv) completion pair), stamped at the EmbRpcRoundTrip
+     chokepoint; plain-read checks at pre-lock / post-lock / post-wake (worker) +
+     servicer pop + servicer complete. KEY BUILD FACT: this TU compiles -fno-exceptions
+     -- a local catch around cv.wait_for is ILLEGAL, and the original abort mechanism
+     is thereby fully explained (the libc++ throw reaches std::terminate through a
+     non-unwinding frame). Diagnosis rides a CHAINED std::set_terminate handler (armed
+     once at first RPC; previous handler preserved): terminate while the thread is
+     inside the wait (thread-local wait context) names the site + canary bad-mask
+     (which of the four words failed = corruption shape) + scalar fields + 256-byte
+     hexdump, then aborts -- the message lands in the preserved suite fail log (run_one
+     merges stderr). Verified transparent (proxy x2 / gates 26+27 RC=0, zero
+     GT-REQ-CANARY lines; incremental build 0 errors). Suite loop (up to 4 runs, stop
+     on first FAIL): /tmp/gt_canary_suite_1..4.log.
   2. PRECEDING-GATE BISECT (cheap): loop "phase4c then proxy gate" (suite
      neighbors) -- if the abort rate jumps, tmpdir/port interference from a prior
      gate is a factor.
