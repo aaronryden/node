@@ -2,16 +2,25 @@
 // ---------------------------------------------------------------------------
 // gt_conduit_http_file_stream_example.js
 //
-// Per-request green-thread FILE streaming over a REAL HTTP server, with REAL
-// socket backpressure -- the "worker streams a file line-by-line to the
-// response, slow client included" scenario, end to end:
+// First-class green-threads HTTP example: per-request green workers that own
+// an async file read and stream it line-by-line into a live HTTP response,
+// with REAL socket backpressure end to end.
 //
 //   GET /stream  ->  one green body per request, bound to `res` (Model C')
 //
-//     main loop:  fs.createReadStream(input) --line--> channel.feed(line)
-//     green body: await conn.read()              parks the fiber; null = EOF
-//                 await conn.write(line + '\n')  parks once past the res budget
-//     relay:      conn.write -> res.write on the MAIN event loop (sole owner)
+// The shape, end to end:
+//   main loop:  http.createServer handler -> g.spawn(body, [INPUT, LINES],
+//               { res, budget }). spawn OWNS the conduit: `res` is bound
+//               BEFORE the body's first await, the green-local `conn` is
+//               injected as the body's LAST argument, and spawn returns
+//               { promise, channel }.
+//   green body: require('fs') in-body (the RPC path) -> await
+//               fs.promises.readFile(input, 'utf8') -- the async file read
+//               happens IN THE GREEN WORKER -> then, line by line:
+//               await conn.write(line + '\n').
+//   relay:      conn.write -> res.write on the MAIN event loop (the sole
+//               owner of the socket); the conduit budget parks the fiber
+//               when the client falls behind.
 //
 // The backpressure chain against a live socket:
 //   client reads slowly -> socket write buffer fills
@@ -22,38 +31,23 @@
 // The stats line prints the genuine evidence: res.write()===false count,
 // 'drain' count, and the body's park count.
 //
-// Where the file READ lives -- the empirical boundary picture (probed
-// 2026-12-08 against this build):
-//   * In-body require('fs') RPC works in a conduit-driven body: readFileSync
-//     and `await fs.promises.readFile(path, 'utf8')` both return the file
-//     (tests/green-threads-conduit/gt_conduit_require.js; re-probed here).
-//   * In-body STREAMING reads work ONLY under ONE-SHOT spawn drive:
-//     gt_green_live_objects.js (acceptance gate, T2/T3/T5) proves a one-shot
-//     green body can createReadStream + consume 'data'/'end'/'error' events
-//     byte-exact, with faithful error rejection and REAL pause/resume
-//     backpressure. But a one-shot spawn cannot bind `res` (no conduit), so
-//     it cannot stream into a live HTTP response.
-//   * Under the CONDUIT-DRIVEN hosts that CAN bind res (persistent spawn
-//     { res } / conduitDrive), an in-body createReadStream ends immediately
-//     with ZERO 'data' events, and fs.promises.open + fh.read dies with
-//     DataCloneError (a FileHandle is a live object -- it cannot cross the
-//     RPC boundary). Also probed: setTimeout inside a persistent conduit body
-//     throws "ErrorCaptureStackTrace is not defined" -- the green realm's
-//     timer wrapper is broken there; the bodies below avoid timers.
-// So the DEFAULT (channel) mode keeps the streaming read on the main loop and
-// the body consumes the file ASYNC LINE-AT-A-TIME: every `await conn.read()`
-// is a real async yield that parks the green fiber until the main loop feeds
-// the next line (same split as h_real_async_read.js).
-//   * READ_MODE=worker flips the read INTO the worker: the body does
-//     `await fs.promises.readFile(input, 'utf8')` -- async, IN the green
-//     worker -- and writes line-by-line, so the worker owns the read
-//     outright. Cost: memory is bounded by the WHOLE FILE, not by a
-//     streaming pipe.
+// Why the worker reads the WHOLE file (the empirical boundary, probed
+// 2026-12-08 against this build): in-body require('fs') RPC works in a
+// conduit-driven body -- readFileSync and `await fs.promises.readFile` both
+// return the file (tests/green-threads-conduit/gt_conduit_require.js).
+// In-body STREAMING reads do NOT: under the conduit-driven hosts that can
+// bind res, createReadStream ends immediately with zero 'data' events, and
+// fs.promises.open + fh.read dies with DataCloneError (a FileHandle is a
+// live object -- it cannot cross the RPC boundary). In-body streaming reads
+// work only under ONE-SHOT spawn drive (gt_green_live_objects.js T2/T3/T5,
+// an acceptance gate), which cannot bind res. So the worker owns the read
+// as a whole-file async promise read; memory is bounded by the file, not by
+// a streaming pipe. The line-at-a-time ASYNC behavior lives on the write
+// side: every `await conn.write()` is a real yield that parks the fiber
+// under backpressure.
 //
 // Run (GT_SHARED_HEAP=1 is the persistent-drive conduit path):
 //   GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_http_file_stream_example.js
-//   READ_MODE=worker GT_SHARED_HEAP=1 \
-//     ./out/Release/node examples/gt_conduit_http_file_stream_example.js
 // The example self-drives a throttled client and self-checks integrity, then
 // exits. To poke it by hand instead:
 //   BUILT_IN_CLIENT=0 GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_http_file_stream_example.js &
@@ -61,9 +55,7 @@
 //
 // Env: PORT (8125), LINES (20000), BUDGET (16384 = 16 KiB conduit credit --
 //      deliberately tight so the body parks past it under a slow client),
-//      INPUT (/tmp/gt-http-file-stream-input.txt), BUILT_IN_CLIENT (1),
-//      READ_MODE (channel|worker -- default channel = main-loop streaming
-//      read; worker = the async read happens inside the green body).
+//      INPUT (/tmp/gt-http-file-stream-input.txt), BUILT_IN_CLIENT (1).
 // ---------------------------------------------------------------------------
 
 const http = require('http');
@@ -77,9 +69,6 @@ const LINES = Number(process.env.LINES || 20000);
 const BUDGET = Number(process.env.BUDGET || 16 * 1024);
 const INPUT = process.env.INPUT || path.join(os.tmpdir(), 'gt-http-file-stream-input.txt');
 const BUILT_IN_CLIENT = process.env.BUILT_IN_CLIENT !== '0';
-// channel = streaming read on the main loop, body consumes line-at-a-time;
-// worker  = the async file read happens INSIDE the green body (whole file).
-const READ_MODE = process.env.READ_MODE === 'worker' ? 'worker' : 'channel';
 // Deterministic per-line integrity marker; the client scans for every index.
 const LINE_RE = /gt-file-line-(\d+)-/g;
 
@@ -97,41 +86,14 @@ if (!fs.existsSync(INPUT)) {
 FILE_BYTES = fs.statSync(INPUT).size;
 
 // --- the green body (runs in a green isolate; `conn` is injected LAST) -----
-// Consumes the file one line per read (each `await conn.read()` is a real
-// async yield: the fiber parks until the main loop feeds the next line),
-// writes each line straight out. conn.write() parks once past the conduit
-// budget -- that park IS the backpressure, closing the chain into res.write().
-async function fileStreamBody(expectedLines, conn) {
-  let lines = 0;
-  let parks = 0;
-  let sawErr = null;
-  for (;;) {
-    const line = await conn.read();
-    if (line === null) break; // EOF (channel.feedEof) -> loop ends cleanly
-    // A stream error on the main side arrives as a JSON STRING (the feed
-    // contract: payloads must be strings); relay-visible and recorded here.
-    if (line.startsWith('{"__err__":')) {
-      try { sawErr = JSON.parse(line).msg; } catch (_) { sawErr = 'MARKER_PARSE_ERR'; }
-      break;
-    }
-    const r = conn.write(line + '\n');
-    if (r && r.then) parks += 1; // thenable => the write parked over the budget
-    await r;
-    lines += 1;
-    if (lines > expectedLines + 100) { sawErr = 'LOOP_GUARD'; break; }
-  }
-  return { lines, parks, sawErr }; // plain data back to the main loop
-}
-
-// --- the worker-owned-read body (READ_MODE=worker) --------------------------
-// The async file read happens IN THE GREEN WORKER: `fs.promises.readFile`
-// rides the in-body RPC path (proven: gt_conduit_require.js + the 2026-12-08
-// probe -- streaming reads do NOT cross under a conduit-driven host, but
-// whole-file promise reads do). The body then writes line-by-line exactly
-// like the channel mode, so the outbound backpressure chain (budget ->
-// park -> relay -> res.write) is identical. Cost: the whole file is held in
-// the green realm's memory, not a bounded streaming pipe. INPUT crosses as a
-// spawn arg (module-scope bindings never cross into the green realm).
+// The async file read happens IN THE GREEN WORKER: require('fs') rides the
+// in-body RPC path and `fs.promises.readFile` returns the whole file, so the
+// worker owns the read outright (see the header for why streaming reads do
+// not cross under a conduit-driven host). It then writes line-by-line; every
+// `await conn.write()` is a real async yield, and conn.write() parks once
+// past the conduit budget -- that park IS the backpressure, closing the
+// chain into res.write(). INPUT crosses as a spawn arg (module-scope bindings
+// never cross into the green realm). Returns plain data to the main loop.
 async function fileStreamBodyWorker(inputPath, expectedLines, conn) {
   const fs = require('fs'); // RPC path, in-body
   const data = await fs.promises.readFile(inputPath, 'utf8'); // async, in-body
@@ -236,37 +198,9 @@ function run() {
     // Model C': spawn OWNS the conduit -- auto-created, `res` bound BEFORE the
     // body's first await, body driven persistently, green-local `conn` injected
     // as the body's LAST argument. Returns { promise, channel }.
-    // READ_MODE=worker: the body owns the async read (INPUT crosses as a spawn
-    // arg); channel: the main loop streams the file in below.
-    const workerMode = READ_MODE === 'worker';
-    const { promise, channel } = g.spawn(
-      workerMode ? fileStreamBodyWorker : fileStreamBody,
-      workerMode ? [INPUT, LINES] : [LINES],
-      { res, budget: BUDGET });
+    const { promise, channel } = g.spawn(fileStreamBodyWorker, [INPUT, LINES],
+                                         { res, budget: BUDGET });
     stats.channel = channel;
-
-    if (!workerMode) {
-      // Real async line-by-line file read on the MAIN loop -> feed each line
-      // into the body's inbound pipe. Feeding is a cheap structured clone; the
-      // read stream runs ahead (inbound queue bounded by the input file size)
-      // and the OUTBOUND budget + res backpressure is what throttles the body.
-      const stream = fs.createReadStream(INPUT, { highWaterMark: 65536 });
-      let buffer = '';
-      stream.on('data', (chunk) => {
-        buffer += chunk.toString('utf8');
-        let nl;
-        while ((nl = buffer.indexOf('\n')) >= 0) {
-          channel.feed(buffer.slice(0, nl)); // payload must be a STRING (no '\n')
-          buffer = buffer.slice(nl + 1);
-        }
-      });
-      stream.on('end', () => channel.feedEof());
-      stream.on('error', (e) => {
-        // Error marker as a JSON STRING (feed contract); body records + stops.
-        channel.feed(JSON.stringify({ __err__: true, msg: e.message }));
-        channel.feedEof();
-      });
-    }
 
     // Body settled: conn.write() resolves on re-arm, NOT on delivery -- the
     // last lines can still be queued in the conduit's out_overflow. Drain
@@ -302,7 +236,7 @@ function run() {
 
   server.listen(PORT, '127.0.0.1', () => {
     process.stderr.write(
-      `[server] listening on 127.0.0.1:${PORT} | mode=${READ_MODE} input=${INPUT} ` +
+      `[server] listening on 127.0.0.1:${PORT} | input=${INPUT} ` +
       `lines=${LINES} bytes=${FILE_BYTES} budget=${BUDGET}\n` +
       `[server] curl it: curl --limit-rate 100k 'http://127.0.0.1:${PORT}/stream'\n`);
 

@@ -424,9 +424,11 @@ conduit bound to a real `res`, with observed socket backpressure. It prints
 GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_real_http_example.js
 ```
 
-The file-streaming variant — one green body per request consuming a real async file
-read line-by-line (inbound channel; the read side stays on the main loop because
-streams are handles) and writing each line straight to `res` — is
+The file-streaming variant — one green body per request that owns its async file
+read outright (in-body `require('fs')` + `fs.promises.readFile` over the RPC
+path; in-body STREAMING reads do not cross under a conduit-driven host — the
+probed boundary is documented in the file header) and writes each line straight
+to `res` under real socket backpressure — is
 [`gt_conduit_http_file_stream_example.js`](./gt_conduit_http_file_stream_example.js).
 It self-checks integrity (every line present exactly once, byte-exact relay,
 server single-write proof) and prints `FILE_STREAM_OK`:
