@@ -183,6 +183,26 @@ from an adjacent writer, masked standalone and unmasked under suite conditions.
       THE SITE).
    6. X7.3a fix C (fiber-park on RPCs) would likely subsume the whole
       blocking-wait family if the corruption ties to the fiber/park interplay.
+- **SHAPE IDENTIFIED (2026-12-09, read-only follow-up):** the canary diag's req is
+  the hardening gate's `ee.delay(ms)` bridged-promise instance call (gate :106 --
+  `delay` returns an emb Promise via setTimeout; `await live.delay(10)` from a green
+  body = kInstanceCall -> servicer sees the promise result -> promise_pending=1 +
+  bridge_id -> done -> caller deletes the req at the :4010 path and registers a green
+  resolver in the bridge table). The gate DELIBERATELY stresses this lifecycle: 5 R9
+  pairs CONCURRENTLY on one drive + a second one-shot drive with the documented
+  settled-slot promise-bridge wedge (gate header; /tmp/b5d_notes.md).
+- **RULED OUT: concurrent servicers.** g_emb_rpc_service_mtx (:984) serializes the
+  WHOLE drain ("serialize the whole drain ... so they can never enter" :3407) --
+  main detached-cb and pump-thread service cannot interleave; lock order is
+  service_mtx -> queue_mtx (pop only) -> req->mtx (:1524). Concurrent emb-isolate
+  entry is not the corruption source.
+- **Snapshot reading:** ok=1 + done=0 places the wait INSIDE the servicer's
+  completion window (service fn returned -> service-complete canary PASSED ->
+  lock(req->mtx) -> done=true at :3442 is the ONLY done writer) -- or reuse
+  garbage if the block was recycled. Static analysis found NO path among the 10
+  caller-side delete sites that deletes an in-flight req -> the deleter-
+  cooperation live-req registry (lever 3) is the decisive instrumentation; the
+  scribble+canary suite run (lever 2) is in flight (/tmp/gt_scribble_canary_1..4.log).
 - Crash report preserved: ~/Library/Logs/DiagnosticReports/node-2026-12-09-004516.ips
 - Evidence notes: /tmp/flake_notes.md (superseded by this doc), suite logs
   27b (FAIL) / 27c (ALL_GREEN) / 27d (FAIL + captured EINVAL) / 27e (scribble
