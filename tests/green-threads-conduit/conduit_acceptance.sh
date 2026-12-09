@@ -236,6 +236,20 @@ run_one "stream-events:in-body-push-streams" "$SUITE_DIR/gt_inbody_stream_events
 # to 27 harnesses.
 run_one "lifecycle:destroy-on-settle" "$SUITE_DIR/gt_inbody_stream_lifecycle.js" "GT_INBODY_STREAM_LIFECYCLE_OK"
 
+# X7.3a regression gate: concurrent spawn + RPC race. K tight synchronous
+# g.spawn calls land while a prior body's continuation is mid-RPC (require /
+# instance call): the drive worker holds g_green_mutator_lock for its whole
+# iteration and blocks in EmbRpcRoundTrip waiting for main to service the RPC
+# queue; the old blocking PersistDrive ScopeMut deadlocked the process in
+# EVERY GC mode (pre-fix proof: HANGS rc=124, both modes). Fix D'':
+# PersistDrive try-locks the mutator and, while busy, services pending RPCs
+# (the detached-cb service path -- emb-isolate JS only, no service path takes
+# the mutator lock) with a 250us backoff, so the worker's iteration completes
+# and the lock frees. 30 rounds x K=8 = 240 spawns; in-harness 4s/round
+# watchdog (RPC-level hangs) + run_one timeout backstop (native wedges).
+# Suite grows to 28 harnesses.
+run_one "concurrent-spawn:rpc-race" "$SUITE_DIR/gt_concurrent_spawn_rpc.js" "GT_CONC_SPAWN_RPC_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

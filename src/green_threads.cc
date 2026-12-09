@@ -9435,7 +9435,42 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   std::vector<Isolate*> gc_isos{green};
   for (Isolate* wiso : g_worker_isolates) gc_isos.push_back(wiso);
   {
-    ScopeMut mutator(&g_green_mutator_lock);
+    // X7.3a fix (D''): acquire the coarse mutator lock WITHOUT blocking.
+    // DEADLOCK (proven 2026-12-09; plans/green-threads-x73a-deadlock.md):
+    // a drive worker holds this lock for its whole per-body iteration and
+    // blocks INSIDE EmbRpcRoundTrip (a require/instance-call RPC) on a cv
+    // waiting for the MAIN loop to service the RPC queue; a second spawn
+    // landing while that RPC is in flight used to block here on the lock --
+    // main could never return to uv_run to service, so neither side
+    // progressed (the hang hits EVERY GC mode: the persistent-path lock is
+    // taken unconditionally on both sides). Instead: try, and while busy
+    // SERVICE pending RPCs -- the exact detached-cb service path
+    // (EmbRpcServiceQueue: emb-isolate JS only, serialized on its own
+    // service mutex; NO service path takes the mutator lock, so servicing is
+    // safe against a cv-waiting worker) -- with a short backoff. The
+    // worker's iteration then completes, releases the lock, and the next
+    // try_lock succeeds. Uncontended spawns take the first try_lock: zero
+    // overhead, zero behavior change (all 27 gates + examples run that
+    // path). Bounded: a worker running green JS (no RPC) holds the lock for
+    // one cooperative segment at most; polling costs the same wall time the
+    // blocking wait cost today. Destroy/tick drains are NOT run here -- they
+    // ride the existing detached cb once spawn returns (RPC completion is all
+    // the unblocking needs).
+    std::unique_lock<std::mutex> mutator(g_green_mutator_lock, std::try_to_lock);
+    while (!mutator.owns_lock()) {
+      {
+        v8::Isolate::Scope emb_scope(isolate);
+        EmbRpcServiceQueue(isolate);
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(250));
+      mutator.try_lock();
+    }
+    // Mirror ScopeMut's TLS ownership record (item-3c): the foreground-drain
+    // gate reads g_tls_green_mutator_held to tell a prime-path caller (lock
+    // already held by this thread) from a drain caller, and must never
+    // try_lock an owned mutex (UB). Cleared before the block ends, while the
+    // lock is still held (the unique_lock destructor unlocks after it).
+    g_tls_green_mutator_held = true;
     // Prime runs RelocateFunction -> LiftCapturedValues -> Runtime_DefineClass with
     // NO GC-free window, and its own allocations fill the nursery. A concurrent
     // platform ScavengerJobTask (background join=0 workers; the CoW suspension
@@ -9466,6 +9501,9 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
     }
     // Release the window; GC may run again while the bodies are parked.
     for (Isolate* iso : gc_isos) node::GreenLeaveAlwaysAllocation(iso);
+    // Clear the TLS ownership record BEFORE the unique_lock destructor unlocks
+    // (the lock is still held here; the drain gate reads the flag).
+    g_tls_green_mutator_held = false;
   }
 
   std::vector<GreenCallData*> parked;

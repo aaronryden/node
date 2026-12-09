@@ -82,7 +82,24 @@ D''. PersistDrive: `while (!try_lock) { service_pending_RPCs(); }` -- main servi
    precedent) until the worker's iteration ends and the lock frees. Localized, violates
    no invariant, and DOES close the window (main never blocks; each service advances
    the worker one RPC); but it busy-spins while the worker runs long pure-JS segments
-   and re-enters emb JS inside the spawn native call. Fallback.
+   and re-enters emb JS inside the spawn native call.
+   **SHIPPED 2026-12-09 as the immediate fix (chosen over E: smallest coherent change
+   that breaks the same cycle and preserves both invariants; E's async-failure semantics
+   and SetupAndRunGreenAsyncBody split are not needed to close the deadlock).** The two
+   spin concerns are bounded and precedented: (1) BACKOFF -- a 250us sleep between
+   service attempts caps the poll (~4k/s, negligible CPU); the uncontended path takes
+   the first try_lock (zero overhead -- all 27 pre-fix gates + examples run that path);
+   a worker running green JS holds the lock for one cooperative segment at most, so
+   polling costs the same wall time the blocking wait cost today. (2) RE-ENTRANT EMB JS
+   -- EmbRpcServiceQueue IS the exact detached-cb service path (same thread, same
+   isolate, same function; the uv-async cb only adds Isolate::Scope + destroy/tick
+   drains, which RPC completion does not need -- they ride the existing detached cb once
+   spawn returns). IMPLEMENTATION: PersistDrive's ScopeMut ->
+   std::unique_lock(try_to_lock) + service loop + manual g_tls_green_mutator_held sync
+   (mirrors ScopeMut :6505-6520; the foreground-drain gate reads it; TLS cleared before
+   the unique_lock dtor unlocks). VERIFIED: gate gt_concurrent_spawn_rpc.js PASSES IN
+   BOTH MODES (pre-fix: rc=124 hang) -- GT_CONC_SPAWN_RPC_OK failures=0, 30/30 rounds,
+   240 spawns, 3.4s/run.
 E. Event-loop-deferred spawn: pre-create the caller-facing Promise resolvers on the
    CALLER (emb) isolate -- no lock needed -- and return rows synchronously; DEFER the
    locked green setup (SetupAndRunGreenAsyncBody + set registration + handle arming) to
@@ -90,14 +107,19 @@ E. Event-loop-deferred spawn: pre-create the caller-facing Promise resolvers on 
    so the detached cb services worker RPCs -> no deadlock, no spin, no invariant
    violation; cleanest semantics. Moderate surgery: split SetupAndRunGreenAsyncBody
    (resolver/caller-side creation vs green-isolate prime) + PersistDrive prologue.
-Recommendation: **E for the immediate fix; C as the architectural follow-up** (C also
-subsumes X7.5's abort class if it is the same blocking-wait family).
+Decision (2026-12-09): **D'' SHIPPED as the immediate fix** (above). **E remains the
+cleaner-semantics upgrade** (fully async spawn; no main-loop stall under contention);
+**C stays the architectural follow-up** (C also subsumes X7.5's abort class if it is
+the same blocking-wait family).
 
 ## Status / queue
 - Recorded as campaign item X7.3a (CEO.md). Blocks the leak probe's original concurrent
   shape; X7.3 leak test can proceed with a SEQUENTIAL spawn shape (spawn -> await settle
   + drain -> next) which never re-enters PersistDrive during an RPC window.
 - Probe zombie killed (kill -9 61605/61606); evidence preserved in /tmp/probe_sample.txt.
+- **FIX SHIPPED 2026-12-09 (D''):** PersistDrive try-locks + services pending RPCs while
+  busy (src/green_threads.cc locked-region block); gate 28 wired into
+  conduit_acceptance.sh. The concurrent spawn shape is UNBLOCKED.
 ## Addendum — SCOPE CORRECTION: the persistent-path lock is UNCONDITIONAL (2026-12-09)
 
 The fix-E regression gate (tests/green-threads-conduit/gt_concurrent_spawn_rpc.js,
