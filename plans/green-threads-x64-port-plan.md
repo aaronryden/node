@@ -542,6 +542,120 @@ explicit consumption (`[[maybe_unused]] bool`) + comment; behavior unchanged.
  - `/tmp/gt_settimeout_repro.js`: **rc=0 in BOTH modes** (default + `GT_SHARED_HEAP=1`).
  - Zombie-clean before/after every run; tree limited to the five intended files until commit.
 
+### X5 — Build-system gate flip: ARM64 + x64-LINUX — SHIPPED (2026-12-09)
+
+**What flipped (all three gates, one shape):** `(arch=="arm64" or (arch=="x64" and OS=="linux")) and v8_enable_green_threads == 1`
+
+| Gate | File (pre-X5 line) | Pre-X5 condition | Post-X5 condition |
+|---|---|---|---|
+| V8 feature defines | `tools/v8_gypfiles/features.gypi:565` + `:568` | `v8_enable_green_*==1 and v8_target_arch=="arm64"` | `v8_enable_green_*==1 and (v8_target_arch=="arm64" or (v8_target_arch=="x64" and OS=="linux"))` |
+| V8 green-source scrape | `tools/v8_gypfiles/v8.gyp:1121` | same arm64 clause | same extended clause |
+| node-side green block | `node.gyp:975` | `target_arch=="arm64" and v8_enable_green_threads == 1` | `(target_arch=="arm64" or (target_arch=="x64" and OS=="linux")) and v8_enable_green_threads == 1` |
+
+**Scope decision — x64-macOS stays OFF.** The risk register flagged "x64 macOS TLS
+mechanism unverified → scope decision needed at X5". Decision: the gate requires
+`OS=="linux"` for x64, so x64-macOS builds the feature cleanly OFF. The x64 CI
+runner is `ubuntu-latest` (`.github/workflows/x64-build-verify.yml:16`), so CI
+coverage is unaffected. Any other arch/OS combination stays OFF (X0 behavior).
+
+**Define decision (node.gyp green block split).** The pre-X5 block hardcoded
+`V8_TARGET_ARCH_ARM64` / `V8_HAVE_TARGET_OS` / `V8_TARGET_OS_MACOS` (X4.5 residual
+#1 — the flip MUST make these arch-conditional). As built:
+
+- **Shared block** (under the extended gate): the three sources + the ~21 feature
+  defines (…ending `V8_GYP_BUILD`) + `include_dirs` — arch-neutral, applies to
+  arm64 and x64-linux alike.
+- **Separate arm64-only block**: re-adds the historical trio
+  (`V8_TARGET_ARCH_ARM64`/`V8_HAVE_TARGET_OS`/`V8_TARGET_OS_MACOS`) so arm64
+  compile lines stay **byte-identical** to pre-X5.
+- **x64-linux carries NO explicit arch/OS defines.** v8config.h supplies them by
+  host detection: `deps/v8/include/v8config.h:915-945` (`__x86_64__` →
+  `V8_TARGET_ARCH_X64` when none is set externally) and `:216-258` (no
+  `V8_HAVE_TARGET_OS` → host-OS fallback, `__linux__` → `V8_TARGET_OS_LINUX`).
+  Hardcoding the ARM64 trio on x64 would compile x64 TUs against ARM64 layout
+  assumptions — the defines must come from the toolchain/host, not the block.
+
+**X0 link-completeness defect resolved by this flip (X4 audit).** With the gate
+open on x64-linux, `src/green_threads.cc` compiles → the definitions for
+`_register_green_threads` / `GreenForegroundDrainGate` / `GreenForegroundDrainUnlock`
+exist in the x64 graph; the reference sites need no gating.
+
+**Verification — x64 docker (staged tree `~/dev/node-v26-x64build`, `git archive HEAD`
++ `/tmp/gt_x5_gate.diff` via `patch -p1`, PATCH_OK; `configure.py --ninja` in-docker
+RC=0, clang-18.1.3-too-old warning only):**
+
+- Graph checks (`x5_logs/graph_checks.log`): compdb rows **3331 = 3321 (X3-era) +
+  exactly the 10 green TUs**; 10/10 green TUs present (3 node `src/green_*.cc` +
+  7 V8 per `deps/v8/BUILD.gn:6803-6809`: green-thread-asm/-thread/-cow/-execution/-
+  scheduler, green-processor, heap-ref-table); all 10 rows carry
+  `-DV8_ENABLE_GREEN_THREADS` + `-DV8_ENABLE_GREEN_WORKER_EXECUTION_STATE`;
+  `rows_carrying_ARM64_define=0` across the WHOLE graph; all 7 V8 rows carry
+  `-DV8_TARGET_ARCH_X64`; node green rows carry no explicit arch/OS defines.
+  `X5_GRAPH_CHECKS fails=0`.
+- Host-detection probe (`#include <v8config.h>` under the exact node green row
+  flags): `probe_rc=0`; `V8_TARGET_ARCH_X64` + `V8_TARGET_OS_LINUX` +
+  `V8_TARGET_ARCH_64_BIT` defined; `V8_HAVE_TARGET_OS`/`V8_TARGET_ARCH_ARM64`/
+  `V8_TARGET_OS_MACOS` ABSENT → the drop-for-x64 decision is empirically confirmed.
+- Dry-run `ninja -C out/Release -n node`: RC=0, 4756 steps / 3072 CXX; green CXX
+  steps present for all 10; `[4756/4756] LINK node` present. The full x64 link is
+  NOT run here — CI owns it (X6; ~20h under QEMU otherwise).
+- **Real compile of all 10 green TUs** (exact graph `CMD:` lines from the
+  regenerated x64 compdb, full compile to `.o`, docker QEMU): **10/10 RC=0,
+  0 `error:` each** — `X5_REAL_COMPILE fails=0`, `REALCOMPILE_RC=0`
+  (`x5_logs/realcompile_summary.log` + per-TU `x5_logs/gt_x5_realcompile_*.log`;
+  3 node → `obj/src/libnode.green_*.o`, 7 V8 →
+  `obj/deps/v8/src/execution/v8_base_without_compiler.green-*.o` +
+  `heap-ref-table.o`). First-ever real (non-syntax-only) x64 object-code
+  generation of the green cluster; the node.gyp host-detection comment is
+  verified by this run.
+
+**Verification — local arm64 (gated build after `rm -f out/Release/build.ninja &&
+python3 configure.py --ninja`, RC=0):**
+
+- **arm64 line identity:** `v8_base_without_compiler.ninja` is **byte-identical**
+  (0 diff lines) pre/post reconfigure; in `libnode.ninja` the only diffs are (a) the
+  three green build edges + their link-input list ORDER (gyp emits the restructured
+  blocks later in the file — statement content identical) and (b) a python3
+  interpreter path on 4 generated-source edges (homebrew python picked up by the
+  fresh configure run — environment artifact, not X5). Full-statement identity
+  check (`/tmp/gt_x5_v8_identity.py`): 7/7 V8 green build statements IDENTICAL,
+  `V8_GREEN_IDENTITY fails=0`; the 3 node green compile lines byte-identical.
+  `-t commands` spot-check: arm64 green rows still carry the trio
+  (`V8_TARGET_ARCH_ARM64`/`V8_HAVE_TARGET_OS`/`V8_TARGET_OS_MACOS`).
+- **Mac flag-mystery verdict:** `-Werror=unused-result` is ABSENT from the
+  regenerated graph too (0 occurrences in `libnode.ninja` and
+  `v8_base_without_compiler.ninja` before AND after the reconfigure, and 0
+  across ALL `out/Release` ninja files), even though `config.gypi` says
+  `suppress_all_error_on_warn: "false"` and the condition
+  (`node.gyp:1043`, now) exists since 2025-01 (`e6f1ddf33fc`). The absence
+  predates X5 (the pre-X5 snapshots show the same 0), so X5 neither caused nor
+  changed it; root cause of the non-firing condition is NOT diagnosed here (a
+  minimal standalone gyp probe also failed to fire the condition but did not
+  inherit the full configure setup — inconclusive). Consequence: NO forced full
+  libnode rebuild was needed for the flag, and the X4.5 fixes still protect
+  both platforms (the flag fires in the x64 graph, where the 91+4 sites were
+  fixed). Follow-up candidate: diagnose the condition's non-firing under the
+  mac configure (separate campaign; does not gate X5/X6).
+- **Build:** `ninja -C out/Release node -j20` → **`[1204/1204] LINK node, POSTBUILDS`**,
+  0 `error:` (`/tmp/gt_x5_build.log`; fresh `out/Release/node`, 133.9M). Rebuild
+  scope: the fresh configure re-ran 4 generated-source ACTION edges (python3
+  interpreter path changed — homebrew `python@3.15` picked up by this run vs
+  CommandLineTools `python3` in the Dec-4 graph), which regenerated
+  torque/postmortem headers → a 1100-CXX cascade (NOT the full ~3300-edge graph):
+  6/10 green TUs recompiled fresh (node `green_threads_gc`; V8
+  green-thread/-cow/-execution/-scheduler + heap-ref-table), the other 4
+  (`green_threads.o`, `green_conduit_endpoint.o`, `green-thread-asm.o`,
+  `green-processor.o`) were already up to date with command lines proven
+  identical — every green TU therefore has a valid object under the
+  post-X5 graph.
+- **Suite:** `tests/green-threads-conduit/conduit_acceptance.sh` → **ALL_GREEN
+  30/30** (`30` `[ ok ]`, `0` FAIL), rc=0 (`/tmp/gt_x5_acceptance.log`).
+- **Repro:** `/tmp/gt_settimeout_repro.js` **rc=0 in BOTH modes** (default +
+  `GT_SHARED_HEAP=1`; `REPRO_DONE` in both logs — the `T4-queueMicrotask:
+  REJECTED ReferenceError` line is the repro's own expected rejection-path
+  output, not a failure): `/tmp/gt_x5_repro_serial.log`,
+  `/tmp/gt_x5_repro_shared.log`. Zombie-clean before/after every `node` run.
+
 ### X7 — Bridge async stream events into the green body (cross-cutting, arch-independent)
 
 Not an x64-port phase — it completes the green↔main boundary so a body can consume a
@@ -564,7 +678,10 @@ lifecycle + a thin driver. Phased X7.1–X7.4.
 - Docker VM RAM (3.8GB) OOMs V8 codegen TUs on full builds → probe-only.
 - mksnapshot/snapshot generation under emulation is slow but works (x64
   binary via QEMU).
-- x64 macOS TLS mechanism unverified → scope decision needed at X5.
+- x64 macOS TLS mechanism unverified → scope decision needed at X5. **(X5
+  DECISION, shipped: the gate requires `OS=="linux"` for x64 — x64-macOS stays
+  feature-OFF until its TLS mechanism is verified; the CI runner is
+  ubuntu-latest, so CI coverage is unaffected.)**
 
 ## Commit chain
 

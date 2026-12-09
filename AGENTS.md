@@ -170,7 +170,11 @@ The defaults live in `common.gypi` (declared there as `1`, the canonical scope f
 GYP variables) and are mirrored as `': 1` in `tools/v8_gypfiles/features.gypi` so the
 value is resolvable inside that file's own `target_defaults` conditions (common.gypi
 variables are *not* in features.gypi's scope). `features.gypi` emits the `-D` defines
-from its `['v8_enable_green_...==1', { 'defines': [...] }]` conditions.
+from its `['v8_enable_green_...==1', { 'defines': [...] }]` conditions. Since X0 those
+define-emission conditions (and the `v8.gyp` green-source scrape + the `node.gyp` green
+block — all three gates) are arch-conditional: ARM64 everywhere, plus **x64-LINUX since
+X5** (the x64 CI runner is ubuntu; x64-macOS stays OFF — its TLS mechanism is
+unverified). On any other arch/OS combination the flags build cleanly OFF.
 
 **Consequence for every edit and every test — read this before running anything:**
 

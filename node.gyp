@@ -966,13 +966,16 @@
         #     only the former propagates from a per-target condition to the compile
         #     line on this gyp flavor.
         #
-        # X0 arch gate: the green cluster (the three sources below + this whole
-        # define block) is ARM64-only until the x64 port lands (X1/X2; see
-        # plans/green-threads-x64-port-plan.md). On other arches the sources
+        # X0 arch gate, extended by X5: the green cluster (the three sources
+        # below + this whole define block) builds on ARM64 (everywhere) and on
+        # x64-LINUX only -- the x64 CI runner is ubuntu (OS=="linux";
+        # .github/workflows/x64-build-verify.yml), and x64-macOS stays OFF
+        # until its TLS mechanism is verified (plans/green-threads-x64-port-
+        # plan.md, risk register). On other arch/OS combinations the sources
         # are excluded and the defines inert -- a clean feature-OFF build
         # instead of an undefined-symbol link error. The green sources moved
         # here from the unconditional `node_sources` list for the same reason.
-        [ 'target_arch=="arm64" and v8_enable_green_threads == 1', {
+        [ '(target_arch=="arm64" or (target_arch=="x64" and OS=="linux")) and v8_enable_green_threads == 1', {
           'sources': [
             'src/green_threads.cc',
             'src/green_conduit_endpoint.cc',
@@ -1001,12 +1004,28 @@
             'V8_USE_SIPHASH',
             'V8_USE_ZLIB',
             'V8_GYP_BUILD',
-            'V8_TARGET_ARCH_ARM64',
-            'V8_HAVE_TARGET_OS',
-            'V8_TARGET_OS_MACOS',
           ],
           'include_dirs': [
             '<(SHARED_INTERMEDIATE_DIR)/generate-bytecode-output-root',
+          ],
+        }],
+        # X5: the arch/OS defines are arch-conditional. arm64 keeps the
+        # historical explicit trio (its compile lines stay byte-identical to
+        # pre-X5). x64-linux carries NO explicit arch/OS defines: v8config.h
+        # detects the target arch from the compiler's predefined macros when
+        # none is set externally (deps/v8/include/v8config.h:915-945 --
+        # __x86_64__ -> V8_TARGET_ARCH_X64) and, without V8_HAVE_TARGET_OS,
+        # falls back to the detected host OS for V8_TARGET_OS_* (:216-258 --
+        # __linux__ -> V8_OS_LINUX -> V8_TARGET_OS_LINUX). Verified
+        # empirically at X5: the x64 docker compiles of all three green TUs
+        # pass with RC=0 under host detection (the pre-X5 hardcoded
+        # V8_TARGET_ARCH_ARM64/V8_TARGET_OS_MACOS must NOT leak into x64 --
+        # that would compile x64 TUs against ARM64 layout assumptions).
+        [ 'target_arch=="arm64" and v8_enable_green_threads == 1', {
+          'defines': [
+            'V8_TARGET_ARCH_ARM64',
+            'V8_HAVE_TARGET_OS',
+            'V8_TARGET_OS_MACOS',
           ],
         }],
         # V8_WIN64_UNWINDING_INFO is Windows-only. Gated to arm64 with the

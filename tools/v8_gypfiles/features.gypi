@@ -557,15 +557,17 @@
       ['v8_enable_wasm_simd256_revec==1', {
         'defines': ['V8_ENABLE_WASM_SIMD256_REVEC',],
       }],
-      # X0 arch gate: the green-thread port is ARM64-only until the x64
-      # context-switch asm (X1) + execution-state transport (X2) land; on
-      # other arches the feature is built cleanly OFF instead of failing at
-      # link (plans/green-threads-x64-port-plan.md). v8_target_arch is
-      # declared above in this file's variables section.
-      ['v8_enable_green_threads==1 and v8_target_arch=="arm64"', {
+      # X0 arch gate, extended by X5: green threads build on ARM64 (everywhere)
+      # and on x64-LINUX only -- the x64 CI runner is ubuntu (OS=="linux";
+      # .github/workflows/x64-build-verify.yml), and x64-macOS stays OFF until
+      # its TLS mechanism is verified (plans/green-threads-x64-port-plan.md,
+      # risk register). On any other arch/OS combination the feature is built
+      # cleanly OFF instead of failing at link. v8_target_arch is declared
+      # above in this file's variables section.
+      ['v8_enable_green_threads==1 and (v8_target_arch=="arm64" or (v8_target_arch=="x64" and OS=="linux"))', {
         'defines': ['V8_ENABLE_GREEN_THREADS',],
       }],
-      ['v8_enable_green_worker_execution_state==1 and v8_target_arch=="arm64"', {
+      ['v8_enable_green_worker_execution_state==1 and (v8_target_arch=="arm64" or (v8_target_arch=="x64" and OS=="linux"))', {
         'defines': ['V8_ENABLE_GREEN_WORKER_EXECUTION_STATE',],
       }],
     ],  # conditions
