@@ -201,6 +201,15 @@ force-added defines. The remaining path to a native x64 *link* is X1 (x64
 context-switch asm) + X2 (execution-state transport); until those land, x64 is
 "feature off," which is the intended X0 exit state.
 
+### X7 — Bridge async stream events into the green body (cross-cutting, arch-independent)
+
+Not an x64-port phase — it completes the green↔main boundary so a body can consume a
+real `createReadStream` push-based (persistent/conduit topology only). Full design in
+`plans/green-threads-x7-stream-bridge.md`. Key finding: the delivery spine already
+exists (handler registration → emb wrapper → per-owner ordered inbox → fiber wake →
+green invocation); the gap is main-side stream EMISSION + pause/resume credit + terminal
+lifecycle + a thin driver. Phased X7.1–X7.4.
+
 ## Risk register
 
 - Emulation timing distorts race gates → matrix runs on native CI only.
