@@ -160,11 +160,21 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
    delete). Identity: `GreenCallData.gt` == entry owner.gt (per-body unique; erase
    precedes gt retire). Entry erase also fixes registry memory leak + O(n)
    identity-walk growth. One-shot topology out of scope v1.
-4. **Thin JS driver + example rewrite (X7.4).** The example rewrite is the immediate
-   payoff: `examples/gt_conduit_http_file_stream_example.js` body switches from the
-   `readSync`-over-SAB chunk loop to a true async stream read (verified shape: P2
-   above). A `spawnReadable`/`attachStream` driver in `lib/green_threads.js` remains
-   optional polish.
+4. **Thin JS driver + example rewrite (X7.4).** The example rewrite was the immediate
+   payoff and **SHIPPED** (791b061eccf): `examples/gt_conduit_http_file_stream_example.js`
+   body is a true async stream read (createReadStream + 'data'/'end'/'error' +
+   TextDecoder stream mode + per-line `conn.write` parks; ASCII + UTF-8 straddle
+   FILE_STREAM_OK rc=0 byte-exact). The `spawnReadable`/`attachStream` driver in
+   `lib/green_threads.js` is **DEFERRED (decision 2026-12-09)** — both this doc and
+   CEO.md scoped it "optional polish". Rationale: (a) no consumer beyond the example,
+   and the example's teaching value depends on the explicit ~40-line pattern (a driver
+   would hide exactly what it teaches); (b) a driver cannot hide the green-realm rules
+   (spawn-args-only, TextDecoder decode rule, no module scope, no setTimeout) from users
+   writing custom bodies -- it only covers the fixed "relay file lines to res" shape;
+   (c) building a public API without a second consumer is a speculative abstraction.
+   RE-TRIGGERS (build it when any fires): a second consumer of the file-relay shape
+   appears; a user asks for the one-liner; the pattern graduates into lib/ docs as a
+   blessed recipe and the driver becomes its executable form.
 
 ## Race / edge risks (invariants the design must hold)
 
@@ -258,15 +268,23 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   **X7.3 COMPLETE** (concurrent-shape re-run post-X7.3a D'' fix:
   clean both GC modes, destroy-on-settle holds under concurrent
   settles -- gate 29).
-- **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
-  driver (`spawnReadable`/`attachStream`).
+- **X7.4** — example rewrite (true stream read) **SHIPPED** (791b061eccf); optional thin
+  JS driver (`spawnReadable`/`attachStream`) **DEFERRED 2026-12-09** with re-triggers
+  (design item 4) — no consumer beyond the example; the example teaches the explicit
+  pattern; a driver cannot hide the green-realm rules from custom bodies. **X7 CAMPAIGN
+  COMPLETE** (X7.1 disproven->gates, X7.2 contract+T5, X7.3 lifecycle+leak+T3+gate 29,
+  X7.3a deadlock fixed D''+gate 28; X7.5 remains armed/dormant as its own item).
 
 ## Bottom line
 
 The feature the campaign set out to build — streaming events crossing the green↔main
 boundary — **already exists and works**; the original probes were defeated by a
-green-realm decode artifact (`chunk.toString('utf8')` on a `Uint8Array`). What remains
-is hardening: a spelled-out backpressure contract (X7.2), lifecycle/leak proof (X7.3),
-and the example/driver payoff (X7.4). Key files if hardening lands:
-`src/green_threads.cc` (inbound-credit struct beside `GreenInboundWork` `:211`;
-destroy-on-settle at the registry `:952-957`), `lib/green_threads.js` (driver).
+green-realm decode artifact (`chunk.toString('utf8')` on a `Uint8Array`). The
+hardening it needed has now **all landed**: the spelled-out backpressure contract +
+T5 (X7.2), lifecycle/leak proof + destroy-on-settle + T3 + gates 27/29 (X7.3), the
+concurrent-spawn deadlock fix D'' + gate 28 (X7.3a), and the example payoff (X7.4;
+driver deferred with re-triggers). Key files of the landed hardening:
+`src/green_threads.cc` (destroy-on-settle: owner stamp + owner index + destroy queue +
+detached-cb pass; D'' service-while-wait in PersistDrive), `lib/green_threads.js`
+(deferred driver site if a re-trigger fires). The only X7 remainder is X7.5 (its own
+item): armed/dormant, pair VALID, ~6% suite-only rate.
