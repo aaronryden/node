@@ -271,3 +271,38 @@ Decoded readings:
 
 Rate note: instrumented build ~6% (1/16) vs historical ~50% base — the registry/canary build
 may have shifted timing (or the race is genuinely rarer); NOT claiming fixed, instrumentation ARMED.
+
+## Addendum 2 — dump-compare DECISIVE: completion pair was VALID (2026-12-09)
+
+Experiment (/tmp/gt_mutex_dump.cpp, clang++ -std=c++17 on this machine): constructed
+std::mutex (sizeof=64) + std::condition_variable (sizeof=48) — offsetof(mtx)=136,
+offsetof(cv)=200 EXACTLY matching the req layout — and hexdumped fresh / locked /
+waiter / settled states.
+
+RESULT: every "foreign" pattern in the abort dump is LEGITIMATE libc++/pthread
+internals on this macOS:
+- locked mutex: "ZTUM"(5a 54 55 4d) lockword at +0, a0 20 00 00 at +12 (SAME value
+  as the abort dump's +148), ZTUM at +20, ff*8 at +40, owner-ish pointer at +48
+  (program: 77 ff 93 fd fe ff ff ff; abort: 77 38 b7 6d 86 ff ff ff — same field,
+  different runtime value), "ZTUMZTUM" at +56.
+- cond WITH WAITER: "ENOC"(45 4e 4f 43) at +0, ...80 at +15, wait-entry pointer at
+  +16, count fields at +24.. — all match the abort dump's +200..+247.
+- fresh (unlocked) mutex/cond are near-zero — the abort dump's mutex was in the
+  LOCKED state => the servicer was mid-completion critical section at the abort
+  instant (consistent with the ok=1/done=0 torn read).
+
+VERDICT: the (mtx, cv) pair was NOT corrupted and NOT freed. pthread_cond_timedwait
+returning EINVAL on a valid cond+mutex points at the CALL's inputs/kernel path —
+leading suspect: the stack-resident abstime timespec (libc++ wait_for frame; a
+green-fiber stack-frame overlap would corrupt it invisibly to heap canaries and
+survive MallocScribble), or a kernel-level cond state not visible in the struct.
+
+Remaining levers (cost-ordered):
+1. RAW-PTHREAD WAIT INSTRUMENTATION: replace the completion pair with
+   pthread_mutex_t/pthread_cond_t + a direct pthread_cond_timedwait call in the
+   wait loop; on rc not in {0, ETIMEDOUT} dump rc + the abstime bytes + addresses
+   + registry state, then abort. NAMES the failing input on the next abort.
+2. FIX C SUBSUMPTION: fiber-park on RPCs removes the blocking cv wait entirely —
+   the whole abort class dies with it (architectural; pairs with X7.3a).
+3. ASAN build (decisive for stack/heap OOB; expensive full rebuild).
+Rate: ~6% under instrumentation (1/16); instrumentation ARMED; NOT fixed.
