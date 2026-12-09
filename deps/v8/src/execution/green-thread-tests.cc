@@ -975,6 +975,73 @@ TEST(ARM64Test, NeonSaveFillsBuffer) {
 #endif
 }
 
+// Regression test (X1): the x64 SysV spill fills the GPR area, writes the
+// MXCSR slot, and zero-fills the unsaved tail + reserved pad, so the
+// mask==0 whole-buffer scan in RedirectWordsLocked never reads uninitialized
+// bytes. Mirrors the ARM64 NeonSaveFillsBuffer contract.
+#if V8_TARGET_ARCH_X64
+extern "C" void green_thread_save_registers_x64(uint8_t* dst);
+#endif
+TEST(X64Test, SaveFillsBufferAndZeroesTail) {
+#if V8_TARGET_ARCH_X64
+  uint8_t buf[kGreenRegsSize];
+  memset(buf, 0xA5, sizeof(buf));  // Poison the whole buffer first.
+  green_thread_save_registers_x64(buf);
+
+  // Tail [392..695] must be zero-filled (rep stosq over 38 quadwords).
+  for (int i = 392; i < kGreenRegsSize; i++) {
+    EXPECT_EQ(int(buf[i]), 0) << "tail byte " << i << " not zero-filled";
+  }
+  // Reserved pad [388..391] must be zero (movl $0 in the save block).
+  for (int i = 388; i < 392; i++) {
+    EXPECT_EQ(int(buf[i]), 0) << "pad byte " << i << " not zero";
+  }
+
+  // rsp slot (offset 120) must point into the current stack region.
+  int stack_probe = 0;
+  uintptr_t local = reinterpret_cast<uintptr_t>(&stack_probe);
+  uintptr_t rsp_saved;
+  memcpy(&rsp_saved, buf + 120, sizeof(rsp_saved));
+  EXPECT_GE(rsp_saved, local - 64 * KB);
+  EXPECT_LE(rsp_saved, local + 64 * KB);
+
+  // GPR area [0..127]: at least one slot must differ from the poison
+  // (live register state is essentially never 0xA5A5... everywhere).
+  bool gpr_written = false;
+  for (int off = 0; off < 128; off += 8) {
+    uintptr_t v;
+    memcpy(&v, buf + off, sizeof(v));
+    if (v != static_cast<uintptr_t>(0xA5A5A5A5A5A5A5A5ULL)) {
+      gpr_written = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(gpr_written) << "GPR area still poisoned -- save did not run?";
+
+  // MXCSR slot (384..387): the x86 default MXCSR (0x1F80) writes a low byte
+  // of 0x80, which cannot equal the 0xA5 poison.
+  EXPECT_NE(int(buf[384]), 0xA5) << "MXCSR slot not written";
+
+  // xmm area [128..383]: the save uses movups stores of the live vector
+  // state; at least one 16-byte row must differ from the poison.
+  bool xmm_written = false;
+  for (int off = 128; off < 384; off += 16) {
+    bool row_poisoned = true;
+    for (int b = 0; b < 16; b++) {
+      if (buf[off + b] != 0xA5) {
+        row_poisoned = false;
+        break;
+      }
+    }
+    if (!row_poisoned) {
+      xmm_written = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(xmm_written) << "xmm area still poisoned -- save did not run?";
+#endif
+}
+
 // ================================================================
 // COW write barrier integration tests
 // ================================================================

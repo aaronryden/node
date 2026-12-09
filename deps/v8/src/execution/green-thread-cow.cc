@@ -75,12 +75,14 @@ bool GreenThreadCow::ParallelBodyDispatchActive() {
   return g_parallel_body_dispatch_.load(std::memory_order_relaxed);
 }
 
-// ARM64 register save/restore from green-thread-asm.cc (declared extern "C" in
+// ARM64/x64 register save from green-thread-asm.cc (declared extern "C" in
 // green-thread-scheduler.cc). The handshake re-arms this from PollForGCRequest
 // so any heap-object pointer the parked worker still holds lands in its spill
 // buffer, where RedirectWordsLocked can see and rewrite it during GC.
 #if V8_TARGET_ARCH_ARM64
 extern "C" void green_thread_save_registers_arm64(uint8_t* dst);
+#elif V8_TARGET_ARCH_X64
+extern "C" void green_thread_save_registers_x64(uint8_t* dst);
 #endif
 
 // All-mutator stop-the-world GC handshake (invariant I3) request flags.
@@ -500,9 +502,17 @@ static void PublishGCRootsForCollector(GreenThread* gt) {
   green_thread_save_registers_arm64(gt->regs());
   gt->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
                         kGreenRegMaskBytecode | kGreenRegMaskDispatch);
+#elif V8_TARGET_ARCH_X64
+  // X1: identical publish-for-scan contract via the x64 SysV spill layout
+  // (green-thread-asm.cc): the worker's live GPRs/xmm/MXCSR land in the
+  // shared 696-byte buffer, the unsaved tail is zero-filled, and the widened
+  // mask makes RedirectWordsLocked scan the argument-register slots.
+  green_thread_save_registers_x64(gt->regs());
+  gt->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
+                        kGreenRegMaskBytecode | kGreenRegMaskDispatch);
 #else
-  // X1 seam: no x64 register save exists yet (see green-thread-scheduler.cc).
-  // Unreachable on non-ARM64 until X1/X5 land (the feature is built OFF there).
+  // No register-save asm for this arch yet (X1 landed ARM64 + x64; the
+  // feature stays built OFF elsewhere until X5 -- see green-thread-scheduler.cc).
 #endif
 }
 

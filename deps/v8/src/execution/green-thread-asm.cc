@@ -149,7 +149,97 @@ extern "C" void green_thread_restore_registers_arm64(const uint8_t* src) {
       "x16", "x17", "x30", "memory");
 }
 
-#endif  // V8_TARGET_ARCH_ARM64
+#elif V8_TARGET_ARCH_X64
+
+// x64 (SysV ABI) register spill layout, inside the shared kGreenRegsSize =
+// 696-byte buffer:
+//   [0..127]    16 GPR slots, argument registers FIRST: rdi, rsi, rdx, rcx,
+//               r8, r9, then rax, rbx, rbp, r12, r13 (kRootRegister),
+//               r14 (kPtrComprCageBaseRegister under pointer compression),
+//               r15, r10, r11, rsp. The first four slots hold the SysV
+//               argument registers, mirroring the ARM64 x0-x3 layout so a
+//               register_mask=0b1111 stamp scans argument-register slots
+//               identically on both arches -- RedirectWordsLocked treats the
+//               mask bits as SLOT selectors (slot i is scanned when bit i is
+//               set; mask==0 scans every slot).
+//   [128..383]  xmm0-xmm15 (256 bytes, movups) -- the baseline x64 vector
+//               set; the upper ymm/zmm state cannot hold tagged heap
+//               pointers (V8 x64 keeps them in GPRs), so the low 128 bits
+//               are the full root-visibility surface.
+//   [384..391]  mxcsr (4 bytes) + 4 reserved bytes -- the FP control/status
+//               analogue of ARM64 FPSR/FPCR.
+//   [392..695]  zero-filled (38 quadwords) -- the mask==0 whole-buffer scan
+//               must never read uninitialized bytes.
+//
+// SAVE ONLY, mirroring the ARM64 production path: green scheduling switches
+// via recursive entry calls (GreenScheduler::Yield), so the spill buffer
+// exists purely to expose the worker's registers/stack to GC root visiting
+// and CoW redirection (HeapRefTable::RedirectWordsLocked, GreenThreadCow::
+// PublishGCRootsForCollector). The ARM64 restore function is never called in
+// production; the dead path is not ported -- a true switch seam is X2/X3
+// design work, not a port target.
+
+extern "C" void green_thread_save_registers_x64(uint8_t* dst) {
+  asm volatile(
+      // --- GPRs (argument registers in slots 0-5, rsp last in slot 15) ---
+      "movq %%rdi,   0(%0)\n"
+      "movq %%rsi,   8(%0)\n"
+      "movq %%rdx,  16(%0)\n"
+      "movq %%rcx,  24(%0)\n"
+      "movq %%r8,   32(%0)\n"
+      "movq %%r9,   40(%0)\n"
+      "movq %%rax,  48(%0)\n"
+      "movq %%rbx,  56(%0)\n"
+      "movq %%rbp,  64(%0)\n"
+      "movq %%r12,  72(%0)\n"
+      "movq %%r13,  80(%0)\n"
+      "movq %%r14,  88(%0)\n"
+      "movq %%r15,  96(%0)\n"
+      "movq %%r10, 104(%0)\n"
+      "movq %%r11, 112(%0)\n"
+      "movq %%rsp, 120(%0)\n"
+      // --- xmm0-xmm15 at offset 128 ---
+      "movups %%xmm0,  128(%0)\n"
+      "movups %%xmm1,  144(%0)\n"
+      "movups %%xmm2,  160(%0)\n"
+      "movups %%xmm3,  176(%0)\n"
+      "movups %%xmm4,  192(%0)\n"
+      "movups %%xmm5,  208(%0)\n"
+      "movups %%xmm6,  224(%0)\n"
+      "movups %%xmm7,  240(%0)\n"
+      "movups %%xmm8,  256(%0)\n"
+      "movups %%xmm9,  272(%0)\n"
+      "movups %%xmm10, 288(%0)\n"
+      "movups %%xmm11, 304(%0)\n"
+      "movups %%xmm12, 320(%0)\n"
+      "movups %%xmm13, 336(%0)\n"
+      "movups %%xmm14, 352(%0)\n"
+      "movups %%xmm15, 368(%0)\n"
+      // --- MXCSR + reserved pad ---
+      "stmxcsr 384(%0)\n"
+      "movl $0, 388(%0)\n"
+      :
+      : "r"(dst)
+      : "memory");
+
+  // Zero-fill the unsaved tail [392..695] = 38 quadwords. rep stosq runs
+  // AFTER every register is safely in the buffer; it clobbers rdi/rcx (both
+  // caller-saved and already saved above) and never touches rax's input.
+  // rcx/rdi are read-write outputs because rep stosq decrements/increments
+  // them -- they need mutable lvalues, not the constexpr bound directly.
+  uintptr_t tail = reinterpret_cast<uintptr_t>(dst + 392);
+  constexpr uintptr_t kTailQuadwords = (kGreenRegsSize - 392) / kSystemPointerSize;
+  static_assert(kGreenRegsSize == 392 + kTailQuadwords * kSystemPointerSize,
+                "x64 spill tail must be a whole number of quadwords");
+  uintptr_t count = kTailQuadwords;
+  asm volatile(
+      "rep stosq\n"
+      : "+D"(tail), "+c"(count)
+      : "a"(0)
+      : "memory");
+}
+
+#endif  // V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64
 
 }  // namespace internal
 }  // namespace v8

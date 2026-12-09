@@ -5,11 +5,11 @@
 # x64 toolchain image if needed, then inside an --platform linux/amd64
 # container: configures with configure.py --ninja (x64 host detection),
 # compiles the green-thread translation units that exist on x64 today,
-# and runs nm symbol checks establishing the x64 baseline:
-#   - green-thread-asm.o must define NO green_thread_* symbols (the whole
-#     file is inside #if V8_TARGET_ARCH_ARM64),
-#   - green-thread-scheduler.o / green-thread-cow.o must reference them as
-#     UNDEFINED (unguarded callers) -> x64 link failure is certain.
+# and runs nm symbol checks tracking the x64 symbol baseline:
+#   - X0 baseline: green-thread-asm.o defined NO green_thread_* symbols and
+#     scheduler/cow referenced them UNDEFINED (link failure certain).
+#   - X1 update: green-thread-asm.o now defines green_thread_save_registers_x64
+#     and the scheduler/cow x64 seams resolve against it.
 # See plans/green-threads-x64-port-plan.md for the port plan this feeds.
 #
 # Emulation note: on Apple Silicon the container runs under QEMU (~7x

@@ -27,13 +27,15 @@
 #include "src/execution/isolate.h"
 #include "src/execution/green-thread-cow.h"
 
-// Declare ARM64 register save/restore functions from green-thread-asm.cc.
-// The asm file is entirely inside #if V8_TARGET_ARCH_ARM64, so these
-// declarations exist only where the definitions do (X0 arch gate; on other
-// arches the green feature is built OFF until the x64 port lands).
+// Declare ARM64/x64 register save functions from green-thread-asm.cc.
+// The asm bodies live inside their arch guards, so these declarations exist
+// only where the definitions do (X0 arch gate; X1 added the x64 save -- on
+// other arches the green feature is still built OFF until X5).
 #if V8_TARGET_ARCH_ARM64
 extern "C" void green_thread_save_registers_arm64(uint8_t* dst);
 extern "C" void green_thread_restore_registers_arm64(const uint8_t* src);
+#elif V8_TARGET_ARCH_X64
+extern "C" void green_thread_save_registers_x64(uint8_t* dst);
 #endif
 
 namespace v8 {
@@ -243,11 +245,22 @@ void GreenScheduler::Yield() {
   }
   current->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
                              kGreenRegMaskBytecode | kGreenRegMaskDispatch);
+#elif V8_TARGET_ARCH_X64
+  // X1: same publish-for-scan contract as ARM64 -- the x64 SysV spill
+  // layout (green-thread-asm.cc) writes the worker's GPRs/xmm/MXCSR into
+  // the shared 696-byte buffer and zero-fills the unsaved tail, so the
+  // masked scan in RedirectWordsLocked sees the live register state.
+  GreenProcessor* p = current->processor();
+  if (p != nullptr) {
+    green_thread_save_registers_x64(current->regs());
+  }
+  current->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
+                             kGreenRegMaskBytecode | kGreenRegMaskDispatch);
 #else
-  // X1 seam: no x64 context-switch asm exists yet, so there is no register
-  // save to stamp; skipping the mask too keeps the GC from scanning a stale
-  // spill buffer. Unreachable on non-ARM64 until X1/X5 land (the feature is
-  // built OFF there -- see the arch gates in features.gypi / v8.gyp / node.gyp).
+  // No register-save asm for this arch yet (X1 landed ARM64 + x64; the
+  // feature stays built OFF elsewhere until X5). Skipping the mask too keeps
+  // the GC from scanning a stale spill buffer. See the arch gates in
+  // features.gypi / v8.gyp / node.gyp.
 #endif
 
   // Re-enqueue the yielding thread into the global queue.
@@ -425,9 +438,17 @@ void GreenScheduler::BlockGreenThread(GreenThread* gt) {
   }
   gt->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
                         kGreenRegMaskBytecode | kGreenRegMaskDispatch);
+#elif V8_TARGET_ARCH_X64
+  // X1: same publish-for-scan stamp as ARM64 (see the Yield seam).
+  GreenProcessor* p = gt->processor();
+  if (p != nullptr) {
+    green_thread_save_registers_x64(gt->regs());
+  }
+  gt->set_register_mask(kGreenRegMaskRoot | kGreenRegMaskCage |
+                        kGreenRegMaskBytecode | kGreenRegMaskDispatch);
 #else
-  // X1 seam: no x64 register save exists yet (see Yield). Unreachable on
-  // non-ARM64 until X1/X5 land (the feature is built OFF there).
+  // No register-save asm for this arch yet (X1 landed ARM64 + x64; the
+  // feature stays built OFF elsewhere until X5 -- see Yield).
 #endif
   // Reset the reactivation gate so the next I/O completion can wake this body
   // again. Guarded here too (not just by the owning worker) because a single

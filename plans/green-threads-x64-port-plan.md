@@ -201,6 +201,107 @@ force-added defines. The remaining path to a native x64 *link* is X1 (x64
 context-switch asm) + X2 (execution-state transport); until those land, x64 is
 "feature off," which is the intended X0 exit state.
 
+### X1 — x64 context-switch asm (`green-thread-asm-x64`) — SHIPPED (compile-verified)
+
+X1 ports the register-spill machinery to x64. Key architectural finding that
+shaped the port: green scheduling does **not** switch stacks via a saved-context
+trampoline — `GreenScheduler::Yield` re-enters the next thread's entry function
+by direct recursive C call (green-thread-scheduler.cc:271-276), and the green
+body runs on the worker's own stack. The ARM64 `green_thread_save_registers_arm64`
+is therefore a **publish-for-scan** spill, not a context switch: it writes the
+worker's live registers into the GT's 696-byte `regs_` buffer so the GC root
+visitor and CoW redirect pass (`HeapRefTable::RedirectWordsLocked`,
+`GreenThreadCow::PublishGCRootsForCollector`) can see and rewrite heap pointers
+the parked worker still holds. The ARM64 `restore` function is never called in
+production (the dead path is not ported — a true switch seam is X2/X3 design
+work). X1 mirrors exactly this contract for x64.
+
+**What landed (this commit):**
+
+- `green-thread-asm.cc`: new `#elif V8_TARGET_ARCH_X64` branch defining
+  `green_thread_save_registers_x64(uint8_t* dst)` — a SAVE-only SysV spill inside
+  the shared `kGreenRegsSize = 696` buffer:
+  - `[0..127]` 16 GPR slots, **argument registers first** (rdi, rsi, rdx, rcx,
+    r8, r9), then rax, rbx, rbp, r12, r13 (`kRootRegister`), r14
+    (`kPtrComprCageBaseRegister` under pointer compression), r15, r10, r11, rsp.
+    The first four slots hold the SysV argument registers, mirroring the ARM64
+    x0-x3 layout so a `register_mask = 0b1111` stamp scans argument-register
+    slots identically on both arches — `RedirectWordsLocked` treats the mask
+    bits as SLOT selectors (slot i scanned when bit i set; mask==0 scans all).
+  - `[128..383]` xmm0-xmm15 (`movups`) — the baseline x64 vector set; upper
+    ymm/zmm state cannot hold tagged heap pointers (V8 x64 keeps them in GPRs),
+    so the low 128 bits are the full root-visibility surface.
+  - `[384..391]` mxcsr (4B) + 4B reserved zero — the FP control/status analogue
+    of ARM64 FPSR/FPCR.
+  - `[392..695]` zero-filled (38 quadwords via `rep stosq`) — the mask==0
+    whole-buffer scan must never read uninitialized bytes.
+- Five seams wired with `#elif V8_TARGET_ARCH_X64` (ARM64 path untouched):
+  scheduler decl guard (:34), `Yield` save+mask stamp (:236), `Block` save+mask
+  stamp (:417); cow decl guard (:82), `PublishGCRootsForCollector` save+mask
+  stamp (:496). The three `#else` (non-ARM64/x64) comments updated to note X1
+  landed ARM64+x64 and the feature stays OFF elsewhere until X5.
+- `green-thread-tests.cc`: `TEST(X64Test, SaveFillsBufferAndZeroesTail)` mirrors
+  the ARM64 `NeonSaveFillsBuffer` contract (poison buffer → save → assert tail
+  zero-filled, pad zero, rsp in stack range, GPR/xmm/MXCSR areas written).
+  Compiles to an empty (trivially-passing) test on arm64 via the `#if X64` guard.
+- `tools/green-threads-x64/docker-probe.sh`: header comment updated from the X0
+  "no green_thread_* symbols on x64" baseline to the X1 state (asm object now
+  DEFINES `green_thread_save_registers_x64`; scheduler/cow x64 seams resolve
+  against it).
+
+**Verification (local, compile-level):**
+
+- **Cross-compile + disassembly** (`clang++ -std=c++20 -ffreestanding
+  -target x86_64-linux-gnu`): the extracted save function compiles clean for
+  x86_64 and `objdump -d` confirms the exact layout above (rdi@0 ... rsp@0x78=120,
+  xmm0@0x80=128 ... xmm15@0x170=368, stmxcsr@0x180=384, pad@0x184, `rep stosq`
+  tail from 0x188=392 with rcx=0x26=38). This caught and fixed a real bug: the
+  `rep stosq` `+c` output operand was initially bound to a `constexpr` count
+  ("invalid lvalue in asm output") — fixed to a mutable `uintptr_t count`
+  lvalue so the compiler can write back the decremented rcx.
+- **arm64 regression build**: incremental `ninja -C out/Release node -j20`
+  recompiles the three edited green TUs through the (unchanged) ARM64 preprocessor
+  path and relinks — confirms no arm64 breakage from the `#elif` additions.
+- **docker x64 probe**: compiles the green TUs under real linux/amd64 with the
+  x64 preprocessor path active and nm-verifies `green_thread_save_registers_x64`
+  is now DEFINED (the X0 baseline's "no x64 green symbols" is superseded).
+
+**Known limitation (shared with ARM64, harmless):** the save fn's `dst` operand
+is compiler-allocated (`"r"(dst)`), so it can land in one of the saved GPRs;
+that one slot then captures `dst` instead of the live register value. This is
+inert to correctness: `dst` points at the GT's inline `regs_` array (a C++
+object field), never a V8 heap object, so `RedirectWordsLocked`'s exact-match
+redirect can never fire on it; and at the C++ Yield/PublishGCRoots boundary the
+live register holds the caller's frame state, not a V8 root the scanner needs
+(the primary root mechanism is the green-stack scan over `stack_limit()/
+stack_top()`). The ARM64 save has the identical property. Not "fixed" — deviating
+would create an arm64/x64 asymmetry for zero GC-correctness gain.
+
+**What X1 does NOT cover (deferred, by design):**
+
+- **Entry trampoline / x25 analogue**: the plan's X1 bullet "replace arm x25
+  from x6 with the x64 equivalent" is gated on the **X2 execution-state
+  transport decision** (dedicated register vs TLS slot vs isolate-root offset).
+  Without that choice there is no register/mechanism to arm, so the trampoline
+  lands with X2, not X1. The ARM64 x25 arm lives in builtins-arm64.cc:689-707
+  (JS entry) and the codegen hooks in macro-assembler-arm64-inl.h:44-56; the x64
+  equivalents (register-x64.h, macro-assembler-x64, code-generator-x64,
+  builtins-x64) are X2 scope.
+- **Runtime x64 verification**: the asm cannot execute on this arm64 host; real
+  x64 runtime behavior needs native CI (`.github/workflows/x64-build-verify.yml`,
+  requires a push) or the Dell x64 box. The docker probe is compile+symbol only
+  (QEMU runtime is ~7x slow and probe-scoped).
+- **X3 scheduler/CoW arch parity** (page/stack constants at
+  green-thread-scheduler.cc:29, the `GreenThreadAsm` abstraction seam) and
+  **X5 build-system gating** (flip the ARM64-only feature gate ON for x64) remain
+  separate phases. Until X5, x64 stays "feature off" — the X1 asm is present and
+  compiles but is not linked into a shipping x64 node yet.
+
+**X1 status: SHIPPED at the compile/symbol level.** The x64 register-spill asm
+exists, compiles for x86_64 with the exact designed layout, and the seams are
+wired; native x64 runtime verification is deferred to CI/X5/X6 per the plan's
+phasing.
+
 ### X7 — Bridge async stream events into the green body (cross-cutting, arch-independent)
 
 Not an x64-port phase — it completes the green↔main boundary so a body can consume a
