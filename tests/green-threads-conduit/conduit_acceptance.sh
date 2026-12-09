@@ -215,6 +215,16 @@ run_one "p2:late-consume"        "$SUITE_DIR/gt_late_consume.js"        "GT_LATE
 # + per-line `await conn.write` parks). Suite grows to 26 harnesses.
 run_one "stream-events:in-body-push-streams" "$SUITE_DIR/gt_inbody_stream_events.js" "GT_INBODY_STREAM_EVENTS_OK"
 
+# X7.3 regression gate: terminal lifecycle -- destroy-on-settle. A persistent
+# body that abandons a stream mid-read (pause + settle) must NOT leak its fd:
+# the settle-capture sweep moves the body's owned registry entries to the
+# destroy queue and the detached-cb destroy pass releases them on the emb/
+# main thread (destroy() closes the fd). T1 pause-abandon (pre-fix: K fds
+# open), T2 eof control (autoClose + idempotent destroy). Both modes run in
+# one process; sequential spawn shape (deadlock-safe per X7.3a). Suite grows
+# to 27 harnesses.
+run_one "lifecycle:destroy-on-settle" "$SUITE_DIR/gt_inbody_stream_lifecycle.js" "GT_INBODY_STREAM_LIFECYCLE_OK"
+
 echo
 echo "--- per-harness results ---"
 printf '%s\n' "${REPORT[@]}"

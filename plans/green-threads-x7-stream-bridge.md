@@ -171,13 +171,17 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   (GT_SHARED_HEAP=1 + default); wired into `conduit_acceptance.sh`.
 - **X7.2:** persistent-topology backpressure test (pause/resume honored between chunks;
   queue-growth bound).
-- **X7.3 leak test (DONE, 2026-12-09 — LEAK CONFIRMED):** `/tmp/gt_x73_leak_probe.js`
-  v3 (sequential spawn shape, self-contained bodies): MODE=pause → `INPUT-fds-open=8`
-  (K=8; one leaked fd per abandoned paused stream, +1/iteration monotonic); MODE=eof →
-  `INPUT-fds-open=0` (CONTROL_CLEAN; autoClose). Metric rule: count INPUT-file fds via
-  `lsof` — raw `/dev/fd` readdir delta is noisy on macOS (eof showed +20 raw with zero
-  stream fds). Gate 27 (`gt_inbody_stream_lifecycle.js`) codifies: pause delta < K
-  after destroy-on-settle; eof control clean; both GC modes.
+- **X7.3 leak test (DONE, 2026-12-09 — LEAK CONFIRMED, then FIXED + GATED):**
+  `/tmp/gt_x73_leak_probe.js` v3 (sequential spawn shape, self-contained bodies):
+  MODE=pause → `INPUT-fds-open=8` (K=8; one leaked fd per abandoned paused stream,
+  +1/iteration monotonic); MODE=eof → `INPUT-fds-open=0` (CONTROL_CLEAN; autoClose).
+  Metric rule: count INPUT-file fds via `lsof` — raw `/dev/fd` readdir delta is noisy
+  on macOS (eof showed +20 raw with zero stream fds). **Destroy-on-settle SHIPPED
+  (2026-12-09):** post-fix pause → `INPUT-fds-open=0`, per-iteration fd counts flat
+  (delta=0) → NO_LEAK. **Gate 27 LANDED:** `tests/green-threads-conduit/
+  gt_inbody_stream_lifecycle.js` (token `GT_INBODY_STREAM_LIFECYCLE_OK`; T1
+  pause-abandon fds==0, T2 eof control idempotent destroy; both modes in one
+  process; green in both GC modes; wired into `conduit_acceptance.sh` → 27).
 - **Multibyte / UTF-8 straddle:** chunks splitting a multibyte char (TextDecoder
   stream mode; the file-stream example's UTF-8 test covers it end-to-end).
 - **Example payoff:** `examples/gt_conduit_http_file_stream_example.js` body on a true
@@ -191,8 +195,10 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
   push-unbounded-but-ordered + cooperative-await contract; bounded inbound-credit model
   after.
 - **X7.3** — terminal lifecycle: ~~leak test first~~ **DONE: LEAK CONFIRMED** (pause
-  8/8 fds leaked, eof control clean — Verification section); now: destroy-on-settle +
-  EOF sentinel + inert-after-close proxy.
+  8/8 fds leaked, eof control clean — Verification section); ~~destroy-on-settle~~
+  **SHIPPED** (owner stamp + O(k) owner index + settle-drop destroy queue +
+  detached-cb destroy pass; gate 27 green both GC modes). Remaining: EOF sentinel +
+  inert-after-close proxy polish.
 - **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
   driver (`spawnReadable`/`attachStream`).
 

@@ -1467,6 +1467,11 @@ struct GreenEmbRpcObject {
   // this instance replays it to cb as a kHandler (empty argv). Cleared on
   // first replay.
   bool has_pending_end = false;
+  // X7.3: the owning body's RPC affinity, stamped at registration from
+  // opts.affinity. PERSIST registrations are indexed by owner.gt in
+  // g_emb_rpc_owner_index so the settle-capture sweep finds this body's
+  // live objects in O(k) (destroy-on-settle). Null ctx outside any body.
+  GreenEmbRpcBodyCtx owner;
 };
 
 static std::mutex g_emb_rpc_object_mtx;
@@ -1476,6 +1481,27 @@ EmbRpcObjectRegistry() {
   static auto* reg =
       new std::unordered_map<uint64_t, std::unique_ptr<GreenEmbRpcObject>>();
   return *reg;
+}
+
+// X7.3 destroy-on-settle: owner index + destroy queue. The settle-capture
+// drop (persistent pass, worker thread) MOVES the unique_ptr of every
+// registry entry owned by a settled body out of the registry into the
+// destroy queue -- pointer moves only, never a V8 call, never a touch of
+// the entry's Global. The emb/main thread (GreenEmbRpcDetachedCb ->
+// EmbRpcDestroyPass) then releases them: destroy() the stream (closes the
+// fd -- the leak the X7.3 probe proved), reset the Global, delete the
+// entry. One index key per owning green-thread descriptor -> the sweep is
+// O(k) per body, not an O(n) registry walk; erasing settled entries also
+// stops the forever-growing identity walk.
+// Lock order: g_emb_rpc_object_mtx guards the index AND the queue (one
+// leaf lock; never held across a V8 call or a uv_async_send).
+static std::unordered_map<void*, std::vector<uint64_t>> g_emb_rpc_owner_index;
+static std::atomic<size_t> g_emb_rpc_destroy_len{0};
+
+static std::vector<std::unique_ptr<GreenEmbRpcObject>>& EmbRpcDestroyQueue() {
+  // LEAKED-POINTER idiom (same as EmbRpcObjectRegistry): process lifetime.
+  static auto* q = new std::vector<std::unique_ptr<GreenEmbRpcObject>>();
+  return *q;
 }
 
 // Registration cap for the captured method surface (function-valued keys;
@@ -2248,9 +2274,19 @@ static uint64_t EmbRpcRegisterObject(
         entry->ctor.assign(*u, static_cast<size_t>(u.length()));
     }
     EmbRpcCaptureMethodSurface(emb, ctx, obj, &entry->names);
+    // X7.3: stamp the owning body's affinity on the entry (destroy-on-settle
+    // ownership). The entry keeps its FIRST owner: a later identity hit (the
+    // same emb object registered by another context) never splits ownership.
+    entry->owner = opts.affinity;
     *names_out = entry->names;
     ctor_s = entry->ctor;
     reg.emplace(id, std::move(entry));
+    // Index PERSIST registrations by owner gt -- the persistent settle-capture
+    // sweep finds this body's live objects in O(k). One-shot registrations are
+    // NOT indexed (out of scope v1: their settle drop has no cross-thread
+    // destroy hand-off yet; the entries keep the process-lifetime status quo).
+    if (opts.affinity.is_persist && opts.affinity.gt != nullptr)
+      g_emb_rpc_owner_index[opts.affinity.gt].push_back(id);
   }
   *registered_new_out = true;
   *ctor_out = ctor_s;
@@ -3347,6 +3383,55 @@ static void EmbRpcInvokeTickCallbackSafely(v8::Isolate* emb,
   }
 }
 
+// X7.3 destroy-on-settle (persistent topology): release the emb objects a
+// SETTLED body registered -- streams and their fds. Runs ONLY on the
+// emb/main thread (the detached-cb service context): the settle drop moved
+// the entry pointers here pointer-only; this is the only place the Globals
+// are touched. For each entry: call destroy() when present (fs.ReadStream.
+// destroy() closes the fd -> the proven leak class is gone; idempotent on
+// an already-closed stream, so the EOF happy path lands here as a no-op),
+// then reset the Global and delete the entry. A throwing destroy() is
+// fire-and-forget (the body is settled and its handlers are already dead;
+// the scoped TryCatch keeps the exception out of the service cb and the
+// remaining entries still release).
+static void EmbRpcDestroyPass(Isolate* emb) {
+  std::vector<std::unique_ptr<GreenEmbRpcObject>> local;
+  {
+    std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+    if (g_emb_rpc_destroy_len.load(std::memory_order_acquire) == 0) return;
+    local.swap(EmbRpcDestroyQueue());
+  }
+  if (local.empty()) return; // len stale-high; nothing queued to release
+  const size_t n = local.size();
+  v8::HandleScope hs(emb);
+  if (!g_green_emb_ctx_p.IsEmpty()) {
+    v8::Local<v8::Context> ctx =
+        v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
+    v8::Context::Scope cs(ctx);
+    v8::Local<v8::String> key =
+        v8::String::NewFromUtf8Literal(emb, "destroy");
+    for (auto& entry : local) {
+      v8::Local<v8::Object> obj =
+          v8::Local<v8::Object>::New(emb, entry->obj);
+      v8::Local<v8::Value> dv;
+      {
+        v8::TryCatch tc(emb);
+        if (obj->Get(ctx, key).ToLocal(&dv) && dv->IsFunction()) {
+          dv.As<v8::Function>()->Call(ctx, obj, 0, nullptr);
+        }
+        // tc: fire-and-forget -- a throwing destroy() skips this entry's
+        // Call, but the Global still releases below (the entry is dying
+        // regardless).
+      }
+      entry->obj.Reset();
+    }
+  }
+  // No emb context (degraded): release the Globals without the destroy()
+  // Call -- JS cannot run; the fds close when the objects are collected.
+  local.clear(); // deletes the entries (Globals already reset)
+  g_emb_rpc_destroy_len.fetch_sub(n, std::memory_order_release);
+}
+
 // Detached-mode RPC service callback (Batch 3): fires on the Node loop's
 // thread (uv_default_loop) when a persistent-drive-worker body blocks on an
 // RPC while persistent sets are live and no one-shot pump exists. Main
@@ -3358,12 +3443,23 @@ static void EmbRpcInvokeTickCallbackSafely(v8::Isolate* emb,
 // no-op), and the cb can also fire on the PUMP thread while a one-shot drive
 // coexists with live sets -- there the pump's own scope already covers it.
 static void GreenEmbRpcDetachedCb(uv_async_t* handle) {
-  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) return;
-  if (g_emb_rpc_queue_len.load(std::memory_order_acquire) == 0) return;
   Isolate* emb = static_cast<Isolate*>(handle->data);
   if (emb == nullptr) return;
+  // X7.3: the destroy queue is an INDEPENDENT wake source -- a settle can
+  // deactivate the RPC service while destroys are still pending, and the
+  // service_active gate must not strand them (the fd leak would persist).
+  const bool has_rpc =
+      g_emb_rpc_service_active.load(std::memory_order_acquire) &&
+      g_emb_rpc_queue_len.load(std::memory_order_acquire) > 0;
+  const bool has_destroy =
+      g_emb_rpc_destroy_len.load(std::memory_order_acquire) > 0;
+  if (!has_rpc && !has_destroy) return;
   v8::Isolate::Scope emb_scope(emb);
-  EmbRpcServiceQueue(emb);
+  if (has_rpc) EmbRpcServiceQueue(emb);
+  // X7.3 destroy pass: runs BEFORE the nextTick drain below -- destroy()
+  // queues the close-emit ticks (emitCloseNT et al) that the drain then
+  // processes, matching plain-Node destroy ordering.
+  if (has_destroy) EmbRpcDestroyPass(emb);
   // B5c (D): drain Node's process.nextTick queue after servicing -- the same
   // drain the one-shot pump performs after its uv_run (see the pump's B5b
   // nextTick-drain block). Node drains that queue ONLY from processTimers /
@@ -8695,6 +8791,38 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
           }
           d->green_call_handler_ids.clear();
         }
+        // X7.3 destroy-on-settle: a settled body can never observe a stream
+        // event again, and its registered live objects (streams -- and their
+        // fds) would otherwise sit in the emb object registry as Globals for
+        // the process lifetime (the leak the X7.3 probe proved: K=8
+        // abandoned paused streams -> 8 fds open). MOVE the owned entries'
+        // unique_ptrs to the destroy queue -- pointer moves only; the
+        // Globals are released on the emb/main thread by the detached-cb
+        // destroy pass. The handlers were just marked dead above, so a late
+        // emit void-frees at the source (GreenEmbRpcHandlerCb) instead of
+        // racing the destroy.
+        size_t destroy_queued = 0;
+        {
+          std::lock_guard<std::mutex> lk(g_emb_rpc_object_mtx);
+          auto oit = g_emb_rpc_owner_index.find(static_cast<void*>(d->gt));
+          if (oit != g_emb_rpc_owner_index.end()) {
+            auto& reg = EmbRpcObjectRegistry();
+            auto& dq = EmbRpcDestroyQueue();
+            for (uint64_t oid : oit->second) {
+              auto rit = reg.find(oid);
+              if (rit != reg.end()) {
+                dq.push_back(std::move(rit->second));
+                reg.erase(rit);
+                destroy_queued += 1;
+              }
+            }
+            g_emb_rpc_owner_index.erase(oit);
+          }
+          if (destroy_queued > 0)
+            g_emb_rpc_destroy_len.fetch_add(
+                destroy_queued, std::memory_order_release);
+        }
+        if (destroy_queued > 0) uv_async_send(&g_emb_rpc_detached_async);
       }
     }
     if (settled) {
