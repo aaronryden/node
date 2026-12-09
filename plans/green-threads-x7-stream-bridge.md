@@ -108,9 +108,14 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
    inbound-credit model mirroring the outbound budget (`kBudgetDepth` / `kResWrite`
    `:622`; `kOutOverflowCapBytes` honest-failure `:652`), with `pause()` setting a flag
    the publisher checks under the dead-handler set (`:2497` idiom).
-3. **Terminal lifecycle (X7.3).** After `'end'`/`'error'`: the proxy is inert (calls
-   throw "is closed", `:3726-3742`); the body's read loop breaks on a sentinel (mirror
-   conduit's EOF→null, `:8267`). **destroy-on-settle / destroy-on-set-close** — the emb
+ 3. **Terminal lifecycle (X7.3).** After `'end'`/`'error'` -- **PROBED 2026-12-09,
+    both goals resolved, one corrected:** the EOF sentinel is the `'end'` event
+    itself (delivered in-body) plus `read() -> null` after end -- exactly mirroring
+    conduit's EOF-null; and the inert-after-close goal 'calls throw is closed' was
+    WRONG -- Node itself is permissive here (`read() -> null`, chainable methods
+    return `this`, no throws; double-destroy is legitimate), and the proxy already
+    matches it faithfully (T3 guard in gate 27). **destroy-on-settle /
+    destroy-on-set-close** -- the emb
    registry holds Globals for process lifetime (`:1445-1470` entry; no erase sites,
    no destroy calls anywhere in the file), so a stream (and its fd) outliving the
    body leaks for the process lifetime. **LEAK EMPIRICALLY PROVEN (2026-12-09):**
@@ -197,8 +202,12 @@ into a live HTTP response — that, not an emission deadlock, is the one-shot li
 - **X7.3** — terminal lifecycle: ~~leak test first~~ **DONE: LEAK CONFIRMED** (pause
   8/8 fds leaked, eof control clean — Verification section); ~~destroy-on-settle~~
   **SHIPPED** (owner stamp + O(k) owner index + settle-drop destroy queue +
-  detached-cb destroy pass; gate 27 green both GC modes). Remaining: EOF sentinel +
-  inert-after-close proxy polish.
+  detached-cb destroy pass; gate 27 green both GC modes). ~~Remaining: EOF sentinel +
+  inert-after-close proxy polish~~ — **DONE (probed 2026-12-09):** the EOF sentinel
+  is the `'end'` event + `read() -> null` (already faithful); the inert-after-close
+  "throws 'is closed'" goal was WRONG — Node is permissive (read→null, chainables
+  return self, no throws) and the proxy already matches; codified as gate-27 T3.
+  **X7.3 COMPLETE.**
 - **X7.4** — example rewrite (true stream read — ships immediately) + optional thin JS
   driver (`spawnReadable`/`attachStream`).
 

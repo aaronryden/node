@@ -21,6 +21,13 @@
 //   T2  eof control:   K bodies flow to 'end' (Node autoClose) + settle
 //       -> destroy-on-settle's destroy() on a closed stream is idempotent
 //          (no crash, faithful settles, still 0 INPUT fds).
+//   T3  post-close fidelity: after 'end' the proxy is inert in exactly
+//       Node's own permissive way -- read() -> null (the EOF sentinel),
+//       pause/resume/destroy/on -> self (chainable `this`), write -> honest
+//       TypeError (Readable has no write). Node itself does NOT throw
+//       "is closed" here, and neither may the proxy (double-destroy is a
+//       legitimate pattern); probed 2026-12-09, codified as a regression
+//       guard.
 // Both modes run SEQUENTIALLY in one process (the suite's run_one has no
 // per-gate env injection).
 //
@@ -90,6 +97,48 @@ async function lifecycleBody(inputPath, mode) {
   return { chunks: chunks.length, paused, ended, err };
 }
 
+// T3 body -- post-close fidelity (self-contained; no setTimeout: the
+// green-realm timer wrapper throws ErrorCaptureStackTrace ReferenceError).
+// After 'end', walk the call surface and record each result faithfully.
+async function inertBody(inputPath) {
+  const fs2 = require('fs');
+  const s = fs2.createReadStream(inputPath, { highWaterMark: 64 });
+  await new Promise((resolve) => {
+    let done = false;
+    const fin = () => { if (!done) { done = true; resolve(); } };
+    s.on('data', () => {});
+    s.on('end', fin);
+    s.on('close', fin); // may lag autoClose; 'end' alone suffices for read()
+    s.on('error', fin);
+  });
+  const probe = (fn) => {
+    try {
+      const r = fn();
+      return {
+        threw: false,
+        ret:
+          r === null
+            ? 'null'
+            : r === undefined
+              ? 'undefined'
+              : r === s
+                ? 'self'
+                : typeof r,
+      };
+    } catch (e) {
+      return { threw: true, msg: String((e && e.message) || e).slice(0, 80) };
+    }
+  };
+  return {
+    read: probe(() => s.read()),
+    pause: probe(() => s.pause()),
+    resume: probe(() => s.resume()),
+    destroy: probe(() => s.destroy()),
+    on: probe(() => s.on('data', () => {})),
+    write: probe(() => s.write('x')),
+  };
+}
+
 // INPUT-file fd count via lsof (the rigorous metric; raw /dev/fd readdir is
 // noisy). A missing lsof is an honest failure, not a silent skip.
 function inputFdCount() {
@@ -154,6 +203,40 @@ async function main() {
     `INPUT-fds-open=${t2.inputFds} settlesOk=${t2.settles.every((b) => b.err === null)} ` +
     `shapeOk=${t2.settles.every((b) => b.ended && b.chunks >= 3)}`,
   );
+
+  // T3 -- post-close fidelity: after 'end' the proxy is inert in exactly
+  // Node's own permissive way (read() -> null is the EOF sentinel; the
+  // chainable methods return self; write is an honest TypeError). A future
+  // "throw is closed" change would diverge from Node and fail here.
+  {
+    const sink = new PassThrough({ highWaterMark: 16 });
+    sink.on('data', () => {});
+    const { promise, channel } = g.spawn(inertBody, [INPUT], {
+      res: sink,
+      budget: 4096,
+    });
+    const r = await promise;
+    for (let n = 0; n < 20; n++) {
+      channel.flush();
+      const q = channel.query();
+      const pend = channel.pending();
+      if ((q.overflow_bytes || q.out_pipe_bytes || pend) === 0) break;
+      await sleep(5);
+    }
+    try { channel.close(); } catch (_) { /* already closed */ }
+    check(
+      'T3 post-close fidelity (Node-permissive inert proxy)',
+      r.read.threw === false && r.read.ret === 'null' &&
+        r.pause.threw === false && r.pause.ret === 'self' &&
+        r.resume.threw === false && r.resume.ret === 'self' &&
+        r.destroy.threw === false && r.destroy.ret === 'self' &&
+        r.on.threw === false && r.on.ret === 'self' &&
+        r.write.threw === true && /not a function/.test(r.write.msg || ''),
+      `read=${JSON.stringify(r.read)} pause=${JSON.stringify(r.pause)} ` +
+      `write=${JSON.stringify(r.write)}`,
+    );
+    await sleep(50);
+  }
 
   try { fsMain.unlinkSync(INPUT); } catch (_) { /* best-effort */ }
   clearTimeout(watchdog);
