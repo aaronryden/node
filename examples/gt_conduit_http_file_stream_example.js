@@ -11,8 +11,9 @@
 // Model C': spawn OWNS the conduit -- `res` is bound BEFORE the body's first
 // await, the green-local `conn` is injected as the body's LAST argument, and
 // spawn returns { promise, channel }. Inside the body, require('fs') rides the
-// in-body RPC path and `await fs.promises.readFile()` does the async read IN
-// THE GREEN WORKER; every `await conn.write(line + '\n')` is a real yield.
+// in-body RPC path and openSync/readSync over a SHARED SharedArrayBuffer do
+// the chunked read IN THE GREEN WORKER; every `await conn.write(line + '\n')`
+// is a real yield.
 //
 // Backpressure chain against a live socket:
 //   client reads slowly -> socket buffer fills -> res.write() returns false
@@ -22,16 +23,17 @@
 // The stats print the genuine evidence: res.write()===false count, 'drain'
 // count, and the body's park count.
 //
-// Why the worker reads the WHOLE file (probed 2026-12-08 against this build):
-// in-body RPC fs works (readFileSync / fs.promises.readFile -- see
-// tests/green-threads-conduit/gt_conduit_require.js), but in-body STREAMING
-// reads do not: under the conduit-driven hosts that can bind res,
-// createReadStream ends immediately with zero 'data' events and fh.read dies
-// with DataCloneError (a FileHandle cannot cross the RPC boundary). In-body
-// streaming works only under ONE-SHOT spawn drive (gt_green_live_objects.js
-// T2/T3/T5), which cannot bind res. So the read is a whole-file async promise
-// read (memory bounded by the file); the line-at-a-time async behavior lives
-// on the write side.
+// How the worker reads the file IN CHUNKS (probed 2026-12-08 against this
+// build): the in-body RPC path SHARES SharedArrayBuffer backing stores, so
+// the body allocates a SAB, calls fs.openSync/fs.readSync over a Uint8Array
+// view of it, and the main loop's read lands directly in the body's view --
+// a real chunked read owned by the worker (memory bounded by CHUNK). It
+// decodes in-body with util's TextDecoder in stream mode (a multi-byte char
+// can straddle a chunk boundary) and splits lines itself. What does NOT
+// cross: createReadStream event streams (they end immediately with zero
+// 'data' events under the conduit-driven hosts; they work only under ONE-SHOT
+// spawn drive -- gt_green_live_objects.js T2/T3/T5 -- which cannot bind res)
+// and fs.promises.open FileHandles (DataCloneError -- a live object).
 //
 // Run (GT_SHARED_HEAP=1 is the persistent-drive conduit path):
 //   GT_SHARED_HEAP=1 ./out/Release/node examples/gt_conduit_http_file_stream_example.js
@@ -76,25 +78,54 @@ if (!fs.existsSync(INPUT)) {
 FILE_BYTES = fs.statSync(INPUT).size;
 
 // --- the green body (conn is injected LAST) --------------------------------
-// The async file read happens IN THE GREEN WORKER (require('fs') via the
-// in-body RPC path); the write side is line-at-a-time async -- conn.write()
-// parks past the conduit budget, and that park IS the backpressure. INPUT
-// crosses as a spawn arg (module scope never crosses). Returns plain data.
+// The worker owns the file read outright, IN CHUNKS: openSync/readSync ride
+// the in-body RPC path over a SHARED SharedArrayBuffer (the bridge shares SAB
+// backing stores, so the main loop's read lands directly in the body's view),
+// util's TextDecoder decodes in-body (stream mode: multi-byte chars may
+// straddle a chunk boundary). Memory is bounded by CHUNK, not by the file.
+// The write side is line-at-a-time async -- conn.write() parks past the
+// conduit budget, and that park IS the backpressure. INPUT crosses as a spawn
+// arg (module scope never crosses). Returns plain data.
 async function fileStreamBodyWorker(inputPath, expectedLines, conn) {
+  const CHUNK = 64 * 1024;
   const fs = require('fs'); // RPC path, in-body
-  const data = await fs.promises.readFile(inputPath, 'utf8'); // async, in-body
+  const util = require('util'); // RPC path (Buffer statics do not cross)
+  const view = new Uint8Array(new SharedArrayBuffer(CHUNK));
+  const decoder = new util.TextDecoder();
+  const fd = fs.openSync(inputPath, 'r');
   let lines = 0;
   let parks = 0;
-  const parts = data.split('\n');
-  // A trailing '\n' yields one final empty part -- not a line.
-  const last = parts[parts.length - 1] === '' ? parts.length - 1 : parts.length;
-  for (let i = 0; i < last; i++) {
-    const r = conn.write(parts[i] + '\n');
-    if (r && r.then) parks += 1; // thenable => the write parked over the budget
-    await r;
-    lines += 1;
-    if (lines > expectedLines + 100)
-      return { lines, parks, sawErr: 'LOOP_GUARD' };
+  let pos = 0;
+  let pending = ''; // trailing INCOMPLETE line (decoder holds partial chars)
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, view, 0, CHUNK, pos);
+      if (n === 0) break; // EOF
+      pos += n;
+      const text =
+        pending + decoder.decode(view.subarray(0, n), { stream: true });
+      let start = 0;
+      let nl;
+      while ((nl = text.indexOf('\n', start)) >= 0) {
+        const r = conn.write(text.slice(start, nl) + '\n');
+        if (r && r.then) parks += 1; // thenable => the write parked over budget
+        await r;
+        lines += 1;
+        if (lines > expectedLines + 100)
+          return { lines, parks, sawErr: 'LOOP_GUARD' };
+        start = nl + 1;
+      }
+      pending = text.slice(start);
+    }
+    const tail = pending + decoder.decode(); // flush; final line w/o trailing '\n'
+    if (tail.length > 0) {
+      const r = conn.write(tail + '\n');
+      if (r && r.then) parks += 1;
+      await r;
+      lines += 1;
+    }
+  } finally {
+    fs.closeSync(fd);
   }
   return { lines, parks, sawErr: null };
 }
@@ -150,7 +181,7 @@ function slowClient(port) {
           for (let i = 0; i < LINES; i++) if (!unique.has(i)) missing.push(i);
           resolve({
             ms: Date.now() - started,
-            rawBytes: buf.length,
+            rawBytes: Buffer.byteLength(buf), // utf8 wire bytes, not code units
             uniqueLines: unique.size,
             missing: missing.length,
             clientDupes: indices.length - unique.size,
@@ -181,7 +212,9 @@ function run() {
       // is delivered on 'drain' -- the relay never re-issues, so each byte
       // crosses exactly once.
       if (typeof chunk === 'string') {
-        stats.relaysBytes = (stats.relaysBytes || 0) + chunk.length;
+        // utf8 BYTE count, not UTF-16 code units: a multibyte char is 1 code
+        // unit but 2+ wire bytes, so chunk.length undercounts the wire.
+        stats.relaysBytes = (stats.relaysBytes || 0) + Buffer.byteLength(chunk);
         let m;
         LINE_RE.lastIndex = 0;
         while ((m = LINE_RE.exec(chunk)) !== null) {
