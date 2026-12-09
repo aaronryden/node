@@ -41,7 +41,13 @@ docker run --rm --platform linux/amd64 -v "$STAGE:/work" "$IMAGE" bash -c '
   [ -f config.gypi ] || python3 configure.py --ninja
   # Discover green-thread object targets in the x64 build graph.
   ninja -C out/Release -t targets all 2>/dev/null | grep -i "green.thread" | head -20
-  # Compile probes: asm (expect empty object on x64), scheduler, cow, CoW.
+  # Compile probes for green TUs IN THE X64 GRAPH. NOTE: the green feature is
+  # OFF on x64 until X5 (X0 arch gate), so these targets are absent from the
+  # graph and the loop finds nothing -- this re-confirms the X0 baseline; it
+  # does NOT compile the X1 x64 asm. To verify the X1 x64 register-spill asm
+  # pre-X5, force-compile green-thread-asm.cc with the green defines added
+  # (X0 probe-v2 step [e] technique); the asm is already cross-compile-
+  # verified locally (clang -target x86_64 + objdump, see port-plan X1).
   for pat in green-thread-asm green-thread-scheduler green-thread-cow green-thread green-thread-execution; do
     o=$(ninja -C out/Release -t targets all 2>/dev/null | grep -oE "[^ ]*${pat}[^ ]*\.o" | head -1)
     if [ -n "$o" ]; then ninja -C out/Release "$o" || echo "COMPILE_FAIL $o"; fi
