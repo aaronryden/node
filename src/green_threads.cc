@@ -66,6 +66,7 @@
 #include <mutex>
 #include <thread>
 #include <condition_variable>
+#include <exception>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -770,6 +771,14 @@ static std::unique_ptr<Persistent<Value>> CopyValueAcross(
 // ============================================================================
 
 struct GreenEmbRpcRequest {
+  // X7.5 canary instrumentation (diagnostic -- see
+  // plans/green-threads-x75-roundtrip-abort.md): four magic words stamped by
+  // EmbRpcRoundTrip at the RPC chokepoint -- struct head/tail plus a bracket
+  // around the (mtx, cv) completion pair (the exact pair the intermittent
+  // EINVAL corrupts). Checks at pre-lock / post-lock / post-wake / servicer
+  // pop+complete turn the anonymous std::terminate into a named diagnostic
+  // (which magic failed, which fields, hexdump) instead of dying silently.
+  uint64_t canary_head = 0;
   enum Kind : uint8_t { kRequire, kCall, kInstanceCall };
   Kind kind;
   std::string module_name;              // kRequire
@@ -786,10 +795,12 @@ struct GreenEmbRpcRequest {
   std::string method_name;              // kInstanceCall: wire string
   std::vector<uint8_t> args_wire;       // kCall/kInstanceCall: serialized argv array
   std::vector<std::shared_ptr<v8::BackingStore>> args_sabs;
+  uint64_t canary_mtx = 0; // X7.5 bracket: completion-state pair (see head)
   // Completion state: written by the pump under req->mtx, read by the blocked
   // worker after cv.wait(done) -- the mutex gives the happens-before edge.
   std::mutex mtx;
   std::condition_variable cv;
+  uint64_t canary_cv = 0; // X7.5 bracket: completion-state pair (see head)
   bool done = false;
   bool ok = false;
   std::string error;
@@ -823,7 +834,97 @@ struct GreenEmbRpcRequest {
   // edge -- the sync wire path never touches these fields.
   bool promise_pending = false;
   uint64_t bridge_id = 0;
+  uint64_t canary_tail = 0; // X7.5 struct back (see canary_head)
 };
+
+// ============================================================================
+// X7.5 canary instrumentation (DIAGNOSTIC ONLY -- see
+// plans/green-threads-x75-roundtrip-abort.md). The intermittent
+// std::system_error EINVAL escaping cv.wait_for inside EmbRpcRoundTrip killed
+// the process with no context (suite runs only; ~50% there, 0/76 standalone).
+// The magic words bracket the (mtx, cv) completion pair plus the struct ends;
+// the checks name WHICH magic failed at WHICH site and hexdump the bytes,
+// turning the anonymous abort into evidence. No allocation, no V8 touch:
+// stderr + abort only (the message lands in the preserved suite failure log --
+// run_one merges stdout+stderr on FAIL).
+// ============================================================================
+static constexpr uint64_t kGreenEmbRpcCanary = 0x9e3779b97f4a7c15ULL;
+
+static uint32_t EmbRpcReqCanaryBadMask(const GreenEmbRpcRequest* req) {
+  uint32_t bad = 0;
+  if (req->canary_head != kGreenEmbRpcCanary) bad |= 1u; // head
+  if (req->canary_mtx != kGreenEmbRpcCanary) bad |= 2u;  // pre-mtx
+  if (req->canary_cv != kGreenEmbRpcCanary) bad |= 4u;   // post-cv
+  if (req->canary_tail != kGreenEmbRpcCanary) bad |= 8u; // tail
+  return bad;
+}
+
+static void EmbRpcReqCanaryDiag(const GreenEmbRpcRequest* req, const char* site,
+                                const char* why, uint32_t bad) {
+  // Scalar fields first (plain reads -- never dereference req's string
+  // buffers; a corrupted pointer there would crash the diagnostic). The
+  // hexdump shows the inline SSO string bytes anyway.
+  fprintf(stderr,
+          "GT-REQ-CANARY-FAIL site=%s why=%s req=%p bad_mask=%u "
+          "(1=head 2=pre-mtx 4=post-cv 8=tail) kind=%u is_construct=%d "
+          "method_id=%u instance_id=%llu done=%d ok=%d promise_pending=%d "
+          "bridge_id=%llu gt=%p sched=%p is_persist=%d set=%p\n",
+          site, why, static_cast<const void*>(req), bad,
+          static_cast<unsigned>(req->kind), static_cast<int>(req->is_construct),
+          static_cast<unsigned>(req->method_id),
+          static_cast<unsigned long long>(req->instance_id),
+          static_cast<int>(req->done), static_cast<int>(req->ok),
+          static_cast<int>(req->promise_pending),
+          static_cast<unsigned long long>(req->bridge_id),
+          static_cast<const void*>(req->gt),
+          static_cast<const void*>(req->sched),
+          static_cast<int>(req->is_persist),
+          static_cast<const void*>(req->set));
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(req);
+  const size_t n =
+      sizeof(GreenEmbRpcRequest) < 256 ? sizeof(GreenEmbRpcRequest) : 256;
+  for (size_t off = 0; off < n; off += 16) {
+    fprintf(stderr, "GT-REQ-CANARY-DUMP +%03zu:", off);
+    for (size_t j = 0; j < 16; j++) fprintf(stderr, " %02x", p[off + j]);
+    fprintf(stderr, "\n");
+  }
+  fflush(stderr);
+  abort();
+}
+
+static void EmbRpcReqCanaryCheck(GreenEmbRpcRequest* req, const char* site) {
+  const uint32_t bad = EmbRpcReqCanaryBadMask(req);
+  if (bad == 0) return;
+  EmbRpcReqCanaryDiag(req, site, "magic-mismatch", bad);
+}
+
+// X7.5: the worker's current cv-wait context, for the chained terminate
+// handler. This TU compiles with -fno-exceptions: an exception escaping
+// cv.wait_for cannot be caught locally -- it reaches std::terminate through a
+// non-unwinding frame (the original anonymous abort). The handler runs on the
+// terminating thread, reads THIS thread's wait context, and diagnoses.
+static thread_local GreenEmbRpcRequest* g_tls_emb_rpc_wait_req = nullptr;
+static std::terminate_handler g_prev_emb_rpc_terminate = nullptr;
+
+static void EmbRpcReqTerminateHandler() {
+  GreenEmbRpcRequest* req = g_tls_emb_rpc_wait_req;
+  if (req != nullptr) {
+    const uint32_t bad = EmbRpcReqCanaryBadMask(req);
+    // Aborts inside (never returns): the diagnostic IS the exit.
+    EmbRpcReqCanaryDiag(req, "terminate-in-wait",
+                        "std::terminate with this thread inside cv.wait_for",
+                        bad);
+  }
+  // Not inside a wait: chain to the previous handler (libc++abi prints its
+  // own message then aborts) -- the default behavior is preserved exactly.
+  if (g_prev_emb_rpc_terminate != nullptr) {
+    g_prev_emb_rpc_terminate();
+    return;
+  }
+  fprintf(stderr, "GT-REQ-CANARY-FAIL site=terminate why=not-in-wait\n");
+  fflush(stderr);
+  abort();
+}
 
 static std::deque<GreenEmbRpcRequest*> g_emb_rpc_queue;
 static std::mutex g_emb_rpc_queue_mtx;
@@ -3320,6 +3421,9 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
       g_emb_rpc_queue.pop_front();
       g_emb_rpc_queue_len.fetch_sub(1, std::memory_order_release);
     }
+    // X7.5 canary: a popped req must still carry its magic before ANY touch
+    // (servicing or completing a corrupted req is UB on the emb side too).
+    EmbRpcReqCanaryCheck(req, "service-pop");
     v8::HandleScope hs(emb);
     v8::Local<v8::Context> ctx =
         v8::Local<v8::Context>::New(emb, g_green_emb_ctx_p);
@@ -3330,6 +3434,9 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
       EmbRpcServiceInstanceCall(emb, ctx, req);
     else
       EmbRpcServiceCall(emb, ctx, req);
+    // X7.5 canary: re-check after servicing -- a stray write during the
+    // (possibly long) service call is exactly the window we need to catch.
+    EmbRpcReqCanaryCheck(req, "service-complete");
     {
       std::lock_guard<std::mutex> lk(req->mtx);
       req->done = true;
@@ -3497,6 +3604,19 @@ static void GreenEmbRpcDetachedCb(uv_async_t* handle) {
 // if a notify races the park); detached mode additionally uv_async_sends the
 // main-loop service handle.
 static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
+  // X7.5 canary: stamp the magic at the chokepoint every RPC passes through
+  // (all trampolines funnel here before the queue push).
+  req->canary_head = kGreenEmbRpcCanary;
+  req->canary_mtx = kGreenEmbRpcCanary;
+  req->canary_cv = kGreenEmbRpcCanary;
+  req->canary_tail = kGreenEmbRpcCanary;
+  // X7.5: chain the process terminate handler once (first RPC; V8/Node are
+  // fully initialized by then) so an exception escaping cv.wait_for is
+  // diagnosed instead of dying anonymously.
+  static std::once_flag terminate_arm_once;
+  std::call_once(terminate_arm_once, [] {
+    g_prev_emb_rpc_terminate = std::set_terminate(EmbRpcReqTerminateHandler);
+  });
   // Batch 4 P1/P2: capture the calling body's RPC affinity from THIS worker's
   // thread-local body context (pinned around each body iteration by the drive
   // loops -- run_partition one-shot, PersistentDriveSetPass persist). Null
@@ -3527,7 +3647,12 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   // uv_async producer pattern) -- no lost wakeup against either servicer.
   if (g_emb_rpc_detached_armed.load(std::memory_order_acquire))
     uv_async_send(&g_emb_rpc_detached_async);
+  // X7.5: plain 64-bit reads -- safe even when req memory is corrupted. The
+  // old failure mode died inside pthread_cond_timedwait with no context; this
+  // names the site + which magic failed + dumps the bytes instead.
+  EmbRpcReqCanaryCheck(req, "roundtrip-prelock");
   std::unique_lock<std::mutex> lk(req->mtx);
+  EmbRpcReqCanaryCheck(req, "roundtrip-locked");
   // Lost-wakeup hardening: the (req->mtx, req->cv, req->done) protocol is
   // textbook-correct, yet under multi-worker contention this platform was
   // observed to drop a broadcast to a REGISTERED waiter (~5e-6 of RPCs;
@@ -3537,11 +3662,17 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   // re-check, 5s later). A bare cv.wait turned that rare miss into a
   // permanent worker hang; the bounded timed re-check self-heals within one
   // tick with negligible cost (the normal path still wakes on the notify).
+  // X7.5: stamp the wait context so the chained terminate handler can
+  // diagnose an exception escaping cv.wait_for (this TU is -fno-exceptions;
+  // a local catch is illegal and the throw reaches std::terminate).
+  g_tls_emb_rpc_wait_req = req;
   while (!req->done) {
     if (req->cv.wait_for(lk, std::chrono::milliseconds(50),
                          [req] { return req->done; }))
       break;
   }
+  g_tls_emb_rpc_wait_req = nullptr;
+  EmbRpcReqCanaryCheck(req, "roundtrip-postwake");
   return req->ok;
 }
 
