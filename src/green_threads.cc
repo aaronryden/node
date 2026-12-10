@@ -445,6 +445,27 @@ struct GreenCallData {
   // worker can run concurrently (the interference gate's shapes) without
   // cross-binding wakes.
   vi::GreenScheduler* drive_sched = nullptr;
+  // T2b ownership split (plan §5.2 + Fix B): the persistent pool worker that
+  // owns this body, recorded at PersistDrive prime time (owning isolate index
+  // j = (set_base + i) % g_worker_isolate_count -- set_base offsets each set
+  // across the pool so concurrent n=1 spawns spread over ALL workers; owner =
+  // j % pool N; bodies that ride the shared green isolate -- worker-isolate
+  // flag off, or N == 1 -- have worker 0 as their DEFINED owner). One-shot
+  // bodies never set this (stays -1): the persistent pass is the only consumer
+  // and partitions rs->parked by it (T4 per-owner partitions).
+  int drive_owner_worker = -1;
+  // T3 conditional mutator lock (plan §5.3): TRUE when this body rides a
+  // PER-WORKER isolate -- the membership "d->isolate ∈ g_worker_isolates"
+  // recorded at PersistDrive prime time, where it is observable. The pass
+  // cannot re-derive it at drive time: g_worker_isolates is a main-thread-
+  // owned plain vector that workers never read, and the flag stays true for
+  // the body's whole life (the supersede guard refuses to dispose a cached
+  // isolate while a persistent body rides it; a later round's reuse branch
+  // repopulates the SAME cached set). The pass's lock-skip predicate keys off
+  // this flag + drive_owner_worker == worker_index + pool N > 1; shared-green
+  // bodies (flag off / count==0) keep false and the pass keeps the coarse
+  // lock -- byte-identical to the historical single-worker serial drive.
+  bool drive_per_worker_isolate = false;
   // Written by the persistent worker at settle hand-off (green side, while the
   // body's isolate scope is live), read by the main loop's settle callback
   // under the set's handoff_mtx (which orders the write before the read):
@@ -657,41 +678,200 @@ static std::atomic<bool> g_async_drive_active{false};
 static std::mutex g_emb_rpc_wake_intent_mtx;
 static std::atomic<size_t> g_emb_rpc_drive_wake_intents{0};
 
-// --- Batch 2: the ONE global persistent-drive worker -------------------------
-// A single process-lifetime OS thread + scheduler drives every parked
-// persistent set (__drive_persist / conduit bodies). Created on the first
-// PersistDrive, joined at process teardown (StopPersistentDriveWorkerOnExit,
-// an env AtExit hook). The main loop never runs a drive pass after prime: it
-// only publishes sets to the worker, wakes it (g_persist_wake + Reactivate of
-// the dedicated wake descriptor), and resolves caller Promises from the
-// worker-captured GreenIR settle data. This keeps the ownership invariant:
-// green-isolate JS runs ONLY on the worker (after the leading-await prime),
-// embedding-isolate JS ONLY on the main loop.
+// --- Batch 2 / X8-T1: the persistent-drive worker POOL -----------------------
+// N process-lifetime OS threads + ONE shared scheduler drive every parked
+// persistent set (__drive_persist / conduit bodies). N = min(GTNumWorkers,
+// per-worker isolate count), clamped to >=1 (plan §5.1); with GT_NUM_WORKERS=1
+// or the worker-isolate flag off, N == 1 and the drive is byte-identical to the
+// historical single-thread one. Created on the first PersistDrive, joined at
+// process teardown (StopPersistentDriveWorkerOnExit, an env AtExit hook). The
+// main loop never runs a drive pass after prime: it only publishes sets to the
+// pool, wakes it (WakePersistentDriveWorkers), and resolves caller Promises
+// from the worker-captured GreenIR settle data. This keeps the ownership
+// invariant: green-isolate JS runs ONLY on a pool worker (after the
+// leading-await prime), embedding-isolate JS ONLY on the main loop.
 struct GreenResumeSet;  // defined in the persistent-driver section below
-static std::thread g_persist_worker_thread;
+// One pool member. Heap-allocated as an array (std::atomic members are neither
+// copyable nor movable, so no std::vector): every slot's wake_gt is created
+// BEFORE any thread starts, so a concurrent wake source can never observe a
+// half-initialized member.
+struct PersistentDriveWorker {
+  int index = 0;
+  std::thread thread;
+  // Dedicated per-worker wake descriptor: every persistent wake source
+  // Reactivates ALL workers' descriptors (until T2 splits passes by isolate
+  // ownership, a settling body's owner is not yet identifiable, so a wake has
+  // to be able to un-park ANY worker -- the passes are gated and re-snapshot
+  // the full set list, so an extra woken worker re-checks and re-parks).
+  // Never blocked, never scheduled -- it only carries the react_pending dedup
+  // gate + the react_cv_ notify that un-parks a worker. Process-lifetime like
+  // the scheduler, so no wake can ever race a body-data free.
+  vi::GreenThread* wake_gt = nullptr;
+  // Per-worker lock-free park hint: every wake source stores true BEFORE
+  // Reactivate(wake_gt); THIS worker clears it at the top of each pass (a
+  // worker never touches another worker's flag, so no wake is ever consumed by
+  // the wrong parker). The park predicate is evaluated under react_mutex_ and
+  // so must touch only atomics.
+  std::atomic<bool> wake{false};
+};
+static PersistentDriveWorker* g_persist_workers = nullptr;
+static int g_persist_worker_count = 0;
+// Live pool member count: g_persistent_drive_active stays true until the LAST
+// worker exits (with N members, each worker storing false on its own exit
+// would flip the flag while others still drive).
+static std::atomic<int> g_persistent_workers_alive{0};
 static vi::GreenScheduler* g_persistent_drive_scheduler = nullptr;
-// Dedicated wake descriptor: every persistent wake source Reactivates THIS
-// (process-lifetime) bare descriptor instead of a body's gt, so no wake can
-// ever race a body-data free. Never blocked, never scheduled -- it only carries
-// the react_pending dedup gate + the react_cv_ notify that un-parks the worker.
-static vi::GreenThread* g_persist_wake_gt = nullptr;
 static std::atomic<bool> g_persistent_worker_stop{false};
-// True while the worker thread is alive and processing. Bridged emb-Promise
+// True while ANY pool worker is alive and processing. Bridged emb-Promise
 // reactions consult it (with r->sched == g_persistent_drive_scheduler) to take
 // the persistent hand-off path instead of the one-shot / late paths.
 static std::atomic<bool> g_persistent_drive_active{false};
-// Lock-free park predicate flag: every wake source stores true BEFORE
-// Reactivate(wake_gt); the worker clears it at the top of each pass. The
-// worker parks on WaitForReactivationWithPred, whose predicate is evaluated
-// under react_mutex_ and so must touch only atomics.
-static std::atomic<bool> g_persist_wake{false};
+// T4 gate removal (plan §5.4): the T1 drive gate that used to serialize the
+// whole pass+sweep section is REMOVED -- pool passes are now CONCURRENT (each
+// worker drives its owned partitions of every live set in parallel). What the
+// gate used to protect, T4 replaces piece by piece:
+//   - the set's parked/handed VECTOR STRUCTURE -> per-owner partitions
+//     (GreenResumeSet::parked / handed / part_mtx: owner workers mutate only
+//     their own partitions, in short RPC-free critical sections; the main
+//     thread's supersede-guard scan reads them under the same mutexes).
+//   - the THREAD-LOCAL EmbRpc table drains/sweeps -> owner routing (plan
+//     §5.4): every persist drain/sweep site consumes ONLY entries whose
+//     owner_worker is the running worker (the §6.3 stranding class: a
+//     foreign live entry is indistinguishable from a dead one to a non-owner).
+//   - one-pass-at-a-time set lifetime -> GreenSetPassPin + the retire sweep
+//     (a stale-snapshot worker pins its set; the close chain retires and the
+//     sweep deletes only at pass_refs == 0).
+// The T3 GC section-count handshake now runs over GATELESS bursts (same
+// publish-before-JS / decrement-at-burst-end semantics -- see its preamble);
+// the drain gate's barrier never took the gate, so its lock order is
+// unaffected. The T3 conditional mutator lock (plan §5.3) lives INSIDE the
+// pass -- owned-body passes skip it (one owner per isolate), shared-green /
+// N==1 shapes keep it. Lock order now: worker mirror/retire mutex (short,
+// never nested) -> per-partition mutex (short, RPC-free, never nested with a
+// leaf) -> per-body mutator lock (conditional) -> RPC leaf locks; nothing on
+// the main loop or in the RPC service path takes any of them across a wait,
+// so the order stays acyclic and a worker blocked on main-loop RPC service
+// can always be unblocked by main (X7.3a's dance is unchanged).
 // Worker-owned mirror of the live sets (raw pointers; g_persist_sets on the
 // main loop keeps its own copy for handle bookkeeping). Guarded by
 // g_persist_worker_mtx -- taken only for the vector snapshot/copy, never
 // nested with any other lock.
 static std::mutex g_persist_worker_mtx;
 static std::vector<GreenResumeSet*> g_persist_sets_worker;
+// T4 retire list: sets whose close chain has completed (both uv handles
+// closed) but whose lifetime pin (pass_refs) may still be held by a stale-
+// snapshot worker's in-flight pass. The final close cb (main loop) retires
+// here instead of deleting (deleting under a concurrent pass would be a UAF
+// -- the gate used to serialize that away); a worker burst sweeps the list
+// and deletes the sets whose pin has drained (SweepRetiredPersistSets). Also
+// guarded by g_persist_worker_mtx (a set is in EXACTLY ONE of the two lists
+// at any time: mirror-list erase happens at set-done, retire happens after
+// the close chain -- disjoint by the completion order).
+static std::vector<GreenResumeSet*> g_persist_retired_sets;
 static std::once_flag g_persist_worker_once;
+// The persistent-drive worker running on THIS OS thread (-1 everywhere else:
+// main loop, libuv pool threads, emb service threads). Set by
+// PersistentDriveWorkerMain for its whole lifetime; read by
+// GreenWakePersistentWorker so a mid-pass registration raises the OWN worker's
+// wake flag instead of guessing (the flag-only wake has no Reactivate -- see
+// its preamble for the bogus-runnable class that forbids one).
+static thread_local int g_tls_persist_worker_index = -1;
+
+// ============================================================================
+// T3 stop-the-world GC handshake for the persistent drive (plan §5.3).
+//
+// With the per-body mutator lock CONDITIONAL (T3 lock-skip in
+// PersistentDriveSetPass), the lock no longer proxies "a persistent pass is
+// running green JS" -- owned-body passes skip it -- so the foreground-drain
+// gate's try_lock (the old proxy) would let the main thread flush a
+// JS-disallowing GC task onto a green/worker isolate WHILE a pool worker
+// drives JS there: GRACEFUL_FATAL "Invoke in DisallowJavascriptExecutionScope"
+// plus a collection into a live mutator (the torn-map class). This handshake
+// replaces the lock proxy with the batch path's pause-protocol SHAPE (M2Probe's
+// RequestAllMutatorsStop / WaitForAllMutatorsParked / ResumeAllMutators),
+// ported to the persistent mutators:
+//
+//   announce  (RequestAllMutatorsStop analogue): the drain gate release-stores
+//             g_persist_gc_stop_requested BEFORE quiescing.
+//   quiesce   (WaitForAllMutatorsParked analogue): the gate waits for
+//             g_persist_gate_section_count == 0 -- every worker either
+//             finished its gate section (passes + reclaim sweeps) or parks at
+//             section entry. T4: sections are CONCURRENT now (the T1 drive
+//             gate is gone) -- the count is the number of workers in a burst
+//             (1..N) and the barrier waits for ALL of them to exit, exactly
+//             as it waited on the single gated section before. A worker
+//             publishes its section membership
+//             (count++) BEFORE consulting the announce, so any worker that
+//             passed the pre-announce check is covered by the wait: the gate
+//             sets the announce, then re-reads the count until 0, and the
+//             announce stays set until the drain finishes -- a late section
+//             entrant is counted before it runs any JS and parks WITHOUT
+//             running JS (no TOCTOU between the barrier and section entry).
+//   resume    (ResumeAllMutators analogue): GreenForegroundDrainUnlock clears
+//             the announce and notifies the pause cv.
+//
+// Why the V8 CoW handshake cannot be reused verbatim: PollForGCRequest parks
+// only CoW-ENABLED green threads (cow_enabled, set by GreenThreadCow::
+// Initialize for CoW views) at the GreenScheduler::Yield safepoint. Persistent
+// async bodies hold a bare GreenThread descriptor -- no arch stack, no CoW
+// view (see SetupAndRunGreenAsyncBody) -- and are driven by PerformCheckpoint,
+// never by Yield, so they have no V8-side safepoint to park at. The node-side
+// gate-section boundary is the persistent mutator's eligible boundary instead:
+// a worker parks ONLY between gate sections, never mid-body (a pass's per-body
+// iteration is one cooperative segment -- the same bound the mutator lock
+// always imposed -- and a segment blocked on embedding RPC is unblocked by
+// the gate's re-entrant service below, mirroring GreenHandleWindowOpen's
+// drain). Roots need no publication machinery either: a worker parked at a
+// section boundary holds no open handle scope and no live register -- every
+// body's live state is in Persistents/GlobalHandles, which the collector
+// scans regardless -- so the CoW protocol's PublishGCRootsForCollector
+// register-spill has no persistent analogue (there is no suspended fiber
+// stack to scan).
+//
+// Deadlock-freedom: the gate runs on the main thread (the green + worker
+// isolates are platform-registered on uv_default_loop, so their foreground
+// tasks flush there, and main is the ONLY RPC servicer). A worker inside a
+// section can be blocked on EmbRpcRoundTrip; the wait loop therefore services
+// the RPC queue re-entrantly (the exact GreenHandleWindowOpen drain idiom;
+// EmbRpcServiceQueue's T3 reentrancy guard keeps a serviced callback that
+// reenters service from self-deadlocking on the non-recursive service mutex).
+// pump_done spins are satisfied by the gloop daemon (an independent uv_run
+// caller). A section is a short burst, so the pause is bounded; the announce
+// is cleared only at the drain's unlock, after which parked workers resume.
+// ============================================================================
+static std::atomic<bool> g_persist_gc_stop_requested{false};
+static std::atomic<uint32_t> g_persist_gate_section_count{0};
+static std::mutex g_persist_gc_mtx;
+static std::condition_variable g_persist_gc_cv;
+// Re-entrancy guard for the drain gate on ONE thread: the barrier wait
+// services RPCs re-entrantly, and a serviced callback could re-enter a
+// foreground drain. The nested gate DEFERS (the task stays queued for the
+// flush after the outer unlock clears the announce) instead of announcing a
+// second handshake or touching the cv/mutex a second time -- the same
+// re-entrancy discipline as g_tls_green_mutator_held in the drain gate.
+static thread_local bool g_tls_gt_drain_handshake = false;
+
+// Raise EVERY pool worker's wake flag and Reactivate its wake descriptor.
+// This is the single persistent-wake idiom for out-of-pass wake sources (read
+// completion, RPC settle/inbox publishes, arm/settle callbacks, set publish):
+// until T2 routes wakes to the owning worker, the body's owner is not yet
+// identifiable, so all workers must be reachable -- they re-snapshot the set
+// list and the gated passes make an extra re-check harmless. The Reactivate
+// calls ride the shared scheduler's react_mutex_ + notify_all (each descriptor
+// has its own react_pending dedup gate; a descriptor another worker's
+// DrainReactivations pops is still backed by THIS worker's own wake flag, and
+// the scheduler's 50ms timed park re-check self-heals a dropped notify).
+// Null-scheduler check covers the process-teardown window (scheduler + wake
+// descriptors are deleted at AtExit AFTER the workers join; a wake firing
+// after that is dropped -- the accepted never-settling-promise class).
+static void WakePersistentDriveWorkers() {
+  vi::GreenScheduler* sched = g_persistent_drive_scheduler;
+  if (sched == nullptr || g_persist_workers == nullptr) return;
+  for (int k = 0; k < g_persist_worker_count; k++) {
+    g_persist_workers[k].wake.store(true, std::memory_order_release);
+    sched->ReactivateGreenThread(g_persist_workers[k].wake_gt);
+  }
+}
 
   // Per-OS-thread pointer to the green-async body whose continuation is currently
   // being driven on this thread. GreenGtRead installs each read here so the body's
@@ -845,9 +1025,19 @@ struct GreenEmbRpcRequest {
   // for one-shot bodies). The trampoline stamps it onto the worker-table
   // entry so the settle-capture and set-close drops can find that set's
   // stranded entries; the persist settle reaction never reads it (it wakes
-  // through the process-lifetime g_persist_wake_gt -- the legacy persistent-
+  // through the pool's per-worker wake descriptors -- the legacy persistent-
   // branch idiom -- because body data may be freed at any tick).
   GreenResumeSet* set = nullptr;
+  // T4 owner routing (plan §5.4): the OWNING pool worker of a persist body's
+  // bridge (=-1 for one-shot bodies and for any call with no body context
+  // pinned). Filled by EmbRpcRoundTrip from the pinned body context (the
+  // persist pass stamps worker_index -- only the owner drives its own bodies,
+  // so the pinning thread IS the owner), copied onto the settled slot by
+  // EmbRpcAttachPromiseBridge. The drain/sweep sites route on it: a settled
+  // RPC result is consumed ONLY by the owning worker (the bridge/handler
+  // tables are thread-local -- a non-owner draining them cannot tell a live
+  // foreign entry from a dead one, the §6.3 stranding class).
+  int owner_worker = -1;
   // Batch 4 P1 promise-pending marker: set by the service side INSTEAD of a
   // result_wire when the invoked method returned a Promise. The request is
   // marked done immediately (the worker's cv.wait returns WITHOUT the settle)
@@ -1008,6 +1198,18 @@ static void EmbRpcRefreshServiceActive() {
 // lock while waiting on req->cv, so a service path taking it would deadlock
 // (§5). The worker side never services -- enqueue only.
 static std::mutex g_emb_rpc_service_mtx;
+// T3 service-reentrancy guard: set for the whole EmbRpcServiceQueue service
+// loop on THIS thread. The service mutex is NOT recursive -- a serviced emb JS
+// callback can reenter service (a bridged handler calling spawnConduit ->
+// PersistDrive's prime-window drain, or the T3 drain gate's barrier wait,
+// while this thread already holds the service mutex). The nested call returns
+// immediately; the OUTER loop drains the queue to completion (each popped req
+// is serviced + completed before the next pop, so a nested enqueuer is still
+// answered -- its waiter's cv fires from the outer loop). Pre-T3 this class
+// was reachable only through the X7.3a dance's service loop (a pass holding
+// the mutator lock + a handler-driven spawn); the T3 handshake adds the
+// barrier path, so the guard closes both with one flag.
+static thread_local bool g_tls_emb_rpc_servicing = false;
 
 // Detached-mode service wake (Batch 3): a uv_async on uv_default_loop (the
 // Node loop) that runs EmbRpcServiceQueue ON THE MAIN THREAD while persistent
@@ -1083,9 +1285,15 @@ struct GreenEmbRpcBodyCtx {
   // for one-shot). The trampoline stamps it onto the worker-table entry so
   // the settle-capture / set-close drops can find that set's stranded
   // entries. The persist settle reaction IGNORES gt/sched and wakes through
-  // the process-lifetime g_persist_wake_gt (body data may be freed at any
-  // tick; the wake descriptor never is).
+  // the pool's per-worker wake descriptors (body data may be freed at any
+  // tick; the wake descriptors never are).
   GreenResumeSet* set = nullptr;
+  // T4 owner routing (plan §5.4): the owning pool worker for a persist body
+  // (-1 for one-shot / unpinned). The persist pass stamps worker_index when
+  // it pins the context; every persist drain/sweep site routes on it (the
+  // tables are thread-local: only the owner can tell its bodies' live entries
+  // from dead ones). Rides handler registrations' affinity stamps too.
+  int owner_worker = -1;
 };
 static thread_local GreenEmbRpcBodyCtx g_emb_rpc_body_ctx = {};
 
@@ -1247,7 +1455,7 @@ static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
 // the sync RPC path uses -- no V8 handle ever crosses threads for a promise
 // result), pushes the slot onto the settled queue, and reactivates a wake
 // target: one-shot -> the owning body's gt (the GT one-shot reaction idiom);
-// persist -> the process-lifetime g_persist_wake_gt + g_persist_wake (the GT
+// persist -> every pool worker's wake descriptor + wake flag (the GT
 // persistent reaction idiom -- NEVER body data, NEVER the mutator lock).
 // The owning drive worker drains the queue (one-shot: run_partition; persist:
 // PersistentDriveSetPass + the worker-loop reclaim sweep), deserializes the
@@ -1271,6 +1479,12 @@ static uint32_t EmbRpcRegisterFunction(v8::Isolate* emb,
 struct EmbRpcPromiseSlot {
   uint64_t id;                 // bridge id (g_emb_rpc_next_bridge_id)
   bool is_persist;             // true for persist-body bridges (Batch 4 P2)
+  // T4 owner routing (plan §5.4): the owning pool worker of a persist body's
+  // bridge (copied from the request pin; -1 for one-shot slots). The persist
+  // drain/sweep consume a persist slot ONLY when owner_worker == self -- the
+  // bridge table is thread-local, so a non-owner cannot distinguish a live
+  // foreign entry from a dead one (the stranding class the routing closes).
+  int owner_worker = -1;
   // Drive generation the slot was attached in (one-shot bridges only; 0 for
   // persist). A settle reaction reaching publish under a DIFFERENT generation
   // (a late reaction from an earlier drive, drained by a later drive's pump)
@@ -1408,14 +1622,13 @@ static void EmbRpcPublishSettledSlot(EmbRpcPromiseSlot* slot) {
     // discipline: NEVER touch the slot's body-derived fields (gt/sched
     // name the owning body, which the worker may free any tick after a settle
     // -- and after a set close the body data is gone entirely), take NO
-    // mutator lock, and wake through the process-lifetime wake descriptor +
-    // the lock-free flag instead. The null checks cover the process-teardown
-    // window (the scheduler + wake descriptor are deleted at AtExit AFTER the
-    // worker joins; a settle firing after that leaves the slot queued for a
-    // process that is exiting -- the accepted never-settling-promise class).
-    g_persist_wake.store(true, std::memory_order_release);
-    if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
-      g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+    // mutator lock, and wake through the pool's wake descriptors + the
+    // per-worker lock-free flags instead (WakePersistentDriveWorkers). The
+    // helper's null-scheduler check covers the process-teardown window (the
+    // scheduler + wake descriptors are deleted at AtExit AFTER the workers
+    // join; a settle firing after that leaves the slot queued for a process
+    // that is exiting -- the accepted never-settling-promise class).
+    WakePersistentDriveWorkers();
     return;
   }
   // Wake the owning worker (one-shot; any-thread, lock-free react_queue_; the
@@ -1518,20 +1731,29 @@ EmbRpcBridgeTable() {
 
 // Batch 4 P2: reclaim DEAD persist bridge slots -- settled slots whose table
 // entry is gone (the settle-capture drop or the set-close drop already removed
-// it; the resolver will never be delivered). Runs on the persistent worker
-// only (the table is worker-local): an in-place sweep of the settled queue
-// under the leaf lock, so a stranded slot can never outlive the last set (no
-// leak per settle). Live entries (table hit -- a pass owns their delivery)
+// it; the resolver will never be delivered). Runs inside the persistent-drive
+// pool's pass section. OWNER-ROUTED (T4, plan §5.4): the table is
+// thread-local, so a persist slot whose entry lives on ANOTHER worker's table
+// is indistinguishable from a dead one here -- the sweep deletes ONLY slots
+// whose owner_worker is THIS worker AND whose table entry is gone (the owner
+// dropped its own bodies' entries at settle, so a miss here is a true dead
+// slot). Foreign persist slots are LEFT for their owners' sweeps/drains (the
+// pre-T4 whole-table sweep freed every foreign live slot as "dead" -- the
+// stranding class). An in-place sweep of the settled queue under the leaf
+// lock, so a stranded OWN slot can never outlive the last set (no leak per
+// settle). Live entries (table hit -- this worker's pass owns their delivery)
 // and one-shot slots (any !is_persist slot: its owning one-shot worker
 // delivers it) are LEFT for their owners. Deleting a slot under the leaf lock
 // follows the RunTasks teardown-drain precedent (plain delete, no V8 work).
 static void EmbRpcReclaimDeadPersistSlots() {
+  const int self = g_tls_persist_worker_index;
   std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
   auto& table = EmbRpcBridgeTable();
   for (auto it = g_emb_rpc_settled_queue.begin();
        it != g_emb_rpc_settled_queue.end();) {
     EmbRpcPromiseSlot* slot = *it;
-    if (slot->is_persist && table.find(slot->id) == table.end()) {
+    if (slot->is_persist && slot->owner_worker == self &&
+        table.find(slot->id) == table.end()) {
       it = g_emb_rpc_settled_queue.erase(it);
       g_emb_rpc_settled_len.fetch_sub(1, std::memory_order_release);
       delete slot;
@@ -2028,12 +2250,10 @@ static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
       g_emb_rpc_persist_inbox_len.fetch_add(1, std::memory_order_release);
     }
     // Persist wake: NEVER touch body-derived fields, take NO mutator lock --
-    // the process-lifetime wake descriptor + the lock-free flag (the settled-
-    // slot persist branch idiom). Null checks cover the process-teardown
-    // window.
-    g_persist_wake.store(true, std::memory_order_release);
-    if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
-      g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+    // the pool's wake descriptors + the per-worker lock-free flags (the
+    // settled-slot persist branch idiom; WakePersistentDriveWorkers carries
+    // the teardown-window null check).
+    WakePersistentDriveWorkers();
     return;
   }
   // One-shot. B5d (R9): a WAKE-capable entry (kHandler/kSerializeError/kTimer,
@@ -2125,11 +2345,20 @@ static void EmbRpcPublishGreenCall(GreenEmbRpcCallWork* w) {
 // table entry is gone (settle-capture / set-close drops already removed it;
 // the handler will never be invoked). Instance notifications have no handler
 // id: they are dead when NO persistent set is live (no pass will ever run to
-// drain them). Runs on the persistent worker only (the handler table is
-// worker-local), mirroring EmbRpcReclaimDeadPersistSlots. B5c: sweeps the
+// drain them). Runs inside the persistent-drive pool's pass section.
+// OWNER-ROUTED (T4, plan §5.4): the handler table is thread-local -- same
+// routing as EmbRpcReclaimDeadPersistSlots -- so a handler entry is deleted
+// ONLY when its affinity owner_worker is THIS worker AND the table entry is
+// gone (foreign entries are left for their owners' drains/sweeps; a
+// non-owner cannot tell a foreign live entry from a dead one). The
+// instance/timer kinds are owner-independent in their DEADNESS test (no live
+// set = dead for everyone) but their DELIVERY stays owner-routed at the pass
+// drain (the instance cache / body ctx are worker-local). Mirroring
+// EmbRpcReclaimDeadPersistSlots. B5c: sweeps the
 // PERSIST inbox -- every entry there carries persist affinity by construction
-// (publish routes on is_persist), so the sweep needs no affinity check.
+// (publish routes on is_persist).
 static void EmbRpcReclaimDeadGreenCallSlots() {
+  const int self = g_tls_persist_worker_index;
   std::lock_guard<std::mutex> lk(g_emb_rpc_persist_inbox_mtx);
   auto& table = EmbRpcHandlerTable();
   const bool no_live_sets =
@@ -2140,7 +2369,8 @@ static void EmbRpcReclaimDeadGreenCallSlots() {
     bool dead = false;
     if (w->kind == GreenEmbRpcCallWork::kHandler ||
         w->kind == GreenEmbRpcCallWork::kSerializeError) {
-      dead = table.find(w->handler_id) == table.end();
+      dead = w->affinity.owner_worker == self &&
+             table.find(w->handler_id) == table.end();
     } else {
       // kInstanceClosed / kInstanceError / kTimer (X7.6): dead when no live
       // set. An instance notification has no body to inert-mark once the last
@@ -2194,6 +2424,9 @@ static uint64_t EmbRpcRegisterHandler(v8::Isolate* green,
   e->affinity.sched = g_emb_rpc_body_ctx.sched;
   e->affinity.is_persist = g_emb_rpc_body_ctx.is_persist;
   e->affinity.set = g_emb_rpc_body_ctx.set;
+  // T4: the owner rides the registration -- the persist inbox drain / sweep
+  // route handler work by it (the handler table is thread-local).
+  e->affinity.owner_worker = g_emb_rpc_body_ctx.owner_worker;
   EmbRpcHandlerTable().emplace(id, std::move(e));
   if (g_green_driving_body != nullptr) {
     g_green_driving_body->pending_green_calls.fetch_add(
@@ -2989,8 +3222,8 @@ static void EmbRpcAttachPromiseBridge(v8::Isolate* emb,
   // Affinity gate (Batch 4 P2): the bridge needs the calling body's pinned
   // context -- one-shot needs gt+sched (the owning worker's wake target,
   // valid under the g_async_drive_active contract); persist needs the set
-  // back-reference (its reaction wakes through the process-lifetime
-  // g_persist_wake_gt and never touches body data). NO context at all -- or
+  // back-reference (its reaction wakes through the pool's per-worker wake
+  // descriptors and never touches body data). NO context at all -- or
   // a persist body whose set pin is missing -- gets the honest error,
   // thrown via the service-side error path (req->ok=false -> the trampoline
   // throws on green; NEVER GetReturnValue().Set(Exception::...) here --
@@ -3006,6 +3239,9 @@ static void EmbRpcAttachPromiseBridge(v8::Isolate* emb,
   slot->id =
       g_emb_rpc_next_bridge_id.fetch_add(1, std::memory_order_relaxed);
   slot->is_persist = req->is_persist;
+  // T4: the owner rides the pin onto the slot -- the persist drain/sweep
+  // route on it (see EmbRpcPromiseSlot::owner_worker).
+  slot->owner_worker = req->owner_worker;
   slot->drive_gen =
       req->is_persist ? 0
                       : g_emb_rpc_drive_gen.load(std::memory_order_acquire);
@@ -3056,7 +3292,16 @@ static void EmbRpcAttachPromiseBridge(v8::Isolate* emb,
 // The calling body's wake affinity (for handler-wrapper bindings + instance
 // registration notifications), copied off the request.
 static GreenEmbRpcBodyCtx EmbRpcRequestAffinity(const GreenEmbRpcRequest* req) {
-  return GreenEmbRpcBodyCtx{req->gt, req->sched, req->is_persist, req->set};
+  // T4 owner routing: owner_worker MUST ride the affinity onto the bound
+  // handler wrapper / live-object registration. The persist-inbox drain
+  // extracts ONLY entries whose affinity.owner_worker == the draining worker
+  // (the handler table is thread-local), so a binding stamped -1 strands every
+  // kHandler/kSerializeError event this body registers -- the body then waits
+  // forever on an event that never delivers (the persist event-delivery hang).
+  // One-shot bodies carry -1 here and route by gt (never filtered on owner),
+  // so this is byte-identical for them.
+  return GreenEmbRpcBodyCtx{req->gt, req->sched, req->is_persist, req->set,
+                            req->owner_worker};
 }
 
 static void EmbRpcServiceCall(v8::Isolate* emb, v8::Local<v8::Context> ctx,
@@ -3464,6 +3709,11 @@ static void EmbRpcServiceInstanceCall(v8::Isolate* emb,
 // finds the queue empty.
 static void EmbRpcServiceQueue(v8::Isolate* emb) {
   if (g_green_emb_ctx_p.IsEmpty()) return;
+  // T3 reentrancy guard (see g_tls_emb_rpc_servicing): a nested call on this
+  // thread skips service -- the outer loop owns the drain and answers every
+  // req it pops, including ones a serviced callback enqueues.
+  if (g_tls_emb_rpc_servicing) return;
+  g_tls_emb_rpc_servicing = true;
   std::lock_guard<std::mutex> svc(g_emb_rpc_service_mtx);
   while (true) {
     GreenEmbRpcRequest* req = nullptr;
@@ -3495,6 +3745,11 @@ static void EmbRpcServiceQueue(v8::Isolate* emb) {
     pthread_mutex_unlock(&req->mtx);
     pthread_cond_broadcast(&req->cv);
   }
+  // The loop's only exit is the empty-queue break above (no C++ exception
+  // path: this build runs V8 with exceptions disabled, matching every
+  // ToLocalChecked/.Check() site in this file), so the manual clear is the
+  // single-exit counterpart of the set above.
+  g_tls_emb_rpc_servicing = false;
 }
 
 // B5d (R10): guarded process._tickCallback drain. _tickCallback IS Node's
@@ -3732,6 +3987,9 @@ static bool EmbRpcRoundTrip(GreenEmbRpcRequest* req) {
   req->sched = g_emb_rpc_body_ctx.sched;
   req->is_persist = g_emb_rpc_body_ctx.is_persist;
   req->set = g_emb_rpc_body_ctx.set;
+  // T4: the owning pool worker rides the pin onto the request (and thence
+  // onto the settled slot) -- the persist drain/sweep routing key.
+  req->owner_worker = g_emb_rpc_body_ctx.owner_worker;
   {
     std::lock_guard<std::mutex> lk(g_emb_rpc_queue_mtx);
     g_emb_rpc_queue.push_back(req);
@@ -4761,6 +5019,12 @@ static void LiftEmbeddingGlobals(Isolate* embedding, Local<Context> emb_ctx,
                                  Local<Context> ctx, Isolate* wiso);
 static void CreateWorkerGreenContext(Isolate* wiso, Isolate* embedding,
                                      Local<Context> emb_ctx);
+// T2 supersede guard (defined after GreenResumeSet / g_persist_sets below):
+// true when a live persistent set has a parked or handed body riding a cached
+// worker isolate. EnsureWorkerIsolates consults it before disposing the cached
+// set -- a persistent body lives ON its isolate across ticks, so disposing one
+// under a parked body would UAF its next resume.
+static bool CachedIsolatesHavePersistentBodies();
 // Create g_worker_isolate_count per-worker green isolates (if GT_ASYNC_WORKER
 // _ISOLATES is set), each with a rooted MainContext holding the gtRead/require
 // bridge + lifted embedding globals. Runs on the embedding thread before any
@@ -4809,6 +5073,26 @@ static int EnsureWorkerIsolates(Isolate* embedding, Local<Context> emb_ctx,
     for (Isolate* wiso : g_worker_isolates)
       node::GreenEnterAlwaysAllocation(wiso);
     return count;
+  }
+
+  // T2 supersede guard: a persistent body lives ON its isolate across ticks
+  // (ownership is recorded per body at prime), so disposing the cached set
+  // while a live parked/handed body rides it would UAF the body's next resume.
+  // Supersede is therefore REFUSED while that is true -- including the
+  // GT_NO_WORKER_ISOLATE_REUSE opt-out and a GT_NUM_WORKERS change (the
+  // tester opt-out exists to compare Genesis overhead across separate runs,
+  // never to dispose live isolates): this round keeps the cached set and the
+  // count stays at the cached value -- bodies map i % count as usual, so
+  // parallelism degrades but correctness holds. g_persist_sets is main-loop
+  // state and this function runs only on the main thread (RunTasks /
+  // PersistDrive), so the scan needs no lock.
+  if (g_worker_isolate_cache_count > 0 &&
+      CachedIsolatesHavePersistentBodies()) {
+    g_worker_isolates = g_worker_isolate_cache;
+    for (Isolate* wiso : g_worker_isolates)
+      node::GreenEnterAlwaysAllocation(wiso);
+    g_worker_isolate_count = g_worker_isolate_cache_count;
+    return g_worker_isolate_cache_count;
   }
 
   // First build or superseded (GT_NUM_WORKERS changed): free the old cached set,
@@ -6366,6 +6650,13 @@ static void GreenTimerSetImpl(const FunctionCallbackInfo<Value>& args,
   affinity.is_persist =
       g_green_driving_body->drive_sched == g_persistent_drive_scheduler;
   affinity.set = g_emb_rpc_body_ctx.set;
+  // T4 owner routing: the fired kTimer publishes through the persist-inbox
+  // spine, whose drain extracts ONLY affinity.owner_worker == the draining
+  // worker. Stamping the owning worker here is what lets the owner deliver its
+  // own timer callback -- without it the expiry strands at -1 and the body
+  // waits forever on a callback that never fires (the persist-timer hang).
+  // One-shot bodies carry -1 and route by gt (never filtered on owner).
+  affinity.owner_worker = g_emb_rpc_body_ctx.owner_worker;
 
   EnsureGloopDaemon();
   if (!g_green_timer_async_armed.load(std::memory_order_acquire)) {
@@ -6755,14 +7046,17 @@ static void GreenIoExecute(uv_work_t* req) {
   // before, below) so the worker's acquire observes a stable buf/err. Guarded:
   // the non-owned fallback path never binds an owner.
   auto reactivate = [](GreenIoWork* w) {
-    // Persistent drive (Batch 2): the read's owner binding IS the persistent
-    // scheduler -- wake the global worker directly through the dedicated wake
-    // descriptor + lock-free predicate flag. No arm broadcast: the worker's
-    // pass re-checks every live set itself (plan §4 item 4).
+    // Persistent drive (Batch 2 / X8-T1): the read's owner binding IS the
+    // persistent scheduler -- wake the pool through the per-worker wake
+    // descriptors + lock-free predicate flags (WakePersistentDriveWorkers).
+    // T5 audit: the finished read lives in the OWNING body's pending_inbound,
+    // so only the owner's pass resolves it -- the broadcast sets the owner's
+    // flag (it never misses), and non-owners no-op on empty partitions. No
+    // arm broadcast: a worker's pass re-checks every live set itself (plan
+    // §4 item 4).
     if (w->owner_sched != nullptr &&
         w->owner_sched == g_persistent_drive_scheduler) {
-      g_persist_wake.store(true, std::memory_order_release);
-      w->owner_sched->ReactivateGreenThread(g_persist_wake_gt);
+      WakePersistentDriveWorkers();
       return;
     }
     if (w->owner_gt != nullptr && w->owner_sched != nullptr) {
@@ -9047,19 +9341,25 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
 // a body cannot be parked and later resumed across separate main-loop ticks, and
 // the whole drive blocks the event loop.
 //
-// The persistent path (Batch 2) moves the drive OFF the main loop onto ONE
-// global persistent-drive worker (g_persist_worker_thread):
+// The persistent path (Batch 2 / X8-T1) moves the drive OFF the main loop onto
+// a POOL of persistent-drive workers (g_persist_workers: N = min(GTNumWorkers,
+// per-worker isolate count), clamped to >=1 -- N=1 is byte-identical to the
+// historical single worker):
 //   * __drive_persist(tasks) runs each body to its first await (the leading
 //     await prime -- the ONLY green JS the main loop ever runs for a persistent
 //     body), then returns a row of caller-facing Promises IMMEDIATELY while the
-//     body is parked, and publishes the set to the worker.
-//   * The worker owns every parked body from then on: it resolves finished
+//     body is parked, and publishes the set to the pool.
+//   * The pool owns every parked body from then on: a worker resolves finished
 //     reads, dequeues conduit inbound/messages/outbound, checkpoints each body's
 //     private microtask queue, and detects settlement -- all off the main loop.
+//     T4 runs the passes CONCURRENTLY: every worker snapshots the full set list
+//     and each drives its OWN per-owner partitions of every multi-owner set
+//     (single-owner sets are skipped by non-owners); the T1 drive gate that
+//     used to serialize the pass section is removed (see its preamble).
 //   * Wake sources (read completion on a libuv pool thread, feed/drain/close/
-//     abort arm callbacks on the main loop, bridged-Promise reactions) store the
-//     lock-free g_persist_wake flag and Reactivate the dedicated process-
-//     lifetime wake descriptor, un-parking the worker's
+//     abort arm callbacks on the main loop, bridged-Promise reactions) raise
+//     EVERY worker's lock-free wake flag and Reactivate its wake descriptor
+//     (WakePersistentDriveWorkers), un-parking any parked worker's
 //     WaitForReactivationWithPred.
 //   * Settle hand-off: on settlement the worker captures the body's settle value
 //     into a thread-crossable GreenIR tree (+ faithful-Error name/message) on
@@ -9071,11 +9371,13 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
 //     the embedding isolate.
 //   * Set-done: when every body is resolved and freed, the worker signals
 //     all_done; the settle cb runs PersistReleaseSet (drive-count, arm-list
-//     bookkeeping) and closes both uv handles. The last close cb deletes the set.
-//     When the last set is gone the worker parks; it is joined at process
-//     teardown (StopPersistentDriveWorkerOnExit) and never keeps the process
-//     alive by itself (plain std::thread parked on the scheduler cv; only the
-//     per-set ref'd uv handles -- preserved as before -- can).
+//     bookkeeping) and closes both uv handles. The last close cb RETIRES the
+//     set (T4); a worker burst's retire sweep deletes it once the set's
+//     lifetime pin has drained. When the last set is gone every worker parks;
+//     ALL are joined at process teardown (StopPersistentDriveWorkerOnExit) and
+//     never keep the process alive by themselves (plain std::threads parked on
+//     the scheduler cv; only the per-set ref'd uv handles -- preserved as
+//     before -- can).
 //   * GC-safe between turns: AlwaysAllocate is armed only around a single pass
 //     and released while bodies are parked (no body is mid-write then), so the
 //     green heap collects between ticks. Every parked-body root is a durable
@@ -9083,11 +9385,17 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
 //     resolver (each read's green_resolver_p), the async closure (data->fn_p),
 //     and the context/microtask queue (data->context_p / data->body_mq_p) -- so
 //     they survive the GC window.
-//   * Serial-vs-parallel is preserved structurally: the persistent path drives
-//     serially on the ONE worker; the coarse g_green_mutator_lock serializes it
-//     against the main loop's prime (and against one-shot drive workers, which
-//     take the same lock per body in shared-heap mode), so at most one mutator
-//     ever touches the green heap.
+//   * Serial-vs-parallel is preserved structurally (T4 shape): the persistent
+//     path drives PARALLEL across the pool -- N workers pass the same set
+//     concurrently, each on its own per-owner partitions (disjoint vector
+//     writes; no shared pass state). Mutual exclusion that REMAINS: the
+//     conditional g_green_mutator_lock serializes green JS on SHARED isolates
+//     against the main loop's prime and the one-shot drive workers (per-body,
+//     shared-heap / N==1 shapes keep it byte-identical to the historical
+//     single-worker serial drive); bodies riding a per-worker isolate THIS
+//     worker own skip it structurally (one mutator per isolate -- T3); and
+//     prime / batch / M2Probe windows exclude passes structurally
+//     (GreenHandleWindowOpen/ClosePasses + GreenWindowPassGuard).
 // ====================================================================
 
 // Per-set persistent state, kept alive across the ticks a body is parked until
@@ -9095,12 +9403,38 @@ Local<Array> RunTasks(Isolate* isolate, Local<Context> ctx, Local<Array> tasks,
 // Lifetime: created by PersistDrive (main), published to the worker mirror list
 // (g_persist_worker_mtx) AND registered in g_persist_sets (main); freed by the
 // final handle close callback once BOTH uv handles are closed on the main loop.
-// Ownership after publish: parked/handed/resolve_q and the accounting counters
-// are WORKER-only; the main loop touches only the two uv handles (their cbs) and
-// the g_persist_sets registry for bookkeeping.
+// Ownership after publish: parked/handed/resolve_q are WORKER-only (the drive
+// gate admits one worker to the pass section at a time; T2 splits the parked
+// bodies by owner within that gate); completed_count is N-owner (atomic,
+// fetch_add-elected set-done). The main loop touches only the two uv handles
+// (their cbs) and the g_persist_sets registry for bookkeeping.
 struct GreenResumeSet {
-  std::vector<GreenCallData*> parked;   // worker-only: bodies still awaiting a resume
-  std::vector<GreenCallData*> handed;   // worker-only: settled bodies awaiting caller resolve + free
+  // T4 per-owner partitions (plan §5.4): parked[i] / handed[i] hold the set's
+  // bodies owned by pool worker i (GreenCallData::drive_owner_worker, fixed at
+  // prime -- owner = isolate index % N, so every body maps to exactly one
+  // partition). Each partition is mutated ONLY by its owner worker, and only
+  // inside a short critical section under part_mtx[i] (snapshot at pass start,
+  // bulk rebuild + handed accounting at pass end) -- never held across body
+  // execution, an RPC, or any leaf lock. The main thread's supersede-guard
+  // scan reads the partitions under the same mutex. n==1 sets carry
+  // single_owner so non-owner workers skip the set WITHOUT touching any
+  // partition (the T2b single-owner fact); n>1 sets span owners and rely on
+  // the per-partition isolation (no shared vector, no lost update: each
+  // owner's snapshot/rebuild cycle touches only its own partition).
+  std::vector<std::vector<GreenCallData*>> parked;
+  std::vector<std::vector<GreenCallData*>> handed;
+  // Sized at prime (make_unique<mutex[]>); std::mutex is neither copyable nor
+  // movable, so a vector<mutex> is not usable here (libc++ resize/ctor static
+  // asserts). Indexed [0, pool N); every partition has exactly one owner.
+  std::unique_ptr<std::mutex[]> part_mtx;
+  // n==1 sets: the one owning worker (-1 = multi-owner / not yet sized).
+  int single_owner = -1;
+  // T4 set-lifetime pin count (GreenSetPassPin): in-flight passes pin their
+  // set AFTER revalidating it against the worker mirror list. The retire
+  // sweep deletes a closed set only at pass_refs == 0, so a stale-snapshot
+  // worker can never touch a deleted set (the gate used to serialize this
+  // away; concurrent passes need the explicit pin).
+  std::atomic<int> pass_refs{0};
   std::vector<Isolate*> gc_isos;        // isolates whose GC-free window each pass toggles
   uv_async_t arm;                        // main-loop wake handle (feed/drain/close/abort -> worker)
   uv_async_t settle;                     // main-loop settle hand-off (caller resolve + set-done)
@@ -9119,10 +9453,77 @@ struct GreenResumeSet {
   std::atomic<bool> all_done{false};
   // Both handles closed -> the last close cb deletes the set.
   std::atomic<int> close_count{2};
-  // Worker-only completion accounting.
+  // Completion accounting. total_bodies is written exactly once at set creation
+  // (before the set is published to the workers under g_persist_worker_mtx) and
+  // read-only afterwards -- a plain int is safe under that happens-before.
+  // completed_count is N-owner accounted (T2): once passes are ownership-split,
+  // whichever worker frees the LAST body flips set-done, and the fetch_add's
+  // unique return value elects exactly that one worker -- the flip is
+  // exactly-once without relying on the drive gate. Atomics rather than a
+  // per-set mutex: the increment site (handed accounting) runs lock-free by
+  // design ("No V8 API runs here"), and a new mutex would add lock-order
+  // surface under the gate/pass state for no benefit.
   int total_bodies = 0;
-  int completed_count = 0;
+  std::atomic<int> completed_count{0};
 };
+
+// T4 set-lifetime pin (plan §5.4): a persistent pass pins its set AFTER
+// revalidating it against the worker mirror list, and holds the pin for the
+// whole pass. REVALIDATION is the liveness proof: rs in the mirror list =>
+// set-done has not run => the close chain cannot have started (it follows the
+// erase) => the set is alive AND the retire sweep cannot delete it (it waits
+// for pass_refs == 0). Without the pin, a worker whose loop-top snapshot
+// predates a set's completion could pass a DELETED set once passes went
+// concurrent (the gate used to make that window unreachable; concurrent
+// passes -- and a pass that blocks on another set's partition mutex or an RPC
+// -- widen it to the whole delete chain). A stale pin holder's pass runs to
+// completion on a still-alive set whose bodies are all freed (parked/handed
+// empty) -> the entry check returns false; the pin then drains and the next
+// sweep frees the set.
+struct GreenSetPassPin {
+  GreenResumeSet* rs;
+  bool pinned;
+  explicit GreenSetPassPin(GreenResumeSet* set) : rs(set), pinned(false) {
+    std::lock_guard<std::mutex> lk(g_persist_worker_mtx);
+    for (GreenResumeSet* s : g_persist_sets_worker)
+      if (s == rs) {
+        pinned = true;
+        break;
+      }
+    if (pinned) rs->pass_refs.fetch_add(1, std::memory_order_acq_rel);
+  }
+  ~GreenSetPassPin() {
+    if (pinned) rs->pass_refs.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  GreenSetPassPin(const GreenSetPassPin&) = delete;
+  GreenSetPassPin& operator=(const GreenSetPassPin&) = delete;
+};
+
+// T4 retire sweep: delete the sets whose close chain completed AND whose
+// lifetime pin drained (see g_persist_retired_sets). Runs in every worker
+// burst (inside the GC section -- a deleted set is quiescent: no pass can
+// reach it, the mirror/main lists dropped it at set-done) and once at
+// teardown (force: every worker is joined, so every pin has drained). The
+// collect-then-delete split keeps g_persist_worker_mtx free of the set
+// destructors (plain members -- vectors, unlocked mutexes, atomics, closed
+// uv handles -- no locks taken, but no reason to hold the mutex across them).
+static void SweepRetiredPersistSets(bool force) {
+  std::vector<GreenResumeSet*> done;
+  {
+    std::lock_guard<std::mutex> lk(g_persist_worker_mtx);
+    for (auto it = g_persist_retired_sets.begin();
+         it != g_persist_retired_sets.end();) {
+      GreenResumeSet* rs = *it;
+      if (force || rs->pass_refs.load(std::memory_order_acquire) == 0) {
+        done.push_back(rs);
+        it = g_persist_retired_sets.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (GreenResumeSet* rs : done) delete rs;
+}
 
 // Live persistent sets, in insertion order (main-loop bookkeeping: set-done
 // erases here; the final handle close cb deletes). Raw pointers -- the worker
@@ -9130,6 +9531,47 @@ struct GreenResumeSet {
 // both until close_count hits 0. PersistSendArms (pool thread) touches
 // g_persist_arms, not this.
 static std::vector<GreenResumeSet*> g_persist_sets;
+
+// T2b distribution (Fix B): process-lifetime set-sequence counter. Every
+// PersistDrive call draws one distribution base for its set (set_base = seq %
+// isolate count), so CONCURRENT n=1 conduit spawns -- each __drive_persist
+// call carries exactly ONE task (lib spawnConduit builds tasks = [[body, ...]])
+// -- land on different worker isolates/workers instead of piling onto isolate
+// 0 (which a plain per-call i % count assignment would do, collapsing the pool
+// to serial for the reference workload). PersistDrive runs only on the main
+// loop thread -- the same discipline as g_persist_sets above -- so a plain
+// int needs no lock.
+static int g_persist_set_seq = 0;
+
+// T2 supersede guard body: scans every live set's parked AND handed bodies for
+// one riding a cached worker isolate. Parked bodies run green JS on their
+// isolate on every resume (a disposed isolate = UAF); handed bodies are kept
+// conservatively -- their async teardown window still references the body data
+// rooted there. g_persist_sets is main-loop state (mutated exclusively on the
+// main thread), but the T4 per-owner partitions are mutated by their owner
+// workers under part_mtx[i] -- the scan takes each partition mutex in turn so
+// it can never observe a half-rebuilt vector. The scan is read-only and takes
+// no other lock under a partition mutex, so it cannot deadlock against a
+// worker blocked on RPC service (the owner's part_mtx sections are short and
+// RPC-free by construction).
+static bool CachedIsolatesHavePersistentBodies() {
+  auto rides_cached = [](GreenCallData* d) {
+    if (d->isolate == nullptr) return false;
+    for (Isolate* wiso : g_worker_isolate_cache)
+      if (wiso == d->isolate) return true;
+    return false;
+  };
+  for (GreenResumeSet* rs : g_persist_sets) {
+    for (size_t i = 0; i < rs->parked.size(); i++) {
+      std::lock_guard<std::mutex> lk(rs->part_mtx[i]);
+      for (GreenCallData* d : rs->parked[i])
+        if (rides_cached(d)) return true;
+      for (GreenCallData* d : rs->handed[i])
+        if (rides_cached(d)) return true;
+    }
+  }
+  return false;
+}
 
 // Broadcast an async wake to every drive still registered to receive one. Called
 // from a libuv pool thread on read completion (GreenIoExecute); briefly takes
@@ -9198,25 +9640,70 @@ static void PersistResolveCallerFromIR(GreenCallData* d) {
   d->caller_resolved.store(true, std::memory_order_release);
 }
 
-// Live reentrancy depth of the cooperative drive pass and its historical max.
-// The pass runs on the persistent-drive worker (Batch 2) and is structurally
-// never nested (one worker, sequential passes); the probe stays a liveness
-// assertion that the drive layer exists and does not re-enter. Atomic because
-// the worker increments it while the main loop reads it off __drive_depth_probe.
-static std::atomic<int> g_green_drive_depth{0};
+// Per-OS-thread reentrancy depth of the cooperative drive pass, and the
+// historical max of ANY thread's depth. The pass runs on the persistent-drive
+// worker pool (Batch 2 / X8-T1); T4's gateless pool runs up to N CONCURRENT
+// passes (one per worker), so a single GLOBAL counter would legitimately range
+// 1..N and could not tell concurrency from nesting (and a nested pass on an
+// idle-rich thread could hide under N). The depth is therefore THREAD-LOCAL:
+// each worker runs one pass at a time, so its own depth is 0..1, and
+// g_green_drive_max_depth (the max across threads) is the exact NESTING
+// detector -- a value above 1 means one thread re-entered drive from inside
+// itself (structurally impossible; the gates assert max_depth <= 1). The max
+// stays a process-global atomic (every worker updates it; the main loop reads
+// it off the probe); the per-thread depth is thread_local (only its own thread
+// touches it -- the increment/decrement pair brackets one pass on one thread).
+static thread_local std::atomic<int> g_tls_green_drive_depth{0};
 static std::atomic<int> g_green_drive_max_depth{0};
 
-// One drive pass over a parked set, run on the GLOBAL persistent-drive worker
-// (Batch 2): resolve every finished gtRead into its body's own queue, dequeue
-// conduit inbound/messages/outbound, and checkpoint each body's private queue to
-// run the resumed continuations. A body that settles is captured into its
-// GreenIR settle hand-off and moved to the set's handed list; the rest stay
-// parked. AlwaysAllocate is held only for this pass and released afterwards so
-// GC runs while bodies are parked (no mutator is live then). Returns true when
-// the pass did work -- the worker loop re-parks only on a no-progress pass with
-// no wake flag set.
-static bool PersistentDriveSetPass(GreenResumeSet* rs) {
-  if (rs->parked.empty() && rs->handed.empty()) return false;
+// One drive pass over a parked set, run on a persistent-drive pool worker
+// (Batch 2 / X8-T1): resolve every finished gtRead into its body's own queue,
+// dequeue conduit inbound/messages/outbound, and checkpoint each body's
+// private microtask queue to run the resumed continuations. A body that
+// settles is captured into its GreenIR settle hand-off and moved to the set's
+// handed list; the rest stay parked. AlwaysAllocate is held only for this pass
+// and released afterwards so GC runs while bodies are parked (no mutator is
+// live then). The per-body mutator lock is CONDITIONAL (T3, plan §5.3): it is
+// skipped for bodies riding a per-worker isolate this worker owns (single-
+// owner entry -- see the lock site) and kept for the shared-green / N==1
+// fallback shapes. GC requests from the main loop coordinate through the
+// stop-the-world handshake (g_persist_gate_section_count), which quiesces the
+// whole gate section -- including this pass's window release -- before a
+// foreground drain runs. Returns true when the pass did work -- the worker
+// loop re-parks only on a no-progress pass with no wake flag set.
+//
+// T4 ownership split + gateless concurrency (plan §5.2/§5.4): worker_index
+// identifies the calling pool worker and drives ONLY its own per-owner
+// partitions rs->parked[worker_index] / rs->handed[worker_index] (owner
+// recorded at prime: j = (set_base + i) % count, owner = j % pool N;
+// shared-green bodies have worker 0 as their DEFINED owner). The partitions
+// are the ownership filter -- structural, not per-body: prime distributes
+// bodies by drive_owner_worker and only the owner mutates its own partition,
+// so N workers pass the SAME set concurrently with disjoint vector writes.
+// The T1 drive gate is REMOVED: set lifetime rides GreenSetPassPin (below),
+// the thread-local table drains/sweeps ride owner routing, and the set-done
+// sweep runs on the electing worker's own tables (belt-and-suspenders,
+// unchanged). completed_count is N-owner accounted (atomic + fetch_add-
+// elected set-done flip -- counts BODIES, not partitions).
+static bool PersistentDriveSetPass(GreenResumeSet* rs, int worker_index) {
+  // T4 set-lifetime pin (plan §5.4): revalidate the set against the worker
+  // mirror list and pin it for the whole pass -- a stale-snapshot worker
+  // must never pass a set the close chain is deleting (the drive gate used
+  // to serialize that window away). GreenSetPassPin carries the liveness
+  // proof. A failed pin means set-done already ran: skip the set.
+  const GreenSetPassPin pin(rs);
+  if (!pin.pinned) return false;
+  // T4 entry check, per-partition: a pass whose parked AND handed partitions
+  // are both empty did no work and must not report progress. (A multi-owner
+  // set whose partition is empty FOR THIS worker returns here -- other
+  // owners drive the rest. A single-owner set never reaches a non-owner
+  // worker at all: the worker loop skips it on rs->single_owner.)
+  std::vector<GreenCallData*> parked_snap;
+  {
+    std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+    parked_snap = rs->parked[worker_index];
+    if (parked_snap.empty() && rs->handed[worker_index].empty()) return false;
+  }
   // Handle-scope window defer (Batch 3 fix): a pass must never run green JS
   // while a RunTasks/M2Probe window may hold the per-worker handle-scope flag
   // ON -- see GreenHandleWindowOpen. The guard waits WITHOUT
@@ -9224,10 +9711,13 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
   // while deferred would stall their joins forever) and registers the pass so
   // an open window drains it instead.
   GreenWindowPassGuard window_guard;
-  // Reentrancy probe: the worker runs passes sequentially, so depth must stay
-  // exactly 1; >1 would mean a nested drive (structurally impossible now).
+  // Reentrancy probe: per-thread depth (each worker runs one pass at a time,
+  // so this thread's depth is 0..1); g_green_drive_max_depth records the max
+  // across threads -- a value above 1 would mean a NESTED drive (one pass
+  // re-entering drive from inside another -- structurally impossible).
   {
-    int depth = g_green_drive_depth.fetch_add(1, std::memory_order_relaxed) + 1;
+    int depth =
+        g_tls_green_drive_depth.fetch_add(1, std::memory_order_relaxed) + 1;
     int prev_max = g_green_drive_max_depth.load(std::memory_order_relaxed);
     if (depth > prev_max)
       g_green_drive_max_depth.store(depth, std::memory_order_relaxed);
@@ -9235,11 +9725,32 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
   bool progressed = false;
   for (Isolate* iso : rs->gc_isos) node::GreenEnterAlwaysAllocation(iso);
   std::vector<GreenCallData*> still;
-  for (GreenCallData* d : rs->parked) {
+  // T4: parked_snap is THIS worker's partition -- the ownership filter is
+  // structural now (prime distributes by drive_owner_worker; only the owner
+  // mutates its own partition), so every body here is this worker's.
+  for (GreenCallData* d : parked_snap) {
     if (d->async_settled) continue;
-    // Serialize green JS against the main loop's prime and one-shot drive
-    // workers: at most one mutator ever touches the green heap.
-    ScopeMut mutator(&g_green_mutator_lock);
+    // T3 conditional mutator lock (plan §5.3, porting the batch path's rule
+    // at DriveGreenAsyncBodiesParallel's per-body ScopeMut): SKIP the coarse
+    // lock when this body rides a per-worker isolate THIS worker owns. The
+    // owner partition above already guarantees drive_owner_worker ==
+    // worker_index, and the prime-recorded drive_per_worker_isolate flag
+    // records "d->isolate ∈ g_worker_isolates" (workers cannot safely re-read
+    // that main-thread vector). Single-owner isolate -> no shared-isolate
+    // entry -> the isolate's GlobalHandles/microtask/promise roots have
+    // exactly one mutator (this worker) -> the lock would be pure contention.
+    // The other green-JS entrants are excluded structurally, not by the lock:
+    // prime opens the handle window around its prime loop (PersistDrive),
+    // batch/M2Probe drives hold the same window (passes defer at
+    // GreenWindowPassGuard), and the foreground GC drain runs the
+    // stop-the-world handshake in GreenForegroundDrainGate. Pool N == 1 keeps
+    // the lock (and so do the shared-green shapes -- drive_per_worker_isolate
+    // false): those fallbacks stay byte-identical to the historical
+    // single-worker serial drive, where the lock is redundant anyway (no
+    // concurrency to unlock) but its exclusion roles are the proven baseline.
+    const bool owns_green_iso =
+        d->drive_per_worker_isolate && g_persist_worker_count > 1;
+    ScopeMut mutator(owns_green_iso ? nullptr : &g_green_mutator_lock);
     Isolate* iso = d->isolate;
     bool settled = false;
     bool rejected = false;
@@ -9259,13 +9770,22 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       // bridge drain) carries the right identity. Coherent scheme -- mirrors
       // the LEGACY persistent reaction branch: gt/sched are pinned for
       // completeness, but the persist settle reaction IGNORES them and wakes
-      // through the process-lifetime g_persist_wake_gt (body data may be
-      // freed any tick after a settle; the wake descriptor never is). The set
-      // back-reference rides along for the trampoline's table-entry stamp.
+      // through the pool's per-worker wake descriptors (body data may be
+      // freed any tick after a settle; the wake descriptors never are). The
+      // set back-reference rides along for the trampoline's table-entry stamp.
       // Restored after the checkpoint, next to g_green_driving_body.
+      // T4 seam: this pin is where the owning pool worker's index will ride
+      // along (GreenEmbRpcBodyCtx gains the worker index), so a settled RPC's
+      // drain is routed to -- and only executed by -- the owning worker. The
+      // bridge / handler / instance tables below are THREAD_LOCAL, so a
+      // persist slot drained on a thread whose table lacks its entry is
+      // indistinguishable from a dead one there -- T4's owner routing (the
+      // stamp below) is what makes "the draining worker owns the entry" a
+      // guarantee: the ownership filter above admits only the owner's bodies
+      // to this loop, so worker_index IS the owner here.
       const GreenEmbRpcBodyCtx prior_body_ctx = g_emb_rpc_body_ctx;
       g_emb_rpc_body_ctx =
-          GreenEmbRpcBodyCtx{d->gt, d->drive_sched, true, rs};
+          GreenEmbRpcBodyCtx{d->gt, d->drive_sched, true, rs, worker_index};
 
       std::vector<GreenIoWork*> finished;
       std::vector<std::unique_ptr<GreenIoWork>> still_reads;
@@ -9363,42 +9883,49 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       // -> outbound -> PerformCheckpoint, so a settle resolution and a feed
       // delivery that both landed while the body was parked are BOTH resolved
       // before this body's checkpoint resumes it -- deterministic per-pass
-      // semantics, NOT cross-queue arrival-order interleaving. Pop under the
-      // LEAF lock into a local vector, all V8 work outside it (msgs_mtx
-      // discipline; this pass already holds the mutator lock and settled_mtx
-      // stays a leaf -- it never takes the mutator lock or any other lock --
-      // so the mutator->settled order stays acyclic). Delivery is worker-local:
-      // this ONE worker drives every persist body, so every live persist
-      // bridge id is in THIS worker's table; a one-shot slot (!is_persist) is
-      // requeued for its owner (P1's rule), and a dead persist slot -- whose
-      // entry the settle-capture or set-close drop already removed -- is freed
-      // here (the global persist-bridge counter moved at the entry's terminal
-      // event, not here). The await continuation runs at the checkpoint below
-      // (existing scheduler machinery -- no new park/wait).
+      // semantics, NOT cross-queue arrival-order interleaving. Extract under
+      // the LEAF lock into a local vector, all V8 work outside it (msgs_mtx
+      // discipline; settled_mtx stays a leaf -- it never takes the mutator
+      // lock (conditional since T3) or any other lock -- so no order edge
+      // involves it). Delivery is
+      // OWNER-ROUTED (T4, plan §5.4): under the leaf lock this walk extracts
+      // ONLY the persist slots whose owner_worker is THIS worker, preserving
+      // their relative order; every other slot stays in the queue IN PLACE --
+      // one-shot slots for the one-shot drain (which requeues persist slots
+      // back, P1's rule mirrored), foreign persist slots for their owners
+      // (their own drain extracts them). In-place extraction -- no pop/requeue
+      // churn, no order reversal -- is safe because each side consumes only
+      // its own: a foreign persist slot can NEVER be mistaken for a dead one
+      // here (the stranding class T4 closes; pre-T4 the whole-queue pop freed
+      // every foreign live slot as "dead"). An extracted slot whose table
+      // entry is gone is dead -- the settle-capture / set-close drop removed
+      // it ON THIS WORKER (the owner drops its own bodies' entries at
+      // settle) -> freed (the global persist-bridge counter moved at the
+      // entry's terminal event, not here). The await continuation runs at the
+      // checkpoint below (existing scheduler machinery -- no new park/wait).
       {
         std::vector<EmbRpcPromiseSlot*> local;
         {
           std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
-          while (!g_emb_rpc_settled_queue.empty()) {
-            local.push_back(g_emb_rpc_settled_queue.front());
-            g_emb_rpc_settled_queue.pop_front();
-            g_emb_rpc_settled_len.fetch_sub(1, std::memory_order_release);
+          for (auto it = g_emb_rpc_settled_queue.begin();
+               it != g_emb_rpc_settled_queue.end();) {
+            EmbRpcPromiseSlot* slot = *it;
+            if (slot->is_persist && slot->owner_worker == worker_index) {
+              local.push_back(slot);
+              it = g_emb_rpc_settled_queue.erase(it);
+              g_emb_rpc_settled_len.fetch_sub(1, std::memory_order_release);
+            } else {
+              ++it;
+            }
           }
         }
         for (EmbRpcPromiseSlot* slot : local) {
           auto& table = EmbRpcBridgeTable();
           auto it = table.find(slot->id);
           if (it == table.end()) {
-            if (!slot->is_persist) {
-              // One-shot slot: requeue at the front for its owner.
-              std::lock_guard<std::mutex> lk(g_emb_rpc_settled_mtx);
-              g_emb_rpc_settled_queue.push_front(slot);
-              g_emb_rpc_settled_len.fetch_add(1, std::memory_order_release);
-              continue;
-            }
             // Dead persist slot (entry dropped at settle capture / set
-            // close): free it. No counter move -- the entry's terminal event
-            // already decremented g_emb_rpc_persist_bridges.
+            // close on this owner): free it. No counter move -- the entry's
+            // terminal event already decremented g_emb_rpc_persist_bridges.
             delete slot;
             continue;
           }
@@ -9522,28 +10049,41 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
 
       // Batch 5a / B5c: drain the PERSIST inbox (the persist mirror of the
       // one-shot drain step; §2.5 fixed order: reads -> inbound -> bridges ->
-      // in_msgs -> GREEN_CALLS -> outbound -> checkpoint). This ONE worker
-      // drives every persist body, so every live persist handler id is in
-      // THIS worker's table, and the inbox carries ONLY persist-affinity
-      // entries by construction (publish routes on is_persist) -- no requeue
-      // branch, no foreign entries to hand back. A dead persist entry --
-      // whose handler the settle-capture or set-close drop already removed --
-      // is freed here. The inbox len atomic is the queue count: moved at
-      // push, at this pop, and at the worker-loop reclaim sweep -- exactly
-      // once per entry's journey out of the inbox (the pass drain and the
-      // reclaim sweep are the only two freeing sites, each deleting its
-      // entry exactly once). Leaf-lock pop, all V8 work outside it: the pass
-      // holds the mutator lock and nothing ever takes the mutator lock under
-      // the leaf (the mutator->inbox-leaf order stays acyclic).
+      // in_msgs -> GREEN_CALLS -> outbound -> checkpoint). OWNER-ROUTED
+      // (T4, plan §5.4): under the leaf lock this walk extracts ONLY the
+      // entries whose affinity owner_worker is THIS worker, preserving their
+      // relative order; foreign entries stay IN PLACE for their owners'
+      // drains. That is what makes "the handler id is in THIS worker's
+      // table" a sound test again (the handler table is thread-local: a
+      // foreign live entry is indistinguishable from a dead one to a
+      // non-owner -- pre-T4 the whole-queue pop freed every foreign live
+      // entry as "dead", stranding the body). The inbox carries ONLY
+      // persist-affinity entries by construction (publish routes on
+      // is_persist), and the pass's ownership filter guarantees every
+      // extracted entry's body is one of THIS worker's. A dead persist entry
+      // -- whose handler the settle-capture or set-close drop already removed
+      // ON THIS OWNER -- is freed here. The inbox len atomic is the queue
+      // count: moved at push, at this extraction, and at the worker-loop
+      // reclaim sweep -- exactly once per entry's journey out of the inbox
+      // (the pass drain and the reclaim sweep are the only two freeing
+      // sites, each deleting its entry exactly once). Leaf-lock extract, all
+      // V8 work outside it: nothing ever takes the mutator lock (conditional
+      // since T3) or any other lock under the leaf (the order stays acyclic).
       {
         std::vector<GreenEmbRpcCallWork*> local;
         {
           std::lock_guard<std::mutex> lk(g_emb_rpc_persist_inbox_mtx);
-          while (!g_emb_rpc_persist_inbox.empty()) {
-            local.push_back(g_emb_rpc_persist_inbox.front());
-            g_emb_rpc_persist_inbox.pop_front();
-            g_emb_rpc_persist_inbox_len.fetch_sub(1,
-                                                  std::memory_order_release);
+          for (auto it = g_emb_rpc_persist_inbox.begin();
+               it != g_emb_rpc_persist_inbox.end();) {
+            GreenEmbRpcCallWork* w = *it;
+            if (w->affinity.owner_worker == worker_index) {
+              local.push_back(w);
+              it = g_emb_rpc_persist_inbox.erase(it);
+              g_emb_rpc_persist_inbox_len.fetch_sub(1,
+                                                    std::memory_order_release);
+            } else {
+              ++it;
+            }
           }
         }
         for (GreenEmbRpcCallWork* w : local) {
@@ -9562,15 +10102,24 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
             // Pin g_green_driving_body to the OWNER body for the invocation
             // window (a handler that registers another handler or bridges a
             // Promise attributes to the body that owns it). The owner is in
-            // rs->parked while its handler entry is live (the settle-capture
-            // drop removed the entry at settle); a missing owner still
-            // delivers -- the entry's own ctx rides the handler entry.
+            // its parked partition while its handler entry is live (the
+            // settle-capture drop removed the entry at settle); a missing
+            // owner still delivers -- the entry's own ctx rides the handler
+            // entry.
+            // T4: the owner body (if still parked) is in THIS worker's
+            // partition -- the extracted entry is owner-routed
+            // (affinity.owner_worker == self) and its handler was registered
+            // under this owner's pinned body ctx. Scan under part_mtx (leaf;
+            // no other lock is held in the drain's V8-work phase).
             GreenCallData* owner = nullptr;
-            for (GreenCallData* bd : rs->parked)
-              if (bd->gt == w->affinity.gt) {
-                owner = bd;
-                break;
-              }
+            {
+              std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+              for (GreenCallData* bd : rs->parked[worker_index])
+                if (bd->gt == w->affinity.gt) {
+                  owner = bd;
+                  break;
+                }
+            }
             v8::Isolate* eiso = hit->second->iso;
             auto deliver = [&]() {
               GreenCallData* const prior_drv = g_green_driving_body;
@@ -9588,17 +10137,24 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
           } else if (w->kind == GreenEmbRpcCallWork::kTimer) {
             // X7.6: a fired green timer under a persistent set -- claim the
             // registry work and invoke its callback (handler-throw idiom).
-            // The owner is in rs->parked while its timer work is live (the
-            // settle-capture drop cancelled every timer at settle); a missing
-            // owner still delivers -- the work's own ctx rides the registry
-            // entry. An unknown id (cleared, or consumed by a settle /
+            // The owner is in its parked partition while its timer work is
+            // live (the settle-capture drop cancelled every timer at settle);
+            // a missing owner still delivers -- the work's own ctx rides the
+            // registry entry. An unknown id (cleared, or consumed by a settle /
             // set-close cancel) is a no-op -- not progress.
+            // T4: same owner-routed partition scan as the handler branch
+            // above (the timer's owner body, if still parked, is in THIS
+            // worker's partition; settle-capture cancelled every timer at
+            // settle, so a live timer implies a live parked owner).
             GreenCallData* owner = nullptr;
-            for (GreenCallData* bd : rs->parked)
-              if (bd->gt == w->affinity.gt) {
-                owner = bd;
-                break;
-              }
+            {
+              std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+              for (GreenCallData* bd : rs->parked[worker_index])
+                if (bd->gt == w->affinity.gt) {
+                  owner = bd;
+                  break;
+                }
+            }
             if (!GreenTimerDeliver(w->timer_id, iso, owner)) {
               delete w;
               continue;
@@ -9841,8 +10397,13 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       // Hand off to main under the set's handoff mutex: push the body onto
       // resolve_q and dedup the settle send. Both this push and the settle cb's
       // swap+clear run under handoff_mtx, so a push racing the cb can never lose
-      // its notification.
-      rs->handed.push_back(d);
+      // its notification. T4: the body lands in THIS worker's handed
+      // partition -- part_mtx is a leaf (never nested with handoff_mtx, which
+      // is taken separately right below, nor with any other lock).
+      {
+        std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+        rs->handed[worker_index].push_back(d);
+      }
       bool need_send = false;
       {
         std::lock_guard<std::mutex> lk(rs->handoff_mtx);
@@ -9856,14 +10417,25 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
       still.push_back(d);
     }
   }
-  rs->parked.swap(still);
+  {
+    // T4: rebuild THIS worker's parked partition (leaf lock; the other
+    // owners' partitions are untouched -- each is rebuilt by its own owner
+    // in its own pass, so no lost update: snapshot/rebuild cycles are
+    // per-partition and partition-disjoint).
+    std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+    rs->parked[worker_index].swap(still);
+  }
   // Burst re-drain: a parked body whose conn.read() endpoint still holds
   // buffered chunks (fed faster than consumed, so several feeds coalesced into
   // one wake) is re-passed on the next worker iteration -- one chunk batch per
   // iteration, FIFO, no spin (each re-pass dequeues at least one chunk, so the
   // flag keeps the worker looping instead of parking).
   if (!progressed) {
-    for (GreenCallData* d : rs->parked) {
+    // T4: the rebuilt partition is this worker's own -- no ownership filter
+    // (the partition IS the filter). Lock-free read: only the owner mutates
+    // parked[worker_index], and this worker just finished being its only
+    // mutator this pass.
+    for (GreenCallData* d : rs->parked[worker_index]) {
       if (d->async_settled) continue;
       for (auto& w : d->pending_inbound)
         if (ConduitPeekInbound(w->endpoint_id)) { progressed = true; break; }
@@ -9875,9 +10447,25 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
   // main has resolved its caller Promise (the caller_resolved ack). No V8 API
   // runs here -- flag reads, frees, and worker-side Persistent disposal only --
   // so no mutator lock or isolate scope is taken.
+  // T2/T4 N-owner accounting: the fetch_add's unique return value elects
+  // exactly one freer -- the one that observes the LAST BODY -- to run
+  // set-done, so the flip is exactly-once across all owners (the election
+  // counts BODIES, not partitions). T4 partitioning: only the OWNING worker
+  // frees its own handed bodies (settle capture lands them here), so the
+  // swap-out/drain/swap-back cycle below touches only handed[worker_index]
+  // -- no cross-worker vector write, and the freer-of-a-body is always its
+  // owner (every member is already Reset at settle, so the free itself is
+  // owner-independent -- the partitioning just keeps the VECTOR writes
+  // partition-disjoint).
+  bool freed_last_body = false;
   {
+    std::vector<GreenCallData*> handed_drain;
+    {
+      std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+      handed_drain.swap(rs->handed[worker_index]);
+    }
     std::vector<GreenCallData*> kept;
-    for (GreenCallData* d : rs->handed) {
+    for (GreenCallData* d : handed_drain) {
       // Orphan reads (a fire-and-forget gtRead submitted before settle): the
       // body is gone, so a finished read is freed WITHOUT resolving (its
       // resolver is dead); an unfinished read stays queued until its completion
@@ -9900,21 +10488,29 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
         if (d->gt != nullptr) { delete d->gt; d->gt = nullptr; }
         delete d;  // every remaining member is already Reset (green by the
                    // worker at settle, emb by main in the settle cb)
-        rs->completed_count++;
+        // T2 N-owner accounting: unique fetch_add return elects the freer of
+        // the LAST body to run set-done (exactly-once, gate-independent).
+        const int done =
+            rs->completed_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (done >= rs->total_bodies) freed_last_body = true;
         progressed = true;
       } else {
         kept.push_back(d);
       }
     }
-    rs->handed.swap(kept);
+    {
+      std::lock_guard<std::mutex> lk(rs->part_mtx[worker_index]);
+      rs->handed[worker_index].swap(kept);
+    }
   }
 
   // Set-done: every body resolved AND freed -> drop the set from the worker
   // mirror FIRST (the worker's last touch of it), then signal main. The settle
   // cb runs PersistReleaseSet (drive-count + arm-list bookkeeping) and closes
-  // both handles; the final close cb deletes the set.
-  if (rs->completed_count >= rs->total_bodies &&
-      !rs->all_done.load(std::memory_order_acquire)) {
+  // both handles; the final close cb deletes the set. The election above
+  // (freed_last_body) makes this run on exactly one pass: the one that freed
+  // the last body across ALL owner partitions.
+  if (freed_last_body && !rs->all_done.load(std::memory_order_acquire)) {
     {
       std::lock_guard<std::mutex> lk(g_persist_worker_mtx);
       for (auto it = g_persist_sets_worker.begin();
@@ -9972,18 +10568,28 @@ static bool PersistentDriveSetPass(GreenResumeSet* rs) {
   }
 
   for (Isolate* iso : rs->gc_isos) node::GreenLeaveAlwaysAllocation(iso);
-  g_green_drive_depth.fetch_sub(1, std::memory_order_relaxed);
+  g_tls_green_drive_depth.fetch_sub(1, std::memory_order_relaxed);
   return progressed;
 }
 
-// Final-handle callback: when BOTH uv handles are closed, delete the set. The
-// set holds both handles and uv_close is async -- rs must outlive libuv's close
+// Final-handle callback: when BOTH uv handles are closed, retire the set
+// (T4) for the worker bursts' SweepRetiredPersistSets to delete. The set holds
+// both handles and uv_close is async -- rs must outlive libuv's close
 // processing of each. libuv does not re-touch handle memory after a close cb
 // returns (the same contract the old single-handle arm cb relied on when it
 // erased + freed rs from inside it). close_count starts at 2 (arm + settle).
+// T4: the close cb used to `delete rs` here -- with the drive gate gone, a
+// stale-snapshot worker may still hold the set's lifetime pin (pass_refs > 0),
+// and deleting under a concurrent pass would be a UAF. Retire instead: the
+// pin holder's own next burst always sees the drained pin and the sweep frees
+// the set there (teardown force-sweeps after the join). g_persist_worker_mtx
+// is a leaf here (main holds no other lock in the close cb).
 static void GreenPersistSetCloseCb(uv_handle_t* h) {
   GreenResumeSet* rs = static_cast<GreenResumeSet*>(h->data);
-  if (rs->close_count.fetch_sub(1, std::memory_order_acq_rel) == 1) delete rs;
+  if (rs->close_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    std::lock_guard<std::mutex> lk(g_persist_worker_mtx);
+    g_persist_retired_sets.push_back(rs);
+  }
 }
 
 // Set-done teardown (main loop, from the settle cb): drop the set out of the
@@ -10033,40 +10639,65 @@ static void GreenPersistSettleCallback(uv_async_t* handle) {
     return;
   }
   if (!batch.empty()) {
-    // The caller_resolved acks are visible to the worker now; wake it through
-    // the same flag+descriptor protocol as every other wake source.
-    g_persist_wake.store(true, std::memory_order_release);
-    if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
-      g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+    // The caller_resolved acks are visible to the worker pool now; wake it
+    // through the same per-worker flag+descriptor protocol as every other
+    // wake source (WakePersistentDriveWorkers).
+    WakePersistentDriveWorkers();
   }
 }
 
 static void GreenPersistArmCallback(uv_async_t* handle) {
-  // Feed/drain/close/abort wake (Batch 2): the arm handle is the main-loop
-  // relay for every persistent wake source -- set the lock-free predicate flag
-  // and Reactivate the dedicated process-lifetime wake descriptor, so the
-  // global worker's WaitForReactivationWithPred returns and its next pass
+  // Feed/drain/close/abort wake (Batch 2 / X8-T1): the arm handle is the
+  // main-loop relay for every persistent wake source -- raise every pool
+  // worker's lock-free predicate flag and Reactivate its wake descriptor, so
+  // any parked worker's WaitForReactivationWithPred returns and its next pass
   // re-checks every live set. The pass itself (reads/conduit dequeue +
-  // checkpoint + settle hand-off) runs on the worker, never on the main loop.
-  // rs (handle->data) stays valid until its set-done close cbs run; the worker
-  // mirror list keeps the worker's own view in sync at set-done.
+  // checkpoint + settle hand-off) runs on a pool worker, never on the main
+  // loop. rs (handle->data) stays valid until its set-done close cbs run; the
+  // worker mirror list keeps the workers' own view in sync at set-done.
   (void)handle;
-  g_persist_wake.store(true, std::memory_order_release);
-  if (g_persistent_drive_scheduler != nullptr && g_persist_wake_gt != nullptr)
-    g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+  WakePersistentDriveWorkers();
 }
 
-// --- The global persistent-drive worker (Batch 2) ----------------------------
+// --- The persistent-drive worker pool (Batch 2 / X8-T1) ----------------------
 
-// The worker loop: consume the wake flag, drain reactivations (clearing the
-// wake descriptor's dedup gate), snapshot the live sets under the mirror mutex,
-// and run one pass per set. Park only on a no-progress pass with no wake flag
-// set; the park predicate is atomics-only (WaitForReactivationWithPred evaluates
-// it under react_mutex_, so it must touch no other lock).
-static void PersistentDriveWorkerMain() {
+// One pool worker's loop: consume THIS worker's wake flag, drain reactivations
+// (clearing the shared react queue's dedup gates), snapshot the live sets under
+// the mirror mutex, run one pass per set (gateless and CONCURRENT since T4 --
+// each worker drives its owned partitions of every multi-owner set; single-
+// owner sets are skipped by every non-owner worker), then the reclaim sweeps
+// and the retire sweep. Park only on a no-progress pass with no wake flag set;
+// the park predicate is atomics-only (WaitForReactivationWithPred evaluates it
+// under react_mutex_, so it must touch no other lock).
+//
+// N=1 (GT_NUM_WORKERS=1, or the worker-isolate flag off / no isolates) makes
+// this loop byte-identical to the historical single-worker drive: one flag, one
+// wake descriptor, one pass at a time (the partitions degenerate to the single
+// worker 0).
+//
+// T5 wake audit (plan §5.5): wakes target EVERY worker
+// (WakePersistentDriveWorkers -- flag store + Reactivate per descriptor). The
+// audit found broadcast targeting SOUND under the owner-routed drains, so it
+// stays -- owner-targeted wakes are a future optimization, not a correctness
+// need: the broadcast sets every worker's flag, so an owner never misses its
+// own wake, and a non-owner's extra pass is a no-op on its empty partitions.
+// The predicate stays atomics-only and the global backstop counters are KEPT
+// as the steal-proof layer: while they are up, NO worker can park while a
+// live persist entry is globally queued -- the owner is woken by the same
+// broadcast and its drain is the only consumer (liveness, not correctness: a
+// non-owner spinning on the global counters does harmless empty passes, and
+// the spin is bounded by the owner's next pass delivering the entry).
+static void PersistentDriveWorkerMain(int worker_index) {
+  PersistentDriveWorker& wk = g_persist_workers[worker_index];
+  g_tls_persist_worker_index = worker_index;
+  // The active flag spans the WHOLE pool: reactions consult it to route
+  // bridged-Promise results to the persistent hand-off path, so it must stay
+  // true until the LAST worker exits (each worker storing false on its own
+  // exit would flip it while others still drive).
+  g_persistent_workers_alive.fetch_add(1, std::memory_order_acq_rel);
   g_persistent_drive_active.store(true, std::memory_order_release);
   while (!g_persistent_worker_stop.load(std::memory_order_acquire)) {
-    g_persist_wake.store(false, std::memory_order_release);
+    wk.wake.store(false, std::memory_order_release);
     if (g_persistent_drive_scheduler != nullptr)
       g_persistent_drive_scheduler->DrainReactivations();
     std::vector<GreenResumeSet*> sets;
@@ -10075,25 +10706,90 @@ static void PersistentDriveWorkerMain() {
       sets = g_persist_sets_worker;
     }
     bool progressed = false;
-    for (GreenResumeSet* rs : sets)
-      if (PersistentDriveSetPass(rs)) progressed = true;
-    // Batch 4 P2: reclaim dead persist bridge slots (a settle that landed
-    // after its body's table entry was dropped -- settle capture or set
-    // close). Runs even when no set is live, so a stranded slot can never
-    // outlive the last set (no leak per settle).
-    EmbRpcReclaimDeadPersistSlots();
-    // Batch 5a: reclaim dead persist green-call entries (queued entries whose
-    // handler the settle-capture / set-close drop already removed; instance
-    // notifications are dead when no persistent set is live). Same
-    // runs-even-when-no-set discipline as the bridge sweep above.
-    EmbRpcReclaimDeadGreenCallSlots();
+    {
+      // T3 GC-pause section membership (T4: GATELESS -- the section is now
+      // the concurrent burst itself; the T1 drive gate that used to wrap this
+      // block is removed). Publish BEFORE consulting the announce, so the
+      // drain gate's quiescence wait covers every worker that entered a
+      // burst; a worker that sees the announce here parks WITHOUT running any
+      // JS (the announce stays set until the drain's unlock -- no green JS
+      // ever overlaps a foreground GC drain). BOTH ops are seq_cst (the drain
+      // side mirrors this with a seq_cst store + seq_cst count load): the
+      // publish-then-check pair against the gate's announce-then-wait pair is
+      // the Dekker pattern -- acquire/release allows a theoretical both-miss
+      // under ARM64 store-load reordering (one worker runs JS while the drain
+      // proceeds), while a single total order makes the miss impossible (the
+      // two "missed" orderings would form a cycle through program order). The
+      // count is the number of workers IN a burst (1..N concurrent under T4);
+      // the barrier waits for it to reach 0 exactly as it waited on the single
+      // gated section before -- the handshake's semantics are gate-independent.
+      g_persist_gate_section_count.fetch_add(1, std::memory_order_seq_cst);
+      if (g_persist_gc_stop_requested.load(std::memory_order_seq_cst)) {
+        // Parked at the section boundary: unpublish FIRST (the barrier must
+        // never wait on a worker that is about to park), then wait for the
+        // drain's resume (or process teardown). The pause cv is a leaf --
+        // taken with no other lock held -- so the order stays acyclic.
+        g_persist_gate_section_count.fetch_sub(1, std::memory_order_acq_rel);
+        {
+          std::unique_lock<std::mutex> lk(g_persist_gc_mtx);
+          g_persist_gc_cv.wait(lk, [&] {
+            return !g_persist_gc_stop_requested.load(
+                       std::memory_order_acquire) ||
+                   g_persistent_worker_stop.load(std::memory_order_acquire);
+          });
+        }
+        // Resumed (or stopping): re-loop from the top -- wakes that landed
+        // during the pause are re-evaluated against the live set state, and
+        // the stop flag exits the worker loop at its head.
+        continue;
+      }
+      for (GreenResumeSet* rs : sets) {
+        // T4 single-owner skip (plan §5.4): a one-body set lives entirely on
+        // one worker (Fix B spreads concurrent n=1 sets across the pool) --
+        // every OTHER worker skips it WITHOUT touching any partition. The tag
+        // was stamped at prime before the set was published under
+        // g_persist_worker_mtx, so this plain-int read is covered by that
+        // mutex's happens-before. Multi-owner sets (single_owner == -1) are
+        // driven CONCURRENTLY by every worker -- each on its own partition.
+        const int single = rs->single_owner;
+        if (single != -1 && single != worker_index) continue;
+        if (PersistentDriveSetPass(rs, worker_index)) progressed = true;
+      }
+      // Batch 4 P2: reclaim dead persist bridge slots (a settle that landed
+      // after its body's table entry was dropped -- settle capture or set
+      // close). Runs even when no set is live, so a stranded OWN slot can
+      // never outlive the last set (no leak per settle). T4: owner-routed --
+      // the sweep deletes ONLY this worker's persist slots whose thread-local
+      // table entry is gone (a foreign live entry is indistinguishable from a
+      // dead one to a non-owner -- the stranding class the routing closes).
+      EmbRpcReclaimDeadPersistSlots();
+      // Batch 5a: reclaim dead persist green-call entries (queued entries whose
+      // handler the settle-capture / set-close drop already removed; instance
+      // notifications are dead when no persistent set is live). Same
+      // runs-even-when-no-set discipline and same T4 owner routing as the
+      // bridge sweep above (the handler table is thread-local).
+      EmbRpcReclaimDeadGreenCallSlots();
+      // T4 retire sweep: delete closed sets whose lifetime pin drained (the
+      // close chain RETIRES instead of deleting -- see GreenPersistSetCloseCb).
+      // Runs in every burst: a pin holder's own burst always sees its drained
+      // pin (the pass -- the only pin holder -- returned before this sweep
+      // runs), so a retired set is freed by the pin holder's next burst at the
+      // latest; teardown force-sweeps after the join.
+      SweepRetiredPersistSets(false);
+      // Section exit: publish the quiescence (wakes the drain gate's
+      // barrier) -- the barrier waits on the count, never on any mutex, so
+      // keeping the decrement inside the section makes "count == 0" exactly
+      // "no worker is in pass+sweep+sweep-section".
+      g_persist_gate_section_count.fetch_sub(1, std::memory_order_acq_rel);
+      g_persist_gc_cv.notify_all();
+    }
     // A wake that arrived during the passes (flag set after the consume) keeps
     // the worker looping without parking.
-    if (progressed || g_persist_wake.load(std::memory_order_acquire)) continue;
+    if (progressed || wk.wake.load(std::memory_order_acquire)) continue;
     if (g_persistent_worker_stop.load(std::memory_order_acquire)) break;
     if (g_persistent_drive_scheduler != nullptr)
-      g_persistent_drive_scheduler->WaitForReactivationWithPred([] {
-        return g_persist_wake.load(std::memory_order_acquire) ||
+      g_persistent_drive_scheduler->WaitForReactivationWithPred([&wk] {
+        return wk.wake.load(std::memory_order_acquire) ||
                g_persistent_worker_stop.load(std::memory_order_acquire) ||
                // Batch 4 P2: a settled persist bridge slot may be queued for
                // a body of a live set (the persist mirror of the P1 one-shot
@@ -10102,9 +10798,9 @@ static void PersistentDriveWorkerMain() {
                // an undelivered bridge" is the process-global
                // g_emb_rpc_persist_bridges count (the per-body counters live
                // behind the set/parked vectors, which the predicate must not
-               // take). g_persist_wake stays coherent: every persist wake
+               // take). wk.wake stays coherent: every persist wake
                // source stores it true BEFORE Reactivating the wake
-               // descriptor, and the worker clears it at the top of each
+               // descriptor, and this worker clears it at the top of each
                // iteration; the reaction's direct wake is the primary signal,
                // this clause is the steal-proof backstop (a settle that raced
                // the park can never strand: the queued slot keeps both
@@ -10114,51 +10810,105 @@ static void PersistentDriveWorkerMain() {
                     0) ||
                // Batch 5a / B5c: a queued persist-affinity entry may be
                // waiting for a live set's body (the handler wrapper fired on
-               // an emb owner and woke through g_persist_wake_gt, but this
-               // clause is the steal-proof backstop -- the persist inbox len
-               // stays up until the pass drain pops or the reclaim sweep
-               // frees the entry). Atomics-only, like every clause here.
+               // an emb owner and woke through the pool's wake descriptors,
+               // but this clause is the steal-proof backstop -- the persist
+               // inbox len stays up until the pass drain pops or the reclaim
+               // sweep frees the entry). Atomics-only, like every clause here.
                g_emb_rpc_persist_inbox_len.load(std::memory_order_acquire) > 0;
       });
   }
-  g_persistent_drive_active.store(false, std::memory_order_release);
+  if (g_persistent_workers_alive.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    g_persistent_drive_active.store(false, std::memory_order_release);
+  g_tls_persist_worker_index = -1;
 }
 
-// Create the process-lifetime scheduler + wake descriptor + worker thread on
-// first use (main thread, from PersistDrive -- before any body primes, so every
-// body's drive_sched binding targets a live scheduler). The worker is a plain
-// std::thread parked on the scheduler's react cv: it never keeps the process
-// alive by itself and is joined at process teardown
-// (StopPersistentDriveWorkerOnExit). Only the per-set ref'd uv handles can keep
-// the loop alive -- preserved as before (Risk 7).
+// Create the process-lifetime scheduler + the worker pool on first use (main
+// thread, from PersistDrive -- AFTER EnsureWorkerIsolates sized the per-worker
+// isolates, and before any body primes, so every body's drive_sched binding
+// targets a live scheduler and read completions find it live to wake the
+// workers). Pool size (plan §5.1): N = min(GTNumWorkers, per-worker isolate
+// count), clamped to [1, hw]; with the worker-isolate flag off -- or no
+// isolates created (alloc failure) -- N = 1 and the drive is byte-identical to
+// the historical single worker. call_once sizes the pool ONCE (first
+// PersistDrive); call_once sizes the pool ONCE (first PersistDrive, which
+// Fix A sizes at POOL CAPACITY -- no per-call body-count cap), and the T2b
+// ownership map tolerates a later round's isolate count differing from N:
+// each body records owner = isolate index j % N at prime (j = (set_base + i)
+// % count -- Fix B spreads concurrent n=1 sets across isolates/workers). Every
+// worker is a plain std::thread parked on the shared scheduler's react cv: no
+// worker keeps the process alive by itself and all are joined at process
+// teardown (StopPersistentDriveWorkerOnExit). Only the per-set ref'd uv
+// handles can keep the loop alive -- preserved as before (Risk 7).
 static void EnsurePersistentDriveWorker(Isolate* green) {
   std::call_once(g_persist_worker_once, [&] {
     vi::Isolate* vi_green = reinterpret_cast<vi::Isolate*>(green);
     g_persistent_drive_scheduler = new vi::GreenScheduler(vi_green);
-    g_persist_wake_gt = new vi::GreenThread(vi_green);
-    g_persist_worker_thread = std::thread(PersistentDriveWorkerMain);
+    int hw = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw < 1) hw = 1;
+    int n = GTNumWorkers(hw);
+    if (n > hw) n = hw;
+    if (n < 1) n = 1;
+    // Drive parallelism is capped by the per-worker isolates (bodies are
+    // assigned to isolates at prime, j = (set_base + i) % count -- T2b Fix
+    // B): one drive worker per isolate at most. No isolates -> the single
+    // shared green isolate keeps the historical one-worker serial drive.
+    if (!AsyncWorkerIsolatesEnabled() || g_worker_isolate_count < 1) {
+      n = 1;
+    } else if (n > g_worker_isolate_count) {
+      n = g_worker_isolate_count;
+    }
+    g_persist_workers = new PersistentDriveWorker[n];
+    for (int k = 0; k < n; k++) {
+      g_persist_workers[k].index = k;
+      g_persist_workers[k].wake_gt = new vi::GreenThread(vi_green);
+    }
+    // Every slot is fully initialized (and the count published) BEFORE any
+    // thread starts, so a worker -- or a wake source racing a later ensure
+    // window -- can never observe a half-built member.
+    g_persist_worker_count = n;
+    for (int k = 0; k < n; k++)
+      g_persist_workers[k].thread = std::thread(PersistentDriveWorkerMain, k);
   });
 }
 
 // env->AtExit hook (registered BEFORE StopGloopDaemonOnExit -> runs AFTER the
 // gloop daemon has stopped -- in-flight reads drain through it first, so the
-// worker's pump_done handoff waits can never spin on a dead daemon -- and
-// BEFORE DisposeWorkerIsolatesOnExit / DisposeGreenIsolate, since the worker
-// drives green JS on those isolates). The stop flag + Shutdown's notify_all
-// un-park the worker; Reactivate calls after Shutdown are skipped (stopping_
-// guard -- no resurrection). Join, then free the process-lifetime objects.
+// workers' pump_done handoff waits can never spin on a dead daemon -- and
+// BEFORE DisposeWorkerIsolatesOnExit / DisposeGreenIsolate, since the workers
+// drive green JS on those isolates). The stop flag + Shutdown's notify_all
+// un-park EVERY worker; Reactivate calls after Shutdown are skipped (stopping_
+// guard -- no resurrection). Join ALL workers, then free the process-lifetime
+// objects.
 static void StopPersistentDriveWorkerOnExit(void* /*arg*/) {
-  if (g_persistent_drive_scheduler == nullptr) return;  // worker never started
+  if (g_persistent_drive_scheduler == nullptr) return;  // pool never started
   g_persistent_worker_stop.store(true, std::memory_order_release);
-  g_persist_wake.store(true, std::memory_order_release);
+  WakePersistentDriveWorkers();
+  // T3: un-park any worker paused at a GC-pause section boundary -- its wait
+  // predicate consults g_persistent_worker_stop, but cv.wait re-evaluates
+  // only on a notify, and no other source notifies this cv during teardown
+  // (the drain gate's unlock normally clears the announce first; this is the
+  // belt-and-suspenders so the join below can never hang on a paused worker).
+  g_persist_gc_cv.notify_all();
   g_persistent_drive_scheduler->Shutdown();
-  if (g_persist_worker_thread.joinable()) g_persist_worker_thread.join();
+  for (int k = 0; k < g_persist_worker_count; k++)
+    if (g_persist_workers[k].thread.joinable())
+      g_persist_workers[k].thread.join();
+  // T4: force-sweep the retire list -- every worker is joined, so every
+  // lifetime pin has drained (a pin holder is a worker mid-pass; no worker
+  // exists now). Retired sets are close-chain-complete (both handles closed),
+  // so deleting them here is safe even with the loop stopped.
+  SweepRetiredPersistSets(true);
   delete g_persistent_drive_scheduler;
   g_persistent_drive_scheduler = nullptr;
-  if (g_persist_wake_gt != nullptr) {
-    delete g_persist_wake_gt;
-    g_persist_wake_gt = nullptr;
+  for (int k = 0; k < g_persist_worker_count; k++) {
+    if (g_persist_workers[k].wake_gt != nullptr) {
+      delete g_persist_workers[k].wake_gt;
+      g_persist_workers[k].wake_gt = nullptr;
+    }
   }
+  delete[] g_persist_workers;
+  g_persist_workers = nullptr;
+  g_persist_worker_count = 0;
 }
 
 // green_threads.__drive_persist(tasks): run async bodies persistently. Returns
@@ -10215,10 +10965,6 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   g_async_drive_scheduler = nullptr;
 
   Isolate* green = GetGreenIsolate(isolate);
-  // Create the process-lifetime worker + scheduler + wake descriptor BEFORE any
-  // prime: every body's drive_sched binding targets this scheduler, and read
-  // completions must find it live to wake the worker.
-  EnsurePersistentDriveWorker(green);
   // Batch 3 detached-mode RPC service: arm the main-thread service async once
   // (PersistDrive is main-thread only, so the lazy arm needs no lock). It is
   // UNREF'd -- the per-set ref'd arms created below stay the loop-alive
@@ -10241,14 +10987,41 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   EnsureGreenContext(isolate, ctx);
   const bool per_worker = AsyncWorkerIsolatesEnabled();
   if (per_worker) {
-    EnsureWorkerIsolates(isolate, ctx, static_cast<int>(n));
+    // T2b Fix A: size the isolates by POOL CAPACITY (max_bodies = 0 -> the
+    // cap at the top of EnsureWorkerIsolates does not apply -> count =
+    // min(GTNumWorkers, hw)), NOT by this call's body count. The cap is a
+    // RunTasks BATCH optimization ("more isolates than bodies are never
+    // visited") and is wrong for the persistent pool: the reference workload
+    // (lib spawnConduit) fires MANY CONCURRENT n=1 __drive_persist calls, so
+    // a per-call cap collapses count -- and the call_once-sized pool N -- to 1,
+    // serializing every spawn onto worker 0. The persistent isolates are
+    // process-lifetime and REUSED across calls: the first call Genesises the
+    // capacity set, every later call reuses it (cache_count == count -- no
+    // per-call re-Genesis). RunTasks keeps its per-batch cap (its own call
+    // site is unchanged).
+    EnsureWorkerIsolates(isolate, ctx, /*max_bodies=*/0);
   }
+  // Create the process-lifetime worker pool + scheduler AFTER the per-worker
+  // isolates exist (the pool sizes by the isolate count -- plan §5.1) and
+  // BEFORE any body primes: every body's drive_sched binding targets this
+  // scheduler, and read completions must find it live to wake the workers.
+  EnsurePersistentDriveWorker(green);
   GreenCaptureEmbLoader(isolate, ctx);
   // Release the Genesis-time windows; the drive pass re-arms them each turn so GC
   // can run while bodies are parked.
   node::GreenLeaveAlwaysAllocation(green);
   for (Isolate* wiso : g_worker_isolates) node::GreenLeaveAlwaysAllocation(wiso);
-  g_worker_isolate_count = 0;
+  // g_worker_isolate_count must SURVIVE here: the zeroing this replaces was a
+  // copy of the RunTasks end-of-run teardown line, and it killed the
+  // per-worker assignment below (every body primed onto the shared green
+  // isolate). The count stays live for the sets' process lifetime -- parked
+  // bodies ride these isolates across ticks -- and every later reader
+  // re-establishes it on its own lifecycle (EnsureWorkerIsolates re-sets or
+  // reuses it at each round's entry; RunTasks zeroes it at ITS teardown; the
+  // pool sizing already consumed it via call_once above). EnsureWorkerIsolates
+  // additionally refuses to dispose a cached set while a live persistent body
+  // rides it (CachedIsolatesHavePersistentBodies), which is what makes the
+  // surviving count safe across rounds.
 
   // Build each body, running it green to its first await. The prime is the ONLY
   // green JS the main loop ever runs for a persistent body (Batch 2): it holds
@@ -10257,6 +11030,28 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   std::vector<GreenCallData*> datas(n);
   std::vector<Isolate*> gc_isos{green};
   for (Isolate* wiso : g_worker_isolates) gc_isos.push_back(wiso);
+  // T2b Fix B: draw this set's distribution base BEFORE the prime loop (the
+  // owner record is written inside it). Concurrent n=1 spawns draw consecutive
+  // bases, so each set lands on a different isolate/worker; an n>1 set spreads
+  // within the call (j = set_base + i). A call that ends up with no parked
+  // body consumes a base -- harmless: the surviving sets keep distinct bases.
+  int set_base = 0;
+  if (per_worker && g_worker_isolate_count > 0)
+    set_base = g_persist_set_seq++ % g_worker_isolate_count;
+  // T3 prime exclusivity (plan §5.3): prime is the ONLY other main-thread
+  // entrant into the worker isolates' green JS, and the pass's lock-skip
+  // relies on single-owner entry per isolate. Open the handle-window
+  // handshake (the same proven regime RunTasks/M2Probe use) around the prime
+  // block: every registered pass finishes first (the drain services their
+  // RPCs re-entrantly -- main owns emb inside this native call), new passes
+  // defer at GreenWindowPassGuard, and prime runs with ZERO concurrent green
+  // JS on any isolate it enters. The window closes right after the prime
+  // block -- set publication below wakes the pool, and a pass starting then
+  // rides isolates main no longer enters. (Nesting note: a green body cannot
+  // reenter __drive_persist -- the green shell exposes only the one-shot
+  // spawn/spawnAll, whose reentrancy from a priming body is the pre-existing
+  // prime-lock/join deadlock class, not a T3 surface.)
+  GreenHandleWindowOpen(isolate);
   {
     // X7.3a fix (D''): acquire the coarse mutator lock WITHOUT blocking.
     // DEADLOCK (proven 2026-12-09; plans/green-threads-x73a-deadlock.md):
@@ -10279,6 +11074,11 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
     // blocking wait cost today. Destroy/tick drains are NOT run here -- they
     // ride the existing detached cb once spawn returns (RPC completion is all
     // the unblocking needs).
+    // T3 note: the handle-window drain above already completed every in-flight
+    // pass (a deferred pass holds no lock -- it waits at GreenWindowPassGuard
+    // before the per-body loop), so this try_lock now succeeds on the first
+    // attempt; the dance is kept as defense in depth (its service loop is the
+    // same EmbRpcServiceQueue the window drain runs).
     std::unique_lock<std::mutex> mutator(g_green_mutator_lock, std::try_to_lock);
     while (!mutator.owns_lock()) {
       {
@@ -10317,13 +11117,33 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
       // through the captured embedding loader, so no emb-realm routing remains
       // on this path.
       Isolate* body_green = green;
+      // T2b ownership split (plan §5.2 + Fix B): record the pool worker that
+      // owns this body. Per-worker isolates: isolate index
+      // j = (set_base + i) % count -- the set's base offsets each set's
+      // bodies across isolates so CONCURRENT n=1 sets spread across the WHOLE
+      // pool (T2's plain i % count piled every n=1 call onto isolate 0),
+      // while an n>1 call still spreads within itself. Owner = j % N (N =
+      // pool size; call_once-sized, so j % N keeps every isolate owned when
+      // a later round's count exceeds N). Shared-green (flag off / no
+      // isolates): worker 0 is the DEFINED owner -- with the N == 1 fallback
+      // that is the whole pool, byte-identical to the historical single-worker
+      // serial drive.
+      int owner_worker = 0;
+      // T3: record whether this body rides a per-worker isolate (the pass's
+      // lock-skip predicate -- see drive_per_worker_isolate's declaration).
+      bool owns_worker_iso = false;
       if (per_worker && g_worker_isolate_count > 0) {
-        int idx = static_cast<int>(i) % g_worker_isolate_count;
-        body_green = g_worker_isolates[idx < 0 ? idx + g_worker_isolate_count : idx];
+        int idx = (set_base + static_cast<int>(i)) % g_worker_isolate_count;
+        if (idx < 0) idx += g_worker_isolate_count;
+        body_green = g_worker_isolates[idx];
+        owner_worker = idx % g_persist_worker_count;
+        owns_worker_iso = true;
       }
       datas[i] = SetupAndRunGreenAsyncBody(isolate, ctx, body_green, fns[i],
                                            task_arrays[i],
                                            g_persistent_drive_scheduler);
+      datas[i]->drive_owner_worker = owner_worker;
+      datas[i]->drive_per_worker_isolate = owns_worker_iso;
     }
     // Release the window; GC may run again while the bodies are parked.
     for (Isolate* iso : gc_isos) node::GreenLeaveAlwaysAllocation(iso);
@@ -10331,6 +11151,11 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
     // (the lock is still held here; the drain gate reads the flag).
     g_tls_green_mutator_held = false;
   }
+  // T3: lift pass deferral -- the prime block above is the last main-thread
+  // green-JS window; passes resumed now ride isolates main no longer enters
+  // (the rows build + set publication below touch the embedding isolate and
+  // the main-loop set lists only).
+  GreenHandleWindowClosePasses();
 
   std::vector<GreenCallData*> parked;
   for (uint32_t i = 0; i < n; i++)
@@ -10363,8 +11188,27 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
 
   auto rs = std::make_unique<GreenResumeSet>();
   rs->gc_isos = std::move(gc_isos);
-  rs->parked = std::move(parked);
-  rs->total_bodies = static_cast<int>(rs->parked.size());
+  // T4 per-owner partitions (plan §5.4): distribute the set's bodies into the
+  // pool workers' partitions by drive_owner_worker (recorded at prime above).
+  // From publication on, each partition is mutated ONLY by its owner worker --
+  // that invariant is what lets N workers pass the same set concurrently with
+  // disjoint vector writes. g_persist_worker_count is call_once-sized before
+  // any prime (EnsurePersistentDriveWorker runs first), so every owner index
+  // (j % N) is in range.
+  const int pool_n = g_persist_worker_count;
+  rs->parked.assign(pool_n, {});
+  rs->handed.assign(pool_n, {});
+  rs->part_mtx = std::make_unique<std::mutex[]>(pool_n);
+  for (GreenCallData* d : parked)
+    rs->parked[d->drive_owner_worker].push_back(d);
+  rs->total_bodies = static_cast<int>(parked.size());
+  // T4 single-owner tag: a one-body set (the conduit pattern) lives on exactly
+  // one worker -- tag it so every other worker skips the set ENTIRELY (no
+  // partition access, no pin). Multi-body sets span owners and stay
+  // multi-owner (single_owner == -1): every worker passes, each on its own
+  // (possibly empty -- empty-partition passes return false) partition.
+  if (parked.size() == 1)
+    rs->single_owner = parked[0]->drive_owner_worker;
   if (uv_async_init(uv_default_loop(), &rs->arm, GreenPersistArmCallback) != 0) {
     g_persistent_drive_count.fetch_sub(1, std::memory_order_release);
     ThrowTypeError(isolate, "green_threads.__drive_persist: uv_async_init failed");
@@ -10401,18 +11245,17 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   // instant it wakes.
   g_emb_rpc_persist_set_count.fetch_add(1, std::memory_order_release);
   EmbRpcRefreshServiceActive();
-  // Publish to the worker (mirror list), then wake it: the worker's first pass
-  // checkpoints the freshly primed bodies (settling any that need no I/O) and
-  // drives reads already finished during setup -- there is NO first pass on the
-  // main loop anymore. Ownership of rs passes to the close-cb chain: it is
+  // Publish to the pool (mirror list), then wake the workers: a worker's first
+  // pass checkpoints the freshly primed bodies (settling any that need no I/O)
+  // and drives reads already finished during setup -- there is NO first pass on
+  // the main loop anymore. Ownership of rs passes to the close-cb chain: it is
   // deleted once BOTH handles are closed at set-done.
   {
     std::lock_guard<std::mutex> lk(g_persist_worker_mtx);
     g_persist_sets_worker.push_back(rs.get());
   }
   rs.release();  // unique_ptr must not also free rs; the close chain owns it.
-  g_persist_wake.store(true, std::memory_order_release);
-  g_persistent_drive_scheduler->ReactivateGreenThread(g_persist_wake_gt);
+  WakePersistentDriveWorkers();
   args.GetReturnValue().Set(rows);
 }
 
@@ -10427,34 +11270,50 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
 // foreground task are flushed ON THE MAIN THREAD. Heap::CollectGarbage opens a
 // DisallowJavascriptExecutionScope for the whole collection. Meanwhile the
 // persistent-drive worker runs JS bodies + MicrotaskQueue::PerformCheckpoint on
-// the SAME green isolate under g_green_mutator_lock. The main-thread GC flush
-// never takes that lock, so its window can be open when the worker's Invoke
-// runs -> GRACEFUL_FATAL "Invoke in DisallowJavascriptExecutionScope"
-// (execution.cc:363). The per-pass AlwaysAllocate guard is a TOCTOU: the task
-// checks always_allocate() before the pass arms it, then collects into the pass.
+// the SAME green isolate. The main-thread GC flush never takes the worker's
+// lock, so its window can be open when the worker's Invoke runs ->
+// GRACEFUL_FATAL "Invoke in DisallowJavascriptExecutionScope" (execution.cc:363).
+// The per-pass AlwaysAllocate guard is a TOCTOU: the task checks
+// always_allocate() before the pass arms it, then collects into the pass.
 //
-// FIX: the main thread must not run a green isolate's foreground tasks while a
-// drive pass holds the mutator lock. It also must never BLOCK on that lock (a
-// pass blocked on an embedding RPC holds it, and the main thread is the only RPC
-// servicer). So the platform drain DEFERS instead: GreenForegroundDrainGate
+// Original FIX (item-3c): the main thread must not run a green isolate's
+// foreground tasks while a drive pass is live, and must never BLOCK on the
+// pass's lock (a pass blocked on an embedding RPC holds it, and main is the
+// only RPC servicer). So the platform drain DEFERRED instead: the gate
 // try_locks the mutator lock -- acquired => drain runs (the worker is excluded
 // for its duration); held by a pass => defer (return false, tasks stay queued
 // for the next lock-free flush; the synchronous allocation-failure GC on the
 // allocating worker, already under the lock, is the no-starvation backstop).
 //
+// T3 UPDATE (plan §5.3): the per-body mutator lock is now CONDITIONAL --
+// owned-body passes skip it (single-owner per-worker isolates) -- so the lock
+// no longer proxies "a pass is running green JS", and the try_lock above would
+// let the drain run INTO a pass. Replace the lock proxy with the stop-the-world
+// handshake (see the g_persist_gc_stop_requested preamble): announce, quiesce
+// every in-flight gate section (servicing RPCs re-entrantly while waiting -- a
+// section blocked on EmbRpcRoundTrip is unblocked ONLY by main, the sole
+// servicer), then drain with zero concurrent green JS; unlock clears the
+// announce and resumes the paused workers. The V8 CoW pause protocol
+// (RequestAllMutatorsStop family) cannot park persistent mutators (bare
+// GreenThread descriptors: no CoW view, no Yield safepoint), so the handshake
+// is a node-side port of its SHAPE at the gate-section boundary.
+//
 // Defined in namespace node (external linkage) so src/node_platform.cc can call
 // it; the lock + isolate registry are node::(anonymous) statics in this TU.
 // ============================================================================
-// Returns: 0 = DEFER (a drive pass holds the lock; do not drain), 1 = proceed
-// with NO unlock needed (non-green isolate, or this thread already owns the
-// lock), 2 = proceed and GreenForegroundDrainUnlock(state) MUST release it.
-// The state is a caller-local int (no shared flag), so a re-entrant gate is
-// safe: the inner call sees the lock already held by this thread's outer
-// try_lock and defers (or, if ScopeMut-owned, returns 1) without disturbing
-// the outer state.
+// Returns: 0 = DEFER (do not drain; tasks stay queued for the next flush),
+// 1 = proceed with NO unlock needed (non-green isolate, or this thread already
+// owns the lock), 2 = proceed and GreenForegroundDrainUnlock(state) MUST
+// release it, 3 = proceed with the T3 GC handshake held (unlock clears the
+// announce and resumes paused workers). The state is a caller-local int (no
+// shared flag), so a re-entrant gate is safe: the inner call sees the lock
+// already held by this thread's outer try_lock and defers (or, if ScopeMut-
+// owned, returns 1), or -- in the T3 handshake -- sees this thread already
+// holding the handshake and defers (0) without touching the announce/cv/mutex
+// a second time.
 int GreenForegroundDrainGate(v8::Isolate* isolate) {
-  // Only the green isolates are driven by the persistent worker under
-  // g_green_mutator_lock; every other isolate's drain is ungated.
+  // Only the green isolates are driven by the persistent worker; every other
+  // isolate's drain is ungated.
   bool green = (isolate == g_green_isolate);
   if (!green) {
     for (v8::Isolate* wiso : g_worker_isolates)
@@ -10468,13 +11327,55 @@ int GreenForegroundDrainGate(v8::Isolate* isolate) {
   // ScopeMut): already exclusive against the worker, so drain ungated and do
   // NOT take a second lock (try_lock on an owned mutex is undefined).
   if (g_tls_green_mutator_held) return 1;
-  if (g_green_mutator_lock.try_lock()) return 2;
-  // A drive pass holds the lock: defer this drain.
-  return 0;
+  // T3: re-entrant drain while THIS thread already holds the handshake (the
+  // barrier's re-entrant RPC service re-entered a flush): DEFER -- the task
+  // stays queued for the flush after the outer unlock clears the announce.
+  // Proceeding would collect before our own quiescence completed; re-
+  // announcing would touch the cv/mutex a second time.
+  if (g_tls_gt_drain_handshake) return 0;
+  // T3 stop-the-world handshake (preamble above): announce, then quiesce every
+  // in-flight gate section. A worker inside a section may be blocked on
+  // embedding RPC service, and main is the only servicer -- so service
+  // re-entrantly while waiting (the GreenHandleWindowOpen drain idiom;
+  // EmbRpcServiceQueue's T3 reentrancy guard keeps a serviced callback that
+  // reenters service from self-deadlocking on the non-recursive service
+  // mutex). The 1ms cv wait is the pacing backstop for the section-exit
+  // notify (the window drain's wait pattern). A pool that never started has
+  // section count 0 -- the loop is skipped and the handshake degrades to a
+  // cheap announce/clear. The announce store and the count loads are
+  // seq_cst to pair with the worker's seq_cst publish + announce check
+  // (Dekker pattern -- see the worker-loop note): a single total order is
+  // what makes the both-miss (worker runs JS while the drain proceeds)
+  // impossible rather than merely unlikely under store-load reordering.
+  g_tls_gt_drain_handshake = true;
+  g_persist_gc_stop_requested.store(true, std::memory_order_seq_cst);
+  while (g_persist_gate_section_count.load(std::memory_order_seq_cst) > 0) {
+    // The emb isolate for re-entrant service: the same capture the detached
+    // service cb uses (armed by the first PersistDrive -- which always
+    // precedes any live pool, so a section can never be active without it).
+    Isolate* emb = static_cast<Isolate*>(g_emb_rpc_detached_async.data);
+    if (emb != nullptr) {
+      v8::Isolate::Scope emb_scope(emb);
+      EmbRpcServiceQueue(emb);
+    }
+    std::unique_lock<std::mutex> lk(g_persist_gc_mtx);
+    g_persist_gc_cv.wait_for(lk, std::chrono::milliseconds(1), [&] {
+      return g_persist_gate_section_count.load(std::memory_order_seq_cst) == 0;
+    });
+  }
+  return 3;
 }
 
 void GreenForegroundDrainUnlock(int state) {
   if (state == 2) g_green_mutator_lock.unlock();
+  if (state == 3) {
+    // T3 handshake release: clear the announce, then resume any workers parked
+    // at section boundaries (their predicate re-checks the announce). The TLS
+    // flag clears here so the next drain on this thread announces afresh.
+    g_persist_gc_stop_requested.store(false, std::memory_order_release);
+    g_persist_gc_cv.notify_all();
+    g_tls_gt_drain_handshake = false;
+  }
 }
 
 // Public API
@@ -11455,19 +12356,21 @@ static void InstallGreenGlobalsShell(Local<Context> green_ctx) {
 // ====================================================================
 
 // green_threads.__drive_depth_probe() -> { depth, max_depth }.
-////
-// Exposes the cooperative drive pass's current reentrancy depth and the highest
-//// it has reached. Inbound feed (FnConduitFeed) and outbound drain
-//// (FnConduitArmCb) are separate uv_async arms, so a resume pass is invoked only
-//// off its own arm callback and depth stays 1; max_depth lets a full-duplex
-//// harness assert that inbound bursts + outbound drains never nested a drive.
+//
+// depth is THIS thread's current drive-pass reentrancy depth -- the probe runs
+// on the main loop, which never drives a pass, so it reads 0. max_depth is the
+// highest ANY drive thread's depth has reached. Each worker runs one pass at a
+// time, so max_depth stays 1 unless a pass re-entered drive from inside itself
+// (nesting -- structurally impossible); the gates assert max_depth <= 1.
+// Inbound feed (FnConduitFeed) and outbound drain (FnConduitArmCb) are separate
+// uv_async arms, so a resume pass is invoked only off its own arm callback.
 static void DriveDepthProbe(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* iso = args.GetIsolate();
   v8::HandleScope scope(iso);
   v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   v8::Local<v8::Object> o = v8::Object::New(iso);
   o->Set(ctx, v8::String::NewFromUtf8(iso, "depth", v8::NewStringType::kNormal).ToLocalChecked(),
-         v8::Number::New(iso, static_cast<double>(g_green_drive_depth.load(std::memory_order_relaxed)))).Check();
+         v8::Number::New(iso, static_cast<double>(g_tls_green_drive_depth.load(std::memory_order_relaxed)))).Check();
   o->Set(ctx, v8::String::NewFromUtf8(iso, "max_depth", v8::NewStringType::kNormal).ToLocalChecked(),
          v8::Number::New(iso, static_cast<double>(g_green_drive_max_depth.load(std::memory_order_relaxed)))).Check();
   args.GetReturnValue().Set(o);
@@ -11563,23 +12466,37 @@ void InitGreenThreads(Local<Object> exports,
 // hang: a read registered right after a pend_in=0 scan, then the worker
 // parks and the aborted item is never scanned).
 //
-// Setting g_persist_wake is both necessary and sufficient HERE: registration
-// runs ON the persistent worker thread (the body's own microtask), so the
-// worker is mid-pass, not parked. The worker loop re-checks g_persist_wake
-// right after its passes (PersistentDriveWorkerMain's `progressed ||
-// g_persist_wake` tail) and re-passes -- scanning the just-registered item --
-// and its park predicate consults the same flag, so a registration landing
-// before the park decision is never stranded. We must NOT also call
-// ReactivateGreenThread(g_persist_wake_gt) here: that is for the MAIN-loop
+// Setting the calling worker's wake flag is both necessary and sufficient HERE:
+// registration runs ON the persistent worker thread (the body's own
+// microtask), so the worker is mid-pass, not parked. The worker loop re-checks
+// its own flag right after its passes (PersistentDriveWorkerMain's
+// `progressed || wk.wake` tail) and re-passes -- scanning the just-registered
+// item -- and its park predicate consults the same flag, so a registration
+// landing before the park decision is never stranded. We must NOT also call
+// ReactivateGreenThread on any wake descriptor here: that is for the MAIN-loop
 // wake sources (feed/arm/settle) signalling a PARKED worker from another
-// thread. Reactivating the worker's own wake GT from inside its own pass
+// thread. Reactivating a worker's own wake GT from inside its own pass
 // pushes a NON-blocked GT onto react_queue_, and the next DrainReactivations
 // EnqueueGlobal()s it as a bogus runnable task -- observed as
 // `condition_variable timed_wait failed: Invalid argument` aborts under
 // gt_parallel_proxy's 4-body load (0/10 clean tree vs 1/5-3/5 with the
 // reactivation). The flag alone re-passes with no uv hop and no new lock.
 static void GreenWakePersistentWorker() {
-  g_persist_wake.store(true, std::memory_order_release);
+  const int self = g_tls_persist_worker_index;
+  if (self >= 0 && self < g_persist_worker_count) {
+    // Mid-pass registration on a pool worker: raise THIS worker's flag (its
+    // loop tail + park predicate consult it). No Reactivate -- the
+    // bogus-runnable class above.
+    g_persist_workers[self].wake.store(true, std::memory_order_release);
+    return;
+  }
+  // Not on a pool worker: a conduit registration during the main-loop prime,
+  // before the set is published. Raise every worker's flag -- the exact
+  // analogue of the legacy single global flag. The publish wake that follows
+  // (WakePersistentDriveWorkers) carries the Reactivate; a worker already
+  // parked self-heals off the flag via the scheduler's 50ms timed re-check.
+  for (int k = 0; k < g_persist_worker_count; k++)
+    g_persist_workers[k].wake.store(true, std::memory_order_release);
 }
 
 // conn.read() -- the green-body entry for Phase 3 inbound. Runs green (called

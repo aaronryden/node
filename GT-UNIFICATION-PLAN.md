@@ -1,10 +1,15 @@
 # Green Threads Unification Plan
 
-Status: Stage 1 APPROVED (Phase A — parallelize on the shared grouped heap now;
-own-heap Design A deferred to Phase B). Implementation ACTIVE 2026-12-09; exact
-todos tracked in CEO.md item 19 (X8), executed one at a time by subagents under
-CEO direction.
-Last updated: 2026-12-09
+Status: Stage 1 Phase A SHIPPED 2026-12-10 (Phase A — pool-aware conduit drive on
+the shared grouped heap; own-heap Design A deferred to Phase B). T1–T10 complete:
+the conduit drive runs on the GT_NUM_WORKERS pool (T7 spider proof: concurrent
+n=1 spawns spread w0..w3, GT-busy/wall ×3.8), conduit_acceptance.sh ALL_GREEN
+30/30, Path-A parallel suite 14/14, T8 hang cluster cured by T9 (owner_worker
+affinity stamping at three construction sites + thread-local drive-depth
+counter; depth-probe gates unweakened). Exact todos were tracked in CEO.md item
+19 (X8), executed one at a time under CEO direction (T1–T8 by subagents; T9–T10
+inline by the CEO after the monitoring automation was deleted).
+Last updated: 2026-12-10
 Worktree: `/Users/aryden/dev/node-v26`, branch `feature/green-threads`
 
 ## 1. Why we are doing this
