@@ -71,6 +71,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 #include "node_binding.h"
 #include "util.h"
@@ -7255,6 +7256,152 @@ static void GreenRpcLive(const FunctionCallbackInfo<Value>& args) {
   args.GetReturnValue().Set(v);
 }
 
+// ============================================================================
+// Fix C F1 (TEST-ONLY): context-switch seam probe. NOT production code.
+//
+// Installed as the green-realm global `gtSeamTest`, called only by
+// test/parallel/test-green-threads-seam-f1.js. Proves the context-switch seam
+// (green_thread_switch_*_arm64, deps/v8/src/execution/green-thread-asm.cc)
+// survives inside a REAL V8 native callback: save the full machine context
+// (x19-x30 + sp -- including V8's x25 execution-state / x26 root), switch sp
+// onto a fresh stack, run a fake inline service there, resume to the saved
+// continuation, and return the value to JS.
+//
+// Scope per plans/green-threads-fixc-callback-suspension.md (F1): no servicer
+// thread, no cross-thread resume, and NO GC WHILE PARKED (forbidden until F3).
+// The service below performs ZERO V8 operations -- pure integer math plus the
+// resume call -- so it cannot allocate and therefore cannot trigger a GC during
+// the park; hard GC-survival of parked frames is F3 work. Gated on GT_SEAM_F1:
+// with the flag unset the probe is inert and echoes its input back (sentinel),
+// so the seam path is off by default and the suite is unaffected.
+// ============================================================================
+namespace {
+
+// Park context. Heap-allocated so it stays valid across the stack switch (the
+// fresh stack is a different sp; we must not depend on the caller's frame
+// locals). Plain new/delete -- NOT V8-GC-managed.
+struct GreenSeamContext {
+  // 128-byte, 16-byte-aligned seam buffer: the full callee-saved save
+  // (x19-x30 + sp). x25 (V8 execution-state) and x26 (V8 root) live inside
+  // x19-x28, so this covers the exact registers the GC-visibility spill
+  // (x0-x17 only) misses.
+  alignas(16) uint8_t buf[128];
+  int32_t input;
+  int32_t result;
+  bool service_ran;
+  void* stack_base;
+  size_t stack_size;
+};
+
+// Fake inline "service": runs ON the switched-to stack. Pure integer math plus
+// the resume call -- no V8, no allocation, no GC (a GC while parked is
+// forbidden until F3). Produces the result and resumes the caller's saved
+// continuation; it never returns to switch_to_stack.
+void GreenSeamService(void* arg) {
+  auto* ctx = static_cast<GreenSeamContext*>(arg);
+  ctx->result = ctx->input * 2 + 1;
+  ctx->service_ran = true;
+  vi::green_thread_switch_resume_arm64(ctx->buf, ctx->result);
+}
+
+}  // namespace
+
+static void GreenSeamTest(const FunctionCallbackInfo<Value>& args) {
+  Isolate* green = args.GetIsolate();
+  HandleScope hs(green);
+
+  if (args.Length() < 1 || !args[0]->IsNumber()) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "gtSeamTest(value): requires a number",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    return;
+  }
+
+  // Flag gate: the seam path is OFF by default. Without GT_SEAM_F1 the probe is
+  // inert and echoes the input back (sentinel) so callers can tell it ran gated.
+  if (::getenv("GT_SEAM_F1") == nullptr) {
+    args.GetReturnValue().Set(args[0]);
+    return;
+  }
+
+#if !V8_TARGET_ARCH_ARM64
+  // The seam asm is ARM64-only for F1 (x64 restore is deferred to F2). Any
+  // reference to green_thread_switch_*_arm64 outside ARM64 would be an
+  // unresolved symbol, so the seam body below is compiled only on ARM64.
+  green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+      green, "gtSeamTest: context-switch seam is ARM64-only (F1)",
+      v8::NewStringType::kNormal).ToLocalChecked()));
+  return;
+#else
+  const int32_t input = static_cast<int32_t>(args[0].As<Number>()->Value());
+  // Current context for property Set -- Object::Set takes a Local<Context>,
+  // not the isolate. Grabbed BEFORE the park: the Local handle lives in the
+  // HandleScope's heap blocks, so it stays valid across the stack switch.
+  Local<Context> gctx = green->GetCurrentContext();
+
+  auto* ctx = new GreenSeamContext();
+  ctx->input = input;
+  ctx->result = 0;
+  ctx->service_ran = false;
+
+  // Fresh stack for the parked service: an anonymous RW mapping with sp at the
+  // 16-byte-aligned top (the stack grows down). Mirrors the scheduler's
+  // CreateThread stack layout, sized generously for a trivial service. No guard
+  // page: the service touches only a few frames of this 64 KiB region.
+  constexpr size_t kSeamStack = 65536;
+  void* base = mmap(nullptr, kSeamStack, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (base == MAP_FAILED) {
+    delete ctx;
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "gtSeamTest: mmap for the seam stack failed",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    return;
+  }
+  ctx->stack_base = base;
+  ctx->stack_size = kSeamStack;
+  const uintptr_t top =
+      (reinterpret_cast<uintptr_t>(base) + kSeamStack - 16) &
+      ~static_cast<uintptr_t>(15);
+
+  // Park: save the full context, then switch sp onto the fresh stack and run
+  // the service there. save() returns 0 on this first pass; switch_to_stack
+  // tail-jumps to the service and never returns to this frame.
+  const int rc = vi::green_thread_switch_save_arm64(ctx->buf);
+  if (rc == 0) {
+    vi::green_thread_switch_to_stack_arm64(
+        reinterpret_cast<uint8_t*>(top),
+        reinterpret_cast<void*>(&GreenSeamService), ctx);
+    // Unreachable: the service resumes us below with rc == result.
+  }
+  // Resumed here: rc == the service result; x19-x30 (incl. x25/x26) + sp are
+  // restored to exactly their pre-save values.
+
+  // Prove V8 state survived the park: build the return object through the still
+  // valid HandleScope + isolate (real V8 allocation). If x25/x26 or the handle
+  // scope were corrupted by the switch, this crashes or misbehaves.
+  Local<Object> out = Object::New(green);
+  out->Set(gctx, String::NewFromUtf8Literal(green, "gated"),
+           Boolean::New(green, false))
+      .FromMaybe(false);
+  out->Set(gctx, String::NewFromUtf8Literal(green, "serviceRan"),
+           Boolean::New(green, ctx->service_ran))
+      .FromMaybe(false);
+  out->Set(gctx, String::NewFromUtf8Literal(green, "input"),
+           Number::New(green, static_cast<double>(ctx->input)))
+      .FromMaybe(false);
+  out->Set(gctx, String::NewFromUtf8Literal(green, "result"),
+           Number::New(green, static_cast<double>(ctx->result)))
+      .FromMaybe(false);
+
+  // Back on the original stack: release the fresh stack + context.
+  munmap(ctx->stack_base, ctx->stack_size);
+  delete ctx;
+
+  args.GetReturnValue().Set(out);
+#endif
+}
+
 static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_iso) {
   // Install the green async I/O bridge on green_ctx's realm. green_iso is the
    // calling isolate (the shared green isolate baseline, or one of the 
@@ -7270,6 +7417,17 @@ static void InstallGreenAsyncGlobals(Local<Context> green_ctx, Isolate* green_is
   Local<String> key = String::NewFromUtf8(
       green_iso, "gtRead", v8::NewStringType::kNormal).ToLocalChecked();
   green_ctx->Global()->Set(green_ctx, key, gt).Check();
+  // Fix C F1 (TEST-ONLY): context-switch seam probe. Installed exactly like
+  // gtRead so it is a bare green-realm global inside a body; inert unless
+  // GT_SEAM_F1 is set. See GreenSeamTest above -- not production code.
+  {
+    Local<Function> seam =
+        FunctionTemplate::New(green_iso, GreenSeamTest)->GetFunction(green_ctx)
+            .ToLocalChecked();
+    Local<String> seam_key = String::NewFromUtf8(
+        green_iso, "gtSeamTest", v8::NewStringType::kNormal).ToLocalChecked();
+    green_ctx->Global()->Set(green_ctx, seam_key, seam).Check();
+  }
   // Green `require(name)`: load a Node module on the embedding realm and return
   // its exports as a green proxy, so a green async body can `require('node:*')`.
   {

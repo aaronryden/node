@@ -105,7 +105,7 @@ From the audit's bottom line, expanded:
 
 ### F1 — Switch-seam feasibility spike (ARM64 only, no RPC semantics)
 
-**STATUS 2026-12-10: PRIMITIVE PROVEN STANDALONE (SEAM_OK).** The core question --
+**STATUS 2026-12-10: F1 COMPLETE -- PRIMITIVE PROVEN STANDALONE (SEAM_OK) + V8 INTEGRATION PROVEN, kill gate ALL_GREEN.** The core question --
 "does a context-switch seam work at all?" -- is answered YES at the asm level.
 Evidence: `plans/green-threads-fixc-seam-spike.cc` (standalone, `clang++ -arch arm64
 -O0`, all green, rc=0):
@@ -127,12 +127,31 @@ function body gets a compiler prologue that adjusts sp, and saving that post-pro
 spike crashes were exactly this). The primitive, once wired into V8, moves into
 `deps/v8/src/execution/green-thread-asm.cc`.
 
-**REMAINING F1 SCOPE (V8 integration, NOT yet done):** run the same switch inside a real
-green body + native-callback trampoline. This is where the real risk lives -- the
-standalone test proves the asm mechanism but NOT the V8-state interactions: x25 *arming
-discipline* (x25 armed at JS entry + transported via the `execution_state_base_` mirror),
-handle-scope validity across the park, and (F3) GC survival of parked frames. Requires
-full V8/node builds.
+**V8 INTEGRATION PROVEN 2026-12-10 (F1 KILL GATE PASSED -- Fix C proceeds).** The same
+switch now runs inside a REAL V8 native callback with live V8 state. The primitive was
+ported into `deps/v8/src/execution/green-thread-asm.cc` (ARM64 branch: three pure-asm
+leaf fns `green_thread_switch_save_arm64` / `_resume_arm64` / `_to_stack_arm64`, declared
+`extern "C"` in `green-thread.h`), and a TEST-ONLY native `gtSeamTest` (`GreenSeamTest`,
+src/green_threads.cc; gated on env `GT_SEAM_F1`, OFF by default => echoes its input)
+parks the body mid-callback onto a fresh mmap stack, runs an integer-only service
+(result = input*2+1 -- no V8 alloc, so no GC can fire while parked), resumes, and returns
+`{gated, serviceRan, input, result}`. Evidence:
+`test/parallel/test-green-threads-seam-f1.js` PASSES (exit 0, no zombies): 3 seam rounds
+in real green bodies (inputs 20/21/22 -> results 41/43/45, all `serviceRan:true`), then
+post-seam V8 health (20000-object heap allocation + a 200k-iteration compute body)
+survives all three parks; the gated-off sentinel echoes its input. The post-resume V8
+allocations (`Object::New`/`Set`/`Number::New`/`Boolean::New`) succeeding proves
+**x25/x26 + the HandleScope survived the switch with real V8 state live** -- the exact
+risk the standalone spike could not cover. Two findings recorded: (1) green-realm globals
+install ONLY on the shared-heap path (`GT_SHARED_HEAP=1`); under serial `GT_SHARED_HEAP=0`
+spawn does not install them, so the test pins shared-heap (the premise every working
+gtRead test uses). (2) The F1 service is by-construction allocation-free, so GC-survival
+of parked frames is NOT exercised here -- that remains F3 work. **KILL-GATE VERDICT:**
+full conduit acceptance suite (tests/green-threads-conduit/conduit_acceptance.sh, 30
+harnesses) ALL_GREEN -- zero regression (the seam native is flag-gated off by default and
+inert to the suite; the X7.5-prone `proxy:4-embodies-parallel-backpressure` +
+`hardening:r9-r10` canary gates both pass). Next: F2 (x25 arming discipline, x64 restore
+port, GC-forbidden-until-F3 enforcement).
 
 - Wire the ARM64 restore seam + SP/LR swap; enter the per-GT stack for a test body.
 - In-process minimal test: green body calls a **test-only** proxy method whose

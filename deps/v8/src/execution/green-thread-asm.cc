@@ -149,6 +149,86 @@ extern "C" void green_thread_restore_registers_arm64(const uint8_t* src) {
       "x16", "x17", "x30", "memory");
 }
 
+// ============================================================================
+// Fix C F1: context-switch seam (mid-native-callback suspension for sync RPC).
+//
+// A setjmp/longjmp-style primitive for parking a green body INSIDE a V8 native
+// callback: save the full machine context, switch sp onto a per-thread stack,
+// run a service there, resume to the saved continuation. See
+// plans/green-threads-fixc-callback-suspension.md and the standalone proof
+// plans/green-threads-fixc-seam-spike.cc.
+//
+// These MUST be pure hand-written asm leaf functions -- NOT C++ bodies with
+// inline asm. A C++ function gets a compiler prologue that adjusts sp; saving
+// that post-prologue sp and ending in `ret` (skipping the epilogue) corrupts
+// the caller's stack (the F1 spike's first two crashes were exactly this). A
+// pure asm leaf has no prologue, so the saved sp is the CALLER's sp at the bl
+// point -- the correct value for the resume.
+//
+// Context buffer layout (128 bytes, 16-byte aligned), full callee-saved set:
+//   [0..79]  x19-x28   (x25 = V8 execution-state, x26 = V8 root -- the two the
+//                      GC-visibility spill above (x0-x17) does NOT cover)
+//   [80..87] x29 (fp)   [88..95] x30 (lr = continuation)   [96..103] sp
+//
+// Symbol prefix: Mach-O (macOS) prepends '_' to C symbols; ELF (Linux) does
+// not. The pure-asm labels must match the compiler's references on each OS.
+// ============================================================================
+#if defined(__APPLE__)
+#define GT_SEAM_SYM(prefix) "_" prefix
+#else
+#define GT_SEAM_SYM(prefix) prefix
+#endif
+
+__asm__(
+// int green_thread_switch_save_arm64(uint8_t* buf)
+//   x0 = buf. Save x19-x30 + sp; return 0. Leaf: sp here == caller's sp at the
+//   bl point (bl does not push; lr=x30 holds the continuation).
+".text\n"
+".globl " GT_SEAM_SYM("green_thread_switch_save_arm64") "\n"
+".align 2\n"
+GT_SEAM_SYM("green_thread_switch_save_arm64") ":\n"
+"  stp x19, x20, [x0, #0]\n"
+"  stp x21, x22, [x0, #16]\n"
+"  stp x23, x24, [x0, #32]\n"
+"  stp x25, x26, [x0, #48]\n"
+"  stp x27, x28, [x0, #64]\n"
+"  str x29, [x0, #80]\n"
+"  str x30, [x0, #88]\n"
+"  mov x9, sp\n"
+"  str x9, [x0, #96]\n"
+"  mov x0, #0\n"
+"  ret\n"
+
+// void green_thread_switch_resume_arm64(const uint8_t* buf, int val)
+//   x0 = buf, x1 = val. Restore x19-x30 + sp; x0 = val; ret to the continuation.
+".globl " GT_SEAM_SYM("green_thread_switch_resume_arm64") "\n"
+".align 2\n"
+GT_SEAM_SYM("green_thread_switch_resume_arm64") ":\n"
+"  ldp x19, x20, [x0, #0]\n"
+"  ldp x21, x22, [x0, #16]\n"
+"  ldp x23, x24, [x0, #32]\n"
+"  ldp x25, x26, [x0, #48]\n"
+"  ldp x27, x28, [x0, #64]\n"
+"  ldr x29, [x0, #80]\n"
+"  ldr x30, [x0, #88]\n"
+"  ldr x9, [x0, #96]\n"
+"  mov sp, x9\n"
+"  mov x0, x1\n"
+"  ret\n"
+
+// void green_thread_switch_to_stack_arm64(uint8_t* new_sp, void* target, void* arg)
+//   x0 = new_sp, x1 = target, x2 = arg. Switch sp; arg -> x0; tail-jump to
+//   target (runs on the new stack; must not return -- it resumes the caller).
+".globl " GT_SEAM_SYM("green_thread_switch_to_stack_arm64") "\n"
+".align 2\n"
+GT_SEAM_SYM("green_thread_switch_to_stack_arm64") ":\n"
+"  mov sp, x0\n"
+"  mov x0, x2\n"
+"  br x1\n"
+);
+
+#undef GT_SEAM_SYM
+
 #elif V8_TARGET_ARCH_X64
 
 // x64 (SysV ABI) register spill layout, inside the shared kGreenRegsSize =
