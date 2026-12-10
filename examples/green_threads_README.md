@@ -12,6 +12,11 @@ conduit streaming example (real socket, real backpressure, prints `RESULT: ... P
 green-thread streaming of a real FILE line-by-line into the response (slow-client
 backpressure included) is
 [`gt_conduit_http_file_stream_example.js`](./gt_conduit_http_file_stream_example.js).
+A WHATWG-`fetch` spider — the main loop fetches the Hacker News home page, then
+one green thread per story owns both of its child fetches (the story URL and
+its comments page) through an `{kind:'fn'}` RPC fetch marker and parses them
+to raw text in-body — is
+[`gt_fetch_hn_spider_example.js`](./gt_fetch_hn_spider_example.js).
 
 ## Contents
 - [What green threads are](#what-green-threads-are)
