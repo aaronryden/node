@@ -1,0 +1,232 @@
+# Fix C — Mid-Native-Callback Suspension for Sync RPCs (X7.5 endgame)
+
+**Status:** PLAN — direction approved by CEO 2026-12-10 ("Full Fix C rework anyway");
+stage sequencing decision pending. No code written yet.
+**Supersedes:** the "fix C subsumption" sketch in
+`plans/green-threads-x75-roundtrip-abort.md:305` (which assumed the park machinery
+existed; it does not — see §2).
+**Owner surface:** `deps/v8/src/execution/` (green-thread*) + `src/green_threads.cc`
+(RPC trampolines, drive loop).
+
+---
+
+## 1. Goal
+
+Eliminate the blocking `pthread_cond_timedwait` inside `EmbRpcRoundTrip`
+(`src/green_threads.cc:3969-4065`) so that a green body can issue a **synchronous**
+embedding RPC (instance-call / call / require) and **cooperatively park mid-callback**,
+freeing the OS worker, then resume inside the same native callback frame to return the
+result to JS.
+
+This cures, by construction:
+
+- **X7.5** — the intermittent `EINVAL` abort in the wait loop (CEO.md item 13). The
+  blocking wait is the prerequisite for the whole class; removing it removes the fire.
+- **X7.3a-class hangs** — a worker that parks cooperatively never holds
+  `g_green_mutator_lock` across a wait, so the D'' service-while-wait workaround
+  (CEO.md item 12) stops being load-bearing for RPC windows.
+
+It does **not** change the JS-visible API: `const ok = res.write(chunk)`
+(`tests/green-threads-conduit/gt_parallel_proxy.js:161`) keeps returning a boolean
+synchronously from the body's point of view.
+
+## 2. Evidence base — why this is a build, not a wire-up
+
+A very-thorough source audit (2026-12-10, explore subagent, both trees) established:
+**this runtime cannot suspend/resume a green body mid-V8-native-callback today, and
+never could.** Every "resume" in the fork is a fresh entry call, never a machine-context
+restore:
+
+| Fact | Citation |
+|---|---|
+| `RunGreenThread` is a phase state machine: "If the entry yields, Yield() calls the next thread's entry directly (recursive call on the same stack)" | `deps/v8/src/execution/green-thread-execution.cc:15-44` |
+| `GreenScheduler::Yield` saves regs **for GC visibility only**, re-enqueues, then calls the next entry on the same OS stack | `deps/v8/src/execution/green-thread-scheduler.cc:241-309` (:301-306) |
+| Per-GT mmap'd 16KB stacks + guard pages are allocated but **never entered** (only GC root scans + fabricated test stacks use them) | `green-thread-scheduler.cc:157-175`; `deps/v8/src/heap/heap-ref-table.cc:278`; `green-thread-tests.cc:929-967` |
+| Execution model is explicitly "NO setjmp/longjmp" | `deps/v8/src/execution/green-thread-hello-world.cc:9`; `green-thread-tests.cc:578` |
+| The ARM64 register-restore seam exists but is **dead code** (declaration never invoked); x64 has save-only. Written verdict: *"the spill buffer exists purely to expose the worker's registers/stack to GC root visiting... **a true switch seam is X2/X3 design work, not a port target**."* | `deps/v8/src/execution/green-thread-asm.cc:92-150, 174-180`; decl at `green-thread-scheduler.cc:36` |
+| Spill covers x0–x17/x29/sp/x30 only — **x25 (execution state) and x26 (root) are NOT saved** | `green-thread-asm.cc:12-17` |
+| `GreenThread::resume_cb_/resume_data_` exist but are never set or called | `green-thread.h:197-201`; `green-thread.cc:72-73` |
+| The only production park (`BlockGreenThread`) runs **in the drive loop after the body's frames have unwound**; resume is exclusively fresh `PerformCheckpoint`/`fn->Call` re-entry | `src/green_threads.cc:8152-8153`; `:7400-7410`, `:8011-8022` |
+| Async-body descriptors deliberately own nothing execution-shaped: "holds no arch stack or COW view — it only carries the kBlocked state + reactivation flag" | `src/green_threads.cc:7376-7381` |
+| The nearest "pause mid-execution" analog is the forced-GC handshake — but it parks on a CV **in place on the same C++ frame**, not a stack capture | `deps/v8/src/execution/green-thread-cow.cc:496-548` |
+
+The non-blocking **async** RPC template already exists and must not be regressed:
+service marks the request `promise_pending` + done immediately, the trampoline returns a
+green Promise, the body's `await` parks via `pending_bridges` + `BlockGreenThread` + the
+park predicate (`src/green_threads.cc:4729-4771`, `:276`). Fix C extends this park
+discipline to the **sync-value** shape — it does not replace it.
+
+### Why the cheap alternatives are excluded
+
+- **Promise-ify the sync API** (return bridge Promises from all trampolines): breaks the
+  synchronous JS contract — `res.write()` must return the backpressure boolean
+  (`gt_parallel_proxy.js:107,161`); `ok` would be a Promise. Rejected by CEO (API must
+  stay sync from the body's view).
+- **Narrow robustness fix** (on unexpected rc, recheck `done`; exit with the valid
+  result if the servicer completed — the observed Dec-9 fire had `done=1 ok=1`): kept as
+  the **documented fallback** (§7), not the chosen direction.
+
+## 3. What must be built (the four requirements)
+
+From the audit's bottom line, expanded:
+
+1. **A real switch seam.** Wire the dead ARM64 restore
+   (`green-thread-asm.cc:92-150`) plus an SP/LR swap so the callback's native frames
+   live on the per-GT mmap'd stack (`green-thread-scheduler.cc:157-175`) — the stack
+   exists; nothing switches onto it. **x64 needs a restore function written from
+   scratch** (save-only today, `green-thread-asm.cc:174-180`) — mandatory, because
+   x64-LINUX is an arch-conditional-ON platform (AGENTS.md, since X5).
+2. **Full arch-context capture/restore.** Extend beyond x0–x17: ARM64 x18–x28 + FP
+   state, and — critically — **x25/x26**, which the existing spill does not cover.
+   x25 discipline: re-armed fresh at every JS entry (`builtins-arm64.cc:688-699,
+   980-996`), transported via the shared `IsolateData::execution_state_base_` mirror
+   (`macro-assembler-arm64-inl.h:1242-1277`, esp. :1253-1275), written under the
+   mutator lock (`src/green_threads.cc:11920-11930`), re-armed post-deopt
+   (`deps/v8/src/deoptimizer/deoptimizer.cc:1321-1333`). A parked frame must save x25
+   and re-present the correct mirror on resume; a stale/wrong x25 is the exact class
+   that produced the `GetRootForNonJSReceiver` FATAL history (AGENTS.md playbooks).
+3. **Isolate-entry hygiene + GC survival for a parked mid-frame body.** Resume must
+   re-present a valid `PerIsolateThreadData`/entry-stack chain (the
+   worker_scope-inside-mutator-lock lesson, `src/green_threads.cc:11920-11930`), and
+   the parked body must survive GC across pass boundaries: its C stack + JS frames must
+   be visible as roots. Precedent to extend: `PublishGCRootsForCollector` +
+   `PollForGCRequest` handshake (`green-thread-cow.cc:496-548`) and the existing
+   `stack_top()` GC scan (`heap-ref-table.cc:278`) — but neither has ever faced a
+   *real* parked frame. CoW dirty-set flush (`FlushGreenThreadDirtySet`,
+   `green-thread-cow.h:106`) must run across suspension.
+4. **Scheduler mid-frame state.** The runnable-queue / parked-list split
+   (`green-thread-scheduler.h:48-181`; `BlockGreenThread` :435-482;
+   `DrainReactivations` :496-539) already fits a parked body; what's missing is any
+   machinery that treats a *mid-frame* descriptor as resumable rather than re-entrant.
+
+## 4. Staged plan (each stage has a kill gate)
+
+### F0 — Plan (this doc). Gate: CEO sequencing sign-off (§5).
+
+### F1 — Switch-seam feasibility spike (ARM64 only, no RPC semantics)
+- Wire the ARM64 restore seam + SP/LR swap; enter the per-GT stack for a test body.
+- In-process minimal test: green body calls a **test-only** proxy method whose
+  trampoline switches onto the GT stack, runs a fake inline "service", switches back,
+  and returns the value to JS. No servicer thread, no cross-thread resume, **no GC
+  while parked** (forbidden until F3 — the test must assert that).
+- Verify: spike test passes in both GC modes; full conduit acceptance suite unchanged
+  (the spike path is flag-gated off by default); no zombie nodes; `-j20` builds only.
+- **KILL GATE:** if the seam corrupts state, crashes under any existing gate, or the
+  suite regresses → abort Fix C, ship the §7 fallback, close item 13 as
+  "hardened; root cause platform-level; Fix C aborted at F1".
+
+### F2 — Full context capture + x25 discipline + x64 port
+- Extend spill/restore to x18–x28 + FP; save/restore x25/x26 per §3.2; resume-side
+  isolate-entry hygiene per §3.3.
+- Port the restore seam to x64 (write-from-scratch; develop behind the existing
+  arch-conditional gates; validate on the x64-LINUX CI path or gate x64 OFF for the
+  spike with an honest note).
+- Verify: spike test + forced-GC-while-parked still forbidden (gate stays); deopt
+  round-trip test (x25 re-arm, `deoptimizer.cc:1321-1333`); 4 shape probes; suite.
+- **KILL GATE:** instability under deopt or any x25 mis-arm signature → reassess
+  before continuing (this is the class that previously took down serial mode).
+
+### F3 — GC survival of parked frames
+- **Sequencing-dependent — see §5.** Shared-heap route: extend the GC handshake to
+  publish parked-frame roots (register the parked GT stack in the root scan path,
+  `heap-ref-table.cc:278` precedent; `PublishGCRootsForCollector` coverage for the
+  parked frame's handles); CoW dirty-set flush across suspension.
+- Own-heap (post-Phase-B) route: each parked body's isolate owns its heap → roots are
+  per-isolate trivial; F3 shrinks to an isolate-entry hygiene check.
+- Verify: forced GC during park (GC pause handshake fires cleanly); 60×60 CoW stress
+  **with parked RPC bodies**; both GC modes; no `GetRootForNonJSReceiver`-class FATAL.
+- **KILL GATE:** GC corruption with parked frames → abort (this is the exact FATAL
+  family that broke `require('fs')` pre-Phase-B).
+
+### F4 — Node-side integration: RPC parks instead of waits
+- Trampolines (instance-call `:4300`, call `:4691`, require ~`:4903`): on a sync RPC,
+  enqueue the request, **park mid-frame** (switch onto GT stack / mark body parked),
+  return control to the drive loop. Servicer completion reactivates the parked body;
+  resume runs the rest of the trampoline (deserialize → `args.GetReturnValue().Set`).
+- Drive loop: mid-frame-parked bodies join the I/O-parked park predicate
+  (`pending_bridges`-style atomics under `react_mutex_`, `src/green_threads.cc:276,
+  :7688`); `BlockGreenThread` grows a mid-frame variant; `DrainReactivations` resumes
+  frames, not just re-entries.
+- Settle-capture discipline: the one-shot pump and PersistDrive service paths must
+  complete a req whose body park was cancelled at settle (the `:4759-4768` lesson —
+  no reaction enqueued onto a destroyed microtask queue).
+- `EmbRpcRoundTrip` loses its cv.wait loop; the live-req registry + canaries
+  (`:3923-3967`, `:1058-1143`) are retained and re-pointed at the **park** (an
+  in-flight park delete is still named honestly); `GT-REQ-WAIT-FAIL` diagnostics die
+  with the wait and are replaced by park diagnostics.
+- Verify: the X7.5 fire gate (`proxy:4-embodies-parallel-backpressure`) under stress;
+  full acceptance suite; Path-A parallel suite; T7 spider; concurrent-spawn gate
+  (X7.3a family, both GC modes); 4 shape probes; zombie-bracket after every run.
+- **KILL GATE:** any new hang class in the concurrent-spawn gates → stop; the D''
+  fallback interaction is the first suspect.
+
+### F5 — Campaign verification + bookkeeping
+- `tests/green-threads-conduit/conduit_acceptance.sh` (GT_SHARED_HEAP=1
+  GT_NUM_WORKERS=4) ALL_GREEN; Path-A suite; proxy stress loop ≥20 runs (the
+  historical ~50% fire window — dormancy requires a stress pass, not a smoke pass);
+  T7 spider regression; timing/benchmark gate (AGENTS.md §3: context-switch-per-RPC
+  vs cv.wait must be measured, not assumed).
+- CEO.md item 13 → CURED (with F-stage evidence); item 19 cross-ref; this doc's
+  status → SHIPPED; X7.5 plan doc updated to point here. One commit.
+
+## 5. Sequencing decision — the Phase B fork (OPEN, needs CEO call)
+
+Phase B (own-heap Node isolates per body + MessagePort bridge — **Design A, the
+governing constraint in AGENTS.md "Green spawn"**) dissolves F3's hardest sub-problem:
+under own-heap isolates a parked body's roots are per-isolate trivial, and the
+shared-heap GC-root machinery built in F3 would be throwaway.
+
+- **Option 1 — Phase B first, then F1–F5.** Cleanest GC story; Phase B independently
+  cures the `require('fs')` crash class. Cost: Phase B is itself campaign-sized;
+  Fix C lands much later.
+- **Option 2 — Fix C first on shared heap.** F3 must build shared-heap parked-frame
+  GC machinery that Phase B later replaces — throwaway work + the highest-risk GC
+  surface first. Not recommended.
+- **Option 3 — F1/F2 spike first, then decide (RECOMMENDED).** The riskiest unknown
+  in the entire campaign is whether the switch seam works at all. F1–F2 are
+  heap-model-agnostic (asm + context capture, no GC-during-park, no RPC semantics),
+  bounded (~2 builds + suite), and decisive. If the spike survives its kill gates,
+  sequence Phase B → F3–F5 with a proven seam in hand; if it fails, the fallback
+  ships cheap and the campaign is avoided entirely.
+
+## 6. Risks
+
+- **New crash classes.** This codebase's history is a litany of subtle corruption
+  (CoW copy-move tearing, x25 mirror races, GC-root FATALs). Mid-frame suspension adds
+  a state dimension every existing guard must survive. Mitigation: stage kill gates,
+  flag-gated spike paths, full-suite verification per stage.
+- **x64 restore written from scratch.** No dead code to wire on x64; x64-LINUX is an
+  ON platform. Mitigation: F2 gates x64 OFF honestly if the port slips, with the
+  arch-conditional mechanism already in `features.gypi`.
+- **Performance.** Context-switch-per-RPC vs cv.wait is unmeasured. Mitigation: F5
+  benchmark gate; sync RPCs on the hot conduit path (`res.write` in a tight loop,
+  `gt_parallel_proxy.js:107`) must not regress wall-clock beyond noise.
+- **Scope creep.** F4 touches three trampolines, both topologies, and the drive loop.
+  Mitigation: every stage independently verifiable and revertible; one build per
+  stage batch (AGENTS.md build discipline).
+
+## 7. Documented fallback (abort path)
+
+If any kill gate fires: ship the **narrow robustness fix** — in the `EmbRpcRoundTrip`
+wait loop, on an unexpected rc recheck `done` under `req->mtx`; if the servicer
+completed (`done=1`), exit with the valid result instead of aborting; keep the named
+abort (`EmbRpcReqWaitFailDiag` → `abort()`, `:1142`→`:1105`) only for a genuinely
+stuck wait (`done` still false). ~20 lines, cures the observed Dec-9 fire shape
+(`done=1 ok=1`, spurious platform EINVAL). CEO.md item 13 closes as "hardened;
+root cause platform-level; Fix C aborted at F&lt;N&gt; with evidence." This is a
+robustness cure, not a shape elimination — the blocking wait (and the X7.3a hang
+class) remain, instrumented and self-naming.
+
+## 8. Verification inventory (all stages)
+
+| Check | Command/vehicle |
+|---|---|
+| Build | `ninja -C out/Release node -j20 2>&1 \| tee /tmp/build.log`; confirm `LINK node`, 0 `error:` |
+| Preflight | pwd/toplevel/branch + no running build + no zombie node (AGENTS.md gates) |
+| Spike tests | F1/F2 in-process harnesses (both GC modes; forced-GC forbidden until F3) |
+| Suite | `tests/green-threads-conduit/conduit_acceptance.sh` (GT_SHARED_HEAP=1 GT_NUM_WORKERS=4) |
+| Fire gate | `proxy:4-embodies-parallel-backpressure` + ≥20-run stress loop |
+| Parallel | Path-A parallel suite (14 gates); concurrent-spawn (X7.3a family) |
+| Regression | T7 spider (w0..w3 spread, w4 RPC, HN_SPIDER_OK); 4 shape probes |
+| Stress | 60×60 CoW with parked bodies (F3+); benchmark gate (F5) |
+| Hygiene | zombie-bracket before/after every node run; diff red-flag scan per commit |
