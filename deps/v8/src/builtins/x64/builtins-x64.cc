@@ -434,6 +434,11 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
   //     CurrentExecutionStateBase() as arg 7.
   if (entry_trampoline == Builtin::kRunMicrotasksTrampoline) {
     __ movq(kExecutionStateRegister, kCArgRegs[2]);
+    // Pad to 4 bytes: the reg-mem arm below emits REX+8B+ModRM+disp8, and
+    // handler_entry (bound after this block) must land at the same offset in
+    // every JSEntry variant -- SetJSEntryHandlerOffset CHECKs it
+    // (builtins.h:464). A bare reg-reg movq would be 1 byte short.
+    __ nop();
   } else if (entry_trampoline == Builtin::kJSEntryTrampoline ||
              entry_trampoline == Builtin::kJSConstructEntryTrampoline) {
 #ifdef V8_TARGET_OS_WIN
