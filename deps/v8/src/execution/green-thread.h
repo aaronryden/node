@@ -325,14 +325,18 @@ V8_EXPORT_PRIVATE GreenThread* CurrentGreenThread();
 // Called by the scheduler when switching between green threads.
 V8_EXPORT_PRIVATE void SetCurrentGreenThread(GreenThread* thread);
 
-// --- Fix C F1: context-switch seam (mid-native-callback suspension) ---
+// --- Fix C F1/F2: context-switch seam (mid-native-callback suspension) ---
 // Pure hand-written asm leaf functions (deps/v8/src/execution/
-// green-thread-asm.cc, ARM64). Save the full callee-saved context (x19-x30 +
-// sp -- includes V8's x25 execution-state and x26 root), switch sp onto a
-// per-thread stack, run a service there, resume to the saved continuation.
-// `buf` must be 128 bytes, 16-byte aligned. save returns 0 on the initial
-// call and `val` after resume; resume/to_stack do not return to the caller.
+// green-thread-asm.cc, ARM64). Save the full callee-saved context per AAPCS64
+// (x18-x30 + sp + FP d8-d15 -- includes V8's x25 execution-state and x26
+// root), switch sp onto a per-thread stack, run a service there, resume to the
+// saved continuation. `buf` must be kGreenThreadSwitchBufSize bytes, 16-byte
+// aligned. save returns 0 on the initial call and `val` after resume;
+// resume/to_stack do not return to the caller.
 // See plans/green-threads-fixc-callback-suspension.md.
+// Seam context-buffer size in bytes; 16-byte-aligned layout documented in
+// green-thread-asm.cc (GPRs x18-x30 + sp, then callee-saved FP d8-d15).
+constexpr size_t kGreenThreadSwitchBufSize = 192;
 extern "C" {
 V8_EXPORT_PRIVATE int green_thread_switch_save_arm64(uint8_t* buf);
 V8_EXPORT_PRIVATE void green_thread_switch_resume_arm64(const uint8_t* buf,

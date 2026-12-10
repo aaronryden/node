@@ -165,6 +165,54 @@ port, GC-forbidden-until-F3 enforcement).
   "hardened; root cause platform-level; Fix C aborted at F1".
 
 ### F2 — Full context capture + x25 discipline + x64 port
+
+**STATUS 2026-12-10: F2 COMPLETE -- full AAPCS64 context capture + deopt
+round-trip proof; x64 gated OFF with honest note; kill gate ALL_GREEN.**
+
+- **Context capture (DONE).** The seam now saves/restores the full AAPCS64
+  callee-saved set: GPR x19-x30 + sp (F1) PLUS FP d8-d15 and x18 (F2). The FP
+  gap was REAL: AAPCS64 sec 5.1.2 marks v8-v15 callee-saved and every setjmp
+  implementation (LLVM libc, bionic, libmprompt) preserves them -- the F1
+  integer-only spike hid it. x18 is the Apple platform register (caller-saved
+  under AAPCS64, but Apple/libmprompt setjmp save it -- defensive save). Buffer
+  grew 128->192 bytes (`kGreenThreadSwitchBufSize`, green-thread.h); resume
+  reads every slot BEFORE switching sp and passes val via x0 last.
+- **x25 discipline / deopt round-trip (PROVEN).**
+  `test/parallel/test-green-threads-seam-f2.js` drives a body-local hot fn
+  through Maglev->TurboFan + OSR while interleaving 5000 seam park/resume
+  rounds under `--deopt-every-n-times=1 --trace-deopt`: "seam stable under
+  forced deopt (5000 rounds, 698 deopts observed)", exit 0, no zombies. The
+  post-deopt x25 re-arm is handled by the deoptimizer itself
+  (`deoptimizer.cc:1321-1329` re-presents
+  `Isolate::CurrentExecutionStateBase()`); the sync spike leaves the mirror
+  unchanged across the park, so save/restore x25 is correct. The stale-mirror
+  FATAL class is the ASYNC case (F4, cross-drive park). Forced-GC-while-parked
+  stays forbidden (gate unchanged; F3).
+- **§3.3 isolate-entry hygiene: NO-OP for the sync spike.** Resume happens on
+  the same OS thread, so PerIsolateThreadData / entry-stack chain is unchanged;
+  cross-thread resume arrives with F4 (async park across drive iterations).
+  Documented, no code.
+- **x64: gated OFF with honest note.** No x64-LINUX machine here (plan allows
+  "gate x64 OFF for the spike with an honest note"). GreenSeamTest was already
+  arch-gated (throws "ARM64-only" on x64); GreenSeamService is now wrapped in
+  `#if V8_TARGET_ARCH_ARM64` so NO build config can reference the ARM64-only
+  resume symbol. x64 restore port deferred to Phase B / F4.
+- **Finding (green-body boundary, NOT a seam bug):** module-scope
+  function-bearing values (e.g. the `assert` module) do NOT survive the closure
+  lift into green bodies (`lib/green_threads.js:162-163` "no module scope";
+  install-site comment: closure lift skips function-bearing captured values) --
+  a body referencing them dies with "X is not a function". The F2 probe uses a
+  body-local fn + explicit throws. Remember for any future in-body test.
+- **Verification (all vs the final binary).** F1 seam test re-run green; F2
+  deopt probe green; 4 drive-shape probes (createOnly/streamEof/streamPause/
+  pullOnce via /tmp/gt_t9_probe.js, GT_SHARED_HEAP=1 GT_NUM_WORKERS=4) all
+  rc=0; conduit acceptance suite ALL_GREEN 30/30 (kill gate -- X7.5-prone
+  proxy:4 + hardening:r9-r10 canary gates pass); T7 spider HN_SPIDER_OK
+  (MAX_LINKS=4 CONCURRENCY=2, w0..w3 spread, GT-busy/wall overlap x1.3).
+
+Next: §5 sequencing fork (Option 3 RECOMMENDED) -> Phase B decision (own-heap
+isolates, Design A) -> F3 (GC survival of parked frames) / F4 (RPC parks).
+
 - Extend spill/restore to x18–x28 + FP; save/restore x25/x26 per §3.2; resume-side
   isolate-entry hygiene per §3.3.
 - Port the restore seam to x64 (write-from-scratch; develop behind the existing

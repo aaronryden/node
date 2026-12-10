@@ -165,10 +165,19 @@ extern "C" void green_thread_restore_registers_arm64(const uint8_t* src) {
 // pure asm leaf has no prologue, so the saved sp is the CALLER's sp at the bl
 // point -- the correct value for the resume.
 //
-// Context buffer layout (128 bytes, 16-byte aligned), full callee-saved set:
-//   [0..79]  x19-x28   (x25 = V8 execution-state, x26 = V8 root -- the two the
-//                      GC-visibility spill above (x0-x17) does NOT cover)
-//   [80..87] x29 (fp)   [88..95] x30 (lr = continuation)   [96..103] sp
+// Context buffer layout (192 bytes, 16-byte aligned), full callee-saved set
+// per AAPCS64 sec 5.1.1-5.1.2 (GPR x19-x30 + sp; FP d8-d15; x18 platform reg):
+//   [0..79]    x19-x28   (x25 = V8 execution-state, x26 = V8 root -- the two the
+//                         GC-visibility spill above (x0-x17) does NOT cover)
+//   [80..87]   x29 (fp)   [88..95] x30 (lr = continuation)   [96..103] sp
+//   [104..111] x18 (platform register -- defensive save; AAPCS64 treats it as
+//                         caller-saved unless it is the platform register, but
+//                         Apple/libmprompt setjmp save it, so we do too)
+//   [112..175] d8-d15 (callee-saved FP = low 64 bits of v8-v15, AAPCS64 5.1.2.
+//                         F2 added these: the F1 integer-only spike hid the gap,
+//                         but a parked frame with live d8-d15 across the switch
+//                         would corrupt -- the C++ compiler keeps live values in
+//                         callee-saved d8-d15 across calls per the ABI)
 //
 // Symbol prefix: Mach-O (macOS) prepends '_' to C symbols; ELF (Linux) does
 // not. The pure-asm labels must match the compiler's references on each OS.
@@ -181,8 +190,8 @@ extern "C" void green_thread_restore_registers_arm64(const uint8_t* src) {
 
 __asm__(
 // int green_thread_switch_save_arm64(uint8_t* buf)
-//   x0 = buf. Save x19-x30 + sp; return 0. Leaf: sp here == caller's sp at the
-//   bl point (bl does not push; lr=x30 holds the continuation).
+//   x0 = buf. Save x18-x30 + sp + d8-d15; return 0. Leaf: sp here == caller's
+//   sp at the bl point (bl does not push; lr=x30 holds the continuation).
 ".text\n"
 ".globl " GT_SEAM_SYM("green_thread_switch_save_arm64") "\n"
 ".align 2\n"
@@ -196,11 +205,18 @@ GT_SEAM_SYM("green_thread_switch_save_arm64") ":\n"
 "  str x30, [x0, #88]\n"
 "  mov x9, sp\n"
 "  str x9, [x0, #96]\n"
+"  str x18, [x0, #104]\n"
+"  stp d8, d9, [x0, #112]\n"
+"  stp d10, d11, [x0, #128]\n"
+"  stp d12, d13, [x0, #144]\n"
+"  stp d14, d15, [x0, #160]\n"
 "  mov x0, #0\n"
 "  ret\n"
 
 // void green_thread_switch_resume_arm64(const uint8_t* buf, int val)
-//   x0 = buf, x1 = val. Restore x19-x30 + sp; x0 = val; ret to the continuation.
+//   x0 = buf, x1 = val. Restore x18-x30 + sp + d8-d15; x0 = val; ret to the
+//   continuation. Every buffer read happens before sp is switched and before x0
+//   is overwritten with val (x9 is scratch; x0/x1 are caller-saved, not saved).
 ".globl " GT_SEAM_SYM("green_thread_switch_resume_arm64") "\n"
 ".align 2\n"
 GT_SEAM_SYM("green_thread_switch_resume_arm64") ":\n"
@@ -211,6 +227,11 @@ GT_SEAM_SYM("green_thread_switch_resume_arm64") ":\n"
 "  ldp x27, x28, [x0, #64]\n"
 "  ldr x29, [x0, #80]\n"
 "  ldr x30, [x0, #88]\n"
+"  ldr x18, [x0, #104]\n"
+"  ldp d8, d9, [x0, #112]\n"
+"  ldp d10, d11, [x0, #128]\n"
+"  ldp d12, d13, [x0, #144]\n"
+"  ldp d14, d15, [x0, #160]\n"
 "  ldr x9, [x0, #96]\n"
 "  mov sp, x9\n"
 "  mov x0, x1\n"

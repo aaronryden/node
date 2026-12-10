@@ -7281,11 +7281,12 @@ namespace {
 // fresh stack is a different sp; we must not depend on the caller's frame
 // locals). Plain new/delete -- NOT V8-GC-managed.
 struct GreenSeamContext {
-  // 128-byte, 16-byte-aligned seam buffer: the full callee-saved save
-  // (x19-x30 + sp). x25 (V8 execution-state) and x26 (V8 root) live inside
-  // x19-x28, so this covers the exact registers the GC-visibility spill
-  // (x0-x17 only) misses.
-  alignas(16) uint8_t buf[128];
+  // 192-byte (kGreenThreadSwitchBufSize), 16-byte-aligned seam buffer: the
+  // full callee-saved save per AAPCS64 (x18-x30 + sp + FP d8-d15). x25 (V8
+  // execution-state) and x26 (V8 root) live inside x19-x28; d8-d15 are the
+  // callee-saved FP registers (F2 added them -- the F1 integer-only spike hid
+  // the gap). Layout: green-thread-asm.cc.
+  alignas(16) uint8_t buf[192];
   int32_t input;
   int32_t result;
   bool service_ran;
@@ -7297,12 +7298,22 @@ struct GreenSeamContext {
 // the resume call -- no V8, no allocation, no GC (a GC while parked is
 // forbidden until F3). Produces the result and resumes the caller's saved
 // continuation; it never returns to switch_to_stack.
+//
+// ARM64-ONLY (Fix C F2 honest note): the resume symbol below is defined only
+// in the ARM64 asm branch of green-thread-asm.cc. The x64 restore seam is
+// deferred (plan F2: "validate on the x64-LINUX CI path or gate x64 OFF for
+// the spike with an honest note" -- no x64-LINUX machine is available here, so
+// it is gated OFF). Without this guard an x64 build would reference the
+// ARM64-only symbol from an anonymous-namespace function and fail to link;
+// GreenSeamTest's own arch gate (below) throws "ARM64-only" on x64 instead.
+#if V8_TARGET_ARCH_ARM64
 void GreenSeamService(void* arg) {
   auto* ctx = static_cast<GreenSeamContext*>(arg);
   ctx->result = ctx->input * 2 + 1;
   ctx->service_ran = true;
   vi::green_thread_switch_resume_arm64(ctx->buf, ctx->result);
 }
+#endif  // V8_TARGET_ARCH_ARM64
 
 }  // namespace
 
