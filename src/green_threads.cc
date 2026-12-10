@@ -11282,8 +11282,34 @@ static void GreenAssertNotEqual(const FunctionCallbackInfo<Value>& args) {
   }
 }
 
+// The OS thread ID (as a 32-bit hash) of the thread EXECUTING this callback.
+// Registered on BOTH sides of the binding on purpose:
+//  - emb side (InitGreenThreads): powers lib/green_threads.js's threadId()
+//    wrapper -- it reports the thread running the binding call (the main loop,
+//    or the emb RPC service thread when invoked from a bridged closure).
+//  - green `g` shell (InstallGreenBindingShell): a DIRECT native callback on
+//    the green side. Unlike every require('green_threads') RPC passthrough
+//    (which executes on the emb service thread), this runs ON the calling
+//    thread -- so a green body reports the drive worker that owns it right
+//    now, which is how an example can observe GT scheduling across OS threads.
+// splitmix32 finalizer over pthread_self(): small, stable within a run, exact
+// in a JS Number (the lib wrapper documents "the OS thread ID, as a hash").
+static void GreenThreadId(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  const uint64_t t = static_cast<uint64_t>(
+      reinterpret_cast<uintptr_t>(pthread_self()));
+  uint32_t x = static_cast<uint32_t>(t ^ (t >> 32));
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  x ^= x >> 16;
+  args.GetReturnValue().Set(Number::New(iso, static_cast<double>(x)));
+}
+
 // Install the green native-binding shell (spawn/spawnAll/yield/addrOf/
-// cowCloneOf/version) under the `g`/`green_threads`/`gt` aliases on green_ctx.
+// cowCloneOf/threadId/version) under the `g`/`green_threads`/`gt` aliases on
+// green_ctx.
 // A body that references the binding as a free variable resolves it against
 // these green globals: the closure lift re-parses function-bearing captured
 // values into fresh green code that never carries their native methods and
@@ -11318,6 +11344,9 @@ static void InstallGreenBindingShell(Local<Context> green_ctx,
   set_method("yield", Yield);
   set_method("addrOf", AddrOf);
   set_method("cowCloneOf", CowCloneOf);
+  // Direct green-side thread identity: a body calling g.threadId() gets the OS
+  // thread executing IT (the drive worker), not the emb RPC service thread.
+  set_method("threadId", GreenThreadId);
 
   g_shell->Set(
       green_ctx,
@@ -11479,6 +11508,11 @@ void InitGreenThreads(Local<Object> exports,
   node::SetMethod(context, exports, "yield", Yield);
   node::SetMethod(context, exports, "addrOf", AddrOf);
   node::SetMethod(context, exports, "cowCloneOf", CowCloneOf);
+  // lib/green_threads.js's threadId() wrapper indexes this; before it existed
+  // the wrapper threw "native.threadId is not a function". Same direct
+  // callback as the green `g` shell registration -- on this side it reports
+  // the emb thread running the binding call.
+  node::SetMethod(context, exports, "threadId", GreenThreadId);
   node::SetMethod(context, exports, "__concurrent_entry", ConcurrentEntry);
   node::SetMethod(context, exports, "__m2_probe", M2Probe);
   node::SetMethod(context, exports, "__drive_persist", PersistDrive);
