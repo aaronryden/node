@@ -10,7 +10,8 @@
 //
 //   main:  fetch(home) -> parse story rows
 //          for each story: g.spawn(hnStoryWorker, [fetchPage, ...], {})
-//   body:  fetchPage = __rpcLive(fetchPageMarker)   // {kind:'fn'} RPC marker
+//   body:  fetchPage arrives ALREADY RESOLVED -- the conduit wrapper turns the
+//          {kind:'fn'} RPC marker into a live callable before the body runs
 //          article = await fetchPage(storyUrl)      // real fetch, GT-initiated
 //          comments = await fetchPage(commentsUrl)  // GT-owned child fetch #2
 //          return { id, title, article:{status,text,...}, comments:{...} }
@@ -24,8 +25,9 @@
 // methods survive (res.text is not a function; res.status is undefined).
 // The sanctioned shape instead passes a MAIN-THREAD closure as a spawn arg:
 // EmbRpcClassifySpawnArg registers any emb function as a {kind:'fn'} marker
-// (process-lifetime method registry), the body resolves it with __rpcLive on
-// its own worker, and the call runs the REAL fetch in the embedding realm.
+// (process-lifetime method registry); the conduit wrapper auto-resolves it into
+// a live callable on the body's own worker, and the call runs the REAL fetch in
+// the embedding realm.
 // Only the settled result crosses -- a plain {status, text} object and Errors
 // both round-trip faithfully (same marker machinery gt_parallel_proxy.js uses
 // for http.get). The GT still owns the fetch: it initiates it, awaits it,
@@ -109,15 +111,15 @@ const fetchPage = (url) => {
 // --- the green body (one GT per story; both child fetches are GT-owned) ----
 // Self-contained: every helper is defined IN-BODY (module-scope free variables
 // are not reliably lifted onto a green body's context; the text cap rides as
-// a scalar arg). fetchPage resolves from the marker on this body's own worker;
-// the leading await parks the body until the first drive pass so RPC affinity
-// is pinned (gt_parallel_proxy convention). Parsing is string-only -- no
+// a scalar arg). fetchPage arrives ALREADY RESOLVED: the conduit wrapper maps
+// __rpcLive over the spawn args after its own park, on this body's owning
+// worker (RPC affinity pinned). Parsing is string-only -- no
 // Buffer/TextDecoder needed because fetchPage settles to a green-realm string.
 // `conn` is injected by the conduit wrapper as the body's LAST arg (see
 // greenConduitBody in lib/green_threads.js) -- it carries the live phase
 // feed to the main loop's port.
 async function hnStoryWorker(
-  pageMarker,
+  fetchPage,
   id,
   title,
   url,
@@ -125,9 +127,6 @@ async function hnStoryWorker(
   maxText,
   conn,
 ) {
-  const fetchPage = __rpcLive(pageMarker);
-  await null;
-
   // LIVE OBSERVATION: `g` here is the green native shell (free variable ->
   // green-realm global; the closure lift skips function-bearing module
   // bindings). g.threadId() is a DIRECT native callback -- it hashes

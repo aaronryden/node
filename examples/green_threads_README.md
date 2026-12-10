@@ -285,6 +285,18 @@ result flows back. Two ways to touch Node modules inside a body:
   is green: `typeof process === 'undefined'` is the proof. (One-shot `spawn` /
   `spawnAll` bodies are the conduit host's siblings, not its home — stream
   bodies belong in `conduit` / `conduitDrive`.)
+- **Passing a real embedding function or object into a body** — any emb function
+  or instance among the spawn args is classified at the boundary into an RPC
+  marker (`{kind:'fn'}` / `{kind:'instance'}`; emb objects can't cross isolates
+  directly — the shared emb heap would crash the green GC). In **conduit** mode
+  the wrapper auto-resolves markers into live callables / proxies before your
+  body runs, so the body's parameters arrive ready to call — no ceremony.
+  One-shot bodies resolve them with the global `__rpcLive(marker)` themselves
+  (total + idempotent: plain data and already-resolved values pass through).
+  Markers are plain objects, so never end the spawn args with one (a trailing
+  plain object is the conduit-options trap). Worked example:
+  `examples/gt_fetch_hn_spider_example.js` rides the WHATWG `fetch` closure this
+  way — one GT per story, each owning both of its child fetches.
 
 Always return **JSON-safe plain data** (no `BigInt`, no `req`/`res` handles) so the
 main loop can stringify the response.
