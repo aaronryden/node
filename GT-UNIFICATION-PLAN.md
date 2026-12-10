@@ -1,6 +1,9 @@
 # Green Threads Unification Plan
 
-Status: Stage 1 designed, ready to implement (pending final go-ahead)
+Status: Stage 1 APPROVED (Phase A — parallelize on the shared grouped heap now;
+own-heap Design A deferred to Phase B). Implementation ACTIVE 2026-12-09; exact
+todos tracked in CEO.md item 19 (X8), executed one at a time by subagents under
+CEO direction.
 Last updated: 2026-12-09
 Worktree: `/Users/aryden/dev/node-v26`, branch `feature/green-threads`
 
