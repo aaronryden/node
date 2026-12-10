@@ -104,6 +104,36 @@ From the audit's bottom line, expanded:
 ### F0 — Plan (this doc). Gate: CEO sequencing sign-off (§5).
 
 ### F1 — Switch-seam feasibility spike (ARM64 only, no RPC semantics)
+
+**STATUS 2026-12-10: PRIMITIVE PROVEN STANDALONE (SEAM_OK).** The core question --
+"does a context-switch seam work at all?" -- is answered YES at the asm level.
+Evidence: `plans/green-threads-fixc-seam-spike.cc` (standalone, `clang++ -arch arm64
+-O0`, all green, rc=0):
+- T1 switch + resume + result: `result=42`, service ran on a DIFFERENT stack, and the
+  main-stack `marker=0xcafebabe` survived (sp/x29/x30 save-restore correct).
+- T2 repeatability: 3 switch cycles, no corruption, `last_result=44`.
+- T3 callee-saved preservation: a pattern loaded into x19-x28 BEFORE setjmp comes back
+  intact after resume -- **x25=0x7777 (V8 execution-state) and x26=0x8888 (V8 root)
+  preserved**, the exact registers the existing GC-visibility spill (x0-x17) misses.
+
+**MATERIAL CHANGE vs. this plan's original F1 sketch:** the "dead ARM64 restore seam"
+(`green-thread-asm.cc:92-150`) is the WRONG shape for this work -- it ends in `ret` to
+the saved x30 (tail-call resume-to-caller), not a mid-callback continuation jump. The
+spike therefore BUILT a new setjmp/longjmp-style primitive (three PURE hand-written asm
+leaf functions: `green_thread_setjmp_arm64` / `_longjmp_arm64` / `_call_on_stack_arm64`,
+full callee-saved x19-x30+sp save). Critical lesson: these MUST be pure asm -- a C++
+function body gets a compiler prologue that adjusts sp, and saving that post-prologue sp
++ ending in `ret` (skipping the epilogue) corrupts the caller's stack (the first two
+spike crashes were exactly this). The primitive, once wired into V8, moves into
+`deps/v8/src/execution/green-thread-asm.cc`.
+
+**REMAINING F1 SCOPE (V8 integration, NOT yet done):** run the same switch inside a real
+green body + native-callback trampoline. This is where the real risk lives -- the
+standalone test proves the asm mechanism but NOT the V8-state interactions: x25 *arming
+discipline* (x25 armed at JS entry + transported via the `execution_state_base_` mirror),
+handle-scope validity across the park, and (F3) GC survival of parked frames. Requires
+full V8/node builds.
+
 - Wire the ARM64 restore seam + SP/LR swap; enter the per-GT stack for a test body.
 - In-process minimal test: green body calls a **test-only** proxy method whose
   trampoline switches onto the GT stack, runs a fake inline "service", switches back,
