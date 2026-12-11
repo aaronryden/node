@@ -132,6 +132,86 @@ void MacroAssembler::StoreRootRelative(int32_t offset, Register value) {
   movq(Operand(kRootRegister, offset), value);
 }
 
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+// Bit index of IsolateExecutionModeFlag::kIsGreenThread in
+// IsolateData.execution_mode_ (1 << 2). Read by the JS-entry arming code below
+// to branch to the per-worker r12 override under green multi-worker mode.
+// Mirrors macro-assembler-arm64-inl.h:1240.
+static constexpr int kGreenExecutionModeBit = 2;
+
+void MacroAssembler::InitializeExecutionStateRegister() {
+  // Arm r12 to the ExecutionState block Isolate::thread_local_top() addresses,
+  // so generated field access and the exception walk read the same bytes.
+
+  // Serial fast path (green_thread_mode_ clear): root-relative lea to the shared
+  // ThreadLocalTop. Byte-identical to upstream's kRootRegister field routing, no
+  // runtime call and no EXTERNAL_REFERENCE reloc, so the JS-entry builtins stay
+  // isolate-independent. This also matches thread_local_top() off-green.
+  leaq(kExecutionStateRegister,
+       Operand(kRootRegister,
+               IsolateData::GetOffset(IsolateFieldId::kThreadLocalTop)));
+
+  // Multi-worker green override: every OS worker shares one heap, so r12 must be
+  // THIS worker's ExecutionState block, matching thread_local_top()'s per-OS-thread
+  // block under green_thread_mode_ -- else the handler stores the exception where
+  // UnwindAndFindHandler never reads it (throw-mode null-frame SEGV) and a body's
+  // execution-field reads (context()/context_ ...) index the wrong worker's block.
+  // Branch on the green mirror bit baked into IsolateData.execution_mode_
+  // (embeddable, loaded root-relative next to the root register). When set, reload
+  // r12 from the shared IsolateData execution_state_base_ mirror via a pure
+  // root-relative 64-bit load -- no runtime/cell call, so the entry frame's
+  // c_entry_fp/js_entry_sp/stack state is not disturbed (a CallRuntime through
+  // RuntimeCEntry -> CEntry would spuriously trip the interpreter call-limit here,
+  // which is why the arm stays a load, not a CallCFunction to
+  // CurrentExecutionStateBase()). The mirror is written by SetIsolateThreadLocals;
+  // in the M2Probe forced-GC path every such write happens under the mutator lock,
+  // so it reflects the one running worker's own block when this arm reads it (that
+  // lock serialization is what makes the shared-mirror read race-free for green
+  // bodies). Serial clears the bit, so the branch is untaken and the additive arm
+  // (r12 = root + ThreadLocalTop) stands. Mirrors macro-assembler-arm64-inl.h:
+  // 1253-1276. kExecutionMode / kExecutionStateBase are NOT whitelisted execution
+  // fields, so AsMemOperand keeps them root-relative -- exactly what the arm needs
+  // to read the mirror itself.
+  Label done;
+  movb(kScratchRegister, AsMemOperand(IsolateFieldId::kExecutionMode));
+  testb(kScratchRegister, Immediate(1 << kGreenExecutionModeBit));
+  j(zero, &done);
+  movq(kExecutionStateRegister,
+       AsMemOperand(IsolateFieldId::kExecutionStateBase));
+  bind(&done);
+}
+
+// Per-worker execution-field accessors (r12-relative). Zero generated-code
+// callers today -- mirrored from arm64 (macro-assembler-arm64.cc:2157-2180) as
+// an API-parity surface so both transports expose the same MacroAssembler
+// interface. Unlike AsMemOperand these do NOT special-case kCFunction: they are
+// the explicit per-worker accessors, and a caller that uses them opts into the
+// r12 transport (see Addendum 2 for the zero-caller status).
+void MacroAssembler::LoadExecutionField(Register destination,
+                                        IsolateFieldId id) {
+  movq(destination,
+       MemOperand(kExecutionStateRegister,
+                  static_cast<int32_t>(ExecutionState::FieldOffset(id))));
+}
+
+void MacroAssembler::StoreExecutionField(IsolateFieldId id, Register value) {
+  movq(MemOperand(kExecutionStateRegister,
+                  static_cast<int32_t>(ExecutionState::FieldOffset(id))),
+       value);
+}
+
+void MacroAssembler::LoadExecutionFieldAddress(Register destination,
+                                               IsolateFieldId id) {
+  intptr_t offset = ExecutionState::FieldOffset(id);
+  if (offset == 0) {
+    movq(destination, kExecutionStateRegister);
+  } else {
+    leaq(destination,
+         Operand(kExecutionStateRegister, static_cast<int32_t>(offset)));
+  }
+}
+#endif  // V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+
 void MacroAssembler::LoadAddress(Register destination,
                                  ExternalReference source) {
   if (root_array_available()) {
@@ -5017,6 +5097,23 @@ void CallApiFunctionAndReturn(MacroAssembler* masm, bool with_profiling,
   DCHECK(!AreAliased(thunk_arg,  // incoming parameters
                      scratch, kScratchRegister, prev_next_address_reg,
                      prev_limit_reg));
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2 site 9: r12 is the execution-state transport register, but this function
+  // uses it as prev_next_address_reg (above) and clobbers it without restoring
+  // the incoming value. Under the green flag the caller's armed r12 must survive
+  // the API callback (JS resumes execution-field access once the call returns).
+  // There is no free callee-saved register to swap in (rbx is held by the
+  // caller, r13/r14 are root/cage), so spill the incoming r12 to the stack. The
+  // extra 8 bytes (push + AllocateStackSpace = 16) keep rsp 16-byte aligned
+  // across the API call below; the matching release sits after the
+  // leave_exit_frame bind, which every returning path (normal fall-through and
+  // the delete_allocated_handles jump) converges on. The exception path
+  // (TailCallRuntime) bypasses it -- the unwinder resets rsp to the JS handler's
+  // SP, discarding these transient bytes. Mirrors the arm64 contract where x25
+  // is simply untouched here (arm64 uses x19/x20/w21 for the HandleScope regs).
+  __ pushq(r12);
+  __ AllocateStackSpace(kSystemPointerSize);
+#endif
   {
     ASM_CODE_COMMENT_STRING(masm,
                             "Allocate HandleScope in callee-save registers.");
@@ -5077,6 +5174,16 @@ void CallApiFunctionAndReturn(MacroAssembler* masm, bool with_profiling,
 
   __ RecordComment("Leave the API exit frame.");
   __ bind(&leave_exit_frame);
+
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2 site 9: release the incoming-r12 spill (see above). Every returning path
+  // converges on this bind: the normal path falls through, and the
+  // delete_allocated_handles path jumps here. addq first skips the
+  // AllocateStackSpace slot, then popq restores the caller's armed r12, so rsp
+  // and r12 both match the pre-call state before LeaveExitFrame runs.
+  __ addq(rsp, Immediate(kSystemPointerSize));
+  __ popq(r12);
+#endif
 
   Register argc_reg = prev_limit_reg;
   if (argc_operand != nullptr) {

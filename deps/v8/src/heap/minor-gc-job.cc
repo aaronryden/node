@@ -135,7 +135,8 @@ MinorGCJob::MinorGCJob(Heap* heap) V8_NOEXCEPT
       minor_gc_task_observer_(new ScheduleMinorGCTaskObserver(this, heap)) {}
 
 void MinorGCJob::TryScheduleTask() {
-  if (!v8_flags.minor_gc_task || IsScheduled() || heap_->IsTearingDown()) {
+  if (!v8_flags.minor_gc_task || IsScheduled() || heap_->IsTearingDown() ||
+      heap_->always_allocate()) {
     return;
   }
   const auto priority = v8_flags.minor_gc_task_with_lower_priority
@@ -174,8 +175,12 @@ void MinorGCJob::Task::RunInternal() {
 
   Heap* heap = isolate()->heap();
 
-  if (heap->incremental_marking()->IsMajorMarking()) {
-    // Don't trigger a minor GC while major incremental marking is active.
+  if (heap->always_allocate() || heap->incremental_marking()->IsMajorMarking()) {
+    // Don't run a (concurrent) minor GC while an AlwaysAllocateScope is armed
+    // (the green-threads GC-free window): the nursery is supposed to grow, not
+    // be collected, and evacuating the shared young gen races other workers that
+    // are mid-writing it (torn Map -> EXC_BAD_ACCESS). Mirrors the
+    // incremental-marking always_allocate guard at Heap::IncrementalMarkingLimitReached.
     return;
   }
 

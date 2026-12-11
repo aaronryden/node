@@ -28,6 +28,7 @@
 #include "src/objects/string.h"
 #include "src/objects/templates-inl.h"
 
+
 #if V8_ENABLE_WEBASSEMBLY
 #include "src/wasm/wasm-objects.h"
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -838,6 +839,8 @@ Tagged<BytecodeArray> SharedFunctionInfo::GetBytecodeArrayInternal(
 
   return GetActiveBytecodeArray(isolate);
 }
+
+
 
 Tagged<BytecodeArray> SharedFunctionInfo::GetActiveBytecodeArray(
     Isolate* isolate) const {

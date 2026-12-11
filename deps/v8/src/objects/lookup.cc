@@ -4,7 +4,14 @@
 
 #include "src/objects/lookup.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <execinfo.h>
+#include <pthread.h>
 #include <optional>
+
+#include "src/execution/thread-id.h"
+#include "src/heap/local-heap.h"
 
 #include "src/common/globals.h"
 #include "src/deoptimizer/deoptimizer.h"

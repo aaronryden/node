@@ -480,15 +480,16 @@ SSLCtxPointer TLSContext::Initialize(Environment* env) {
   {
     ClearErrorOnReturn clear_error_on_return;
     if (options_.ca.empty()) {
-      auto store = crypto::GetOrCreateRootCertStore(env);
-      X509_STORE_up_ref(store);
+      // AcquireRootCertStore hands back an OWNED reference (acquire + up_ref
+      // atomic w.r.t. a concurrent reset under the state mutex);
+      // SSL_CTX_set_cert_store takes ownership of the passed reference.
+      auto store = crypto::AcquireRootCertStore(env);
       SSL_CTX_set_cert_store(ctx.get(), store);
     } else {
       for (const auto& ca : options_.ca) {
         uv_buf_t buf = ca;
         if (buf.len == 0) {
-          auto store = crypto::GetOrCreateRootCertStore(env);
-          X509_STORE_up_ref(store);
+          auto store = crypto::AcquireRootCertStore(env);
           SSL_CTX_set_cert_store(ctx.get(), store);
         } else {
           BIOPointer bio = crypto::NodeBIO::NewFixed(buf.base, buf.len);
@@ -497,6 +498,13 @@ SSLCtxPointer TLSContext::Initialize(Environment* env) {
           while (
               auto x509 = X509Pointer(PEM_read_bio_X509_AUX(
                   bio.get(), nullptr, crypto::NoPasswordCallback, nullptr))) {
+            // Pointer-comparison contract (advisory, order-only): the borrowed
+            // pointer from GetOrCreateRootCertStore is valid only for this
+            // comparison; a concurrent reset can invalidate it immediately
+            // after return. Worst case is one extra private copy of the new
+            // store, never a UAF -- every install holds an owned reference and
+            // reset only frees the STATE's reference. The private copy takes
+            // ownership of the fresh NewRootCertStore result (no up_ref).
             if (cert_store == crypto::GetOrCreateRootCertStore(env)) {
               cert_store = crypto::NewRootCertStore(env);
               SSL_CTX_set_cert_store(ctx.get(), cert_store);
@@ -555,6 +563,11 @@ SSLCtxPointer TLSContext::Initialize(Environment* env) {
       }
 
       X509_STORE* cert_store = SSL_CTX_get_cert_store(ctx.get());
+      // Pointer-comparison contract (advisory, order-only): same as the CA
+      // path above -- borrowed pointer, valid only for this comparison; worst
+      // case with a concurrent reset is one extra private copy, never a UAF.
+      // The private copy takes ownership of the fresh NewRootCertStore result
+      // (no up_ref).
       if (cert_store == crypto::GetOrCreateRootCertStore(env)) {
         cert_store = crypto::NewRootCertStore(env);
         SSL_CTX_set_cert_store(ctx.get(), cert_store);

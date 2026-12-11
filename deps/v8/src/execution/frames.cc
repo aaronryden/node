@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <cstdio>
+#include <cstdlib>
 #include <sstream>
 
 #include "src/api/api-arguments.h"
@@ -290,7 +292,6 @@ StackFrame::Type GetStateForFastCCallCallerFP(Isolate* isolate, Address fp,
 void StackFrameIterator::Reset(ThreadLocalTop* top) {
   StackFrame::State state;
   StackFrame::Type type;
-
   const Address fast_c_call_caller_fp =
       isolate_->isolate_data()->fast_c_call_caller_fp();
   if (fast_c_call_caller_fp != kNullAddress) {
