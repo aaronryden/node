@@ -1225,6 +1225,23 @@ static thread_local bool g_tls_emb_rpc_servicing = false;
 static uv_async_t g_emb_rpc_detached_async = {};
 static std::atomic<bool> g_emb_rpc_detached_armed{false};
 
+// The embedding main thread, captured ONCE at static-init time. C++ dynamic
+// initializers of namespace-scope statics run at process load -- before
+// main(), on the process's initial thread -- and no worker, Environment, or
+// other OS thread can exist before main() in this binary (worker threads are
+// created from JS running inside main()). The capture is therefore provably
+// the thread that runs uv_default_loop()'s loop. PersistDrive's owning-
+// boundary guard (its first statement) compares against it: every
+// uv_default_loop() arm PersistDrive initializes carries caller state (the
+// detached RPC arm pins the CALLER's isolate as the service target), so a
+// foreign-thread (worker-realm) caller must be rejected before it races the
+// main loop's uv_run or makes the main thread service a foreign Environment's
+// emb RPC. pthread_t is an opaque identifier stable for a thread's lifetime
+// on every platform this tree builds for (macOS ARM64, x64 Linux);
+// pthread_equal is the portable compare. Hot-path cost: one pthread_self
+// read + one compare, no lock.
+static const pthread_t g_emb_main_thread = pthread_self();
+
 // X7.6 green timer bridge: the mailbox wake handle on the GREEN I/O loop
 // (GreenIOLoop, pumped by the gloop daemon -- NOT uv_default_loop: the
 // one-shot drive blocks the Node main loop inside RunTasks for its whole
@@ -11089,6 +11106,21 @@ static void StopPersistentDriveWorkerOnExit(void* /*arg*/) {
 // pass shortly after this call -- there is no first pass on the main loop.
 static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
   Isolate* isolate = args.GetIsolate();
+  // Owning-boundary guard (plan §4.5 Row 2b teardown-exclusivity hard gate):
+  // every arm below initializes on uv_default_loop() and carries caller state
+  // (the detached RPC arm pins THIS isolate as the service target), so a
+  // foreign-thread caller would race the main loop's uv_run AND make the main
+  // thread service a foreign Environment's emb RPC after that Environment may
+  // already be draining its cleanup queue. Reject before ANY state mutation
+  // (the marker below, the drive-count claim, the arms). The captured thread
+  // is provably the embedding main thread -- see g_emb_main_thread.
+  if (!pthread_equal(pthread_self(), g_emb_main_thread)) {
+    ThrowTypeError(isolate,
+                   "green_threads.__drive_persist(tasks): must be called on the "
+                   "embedding main thread; worker-thread conduit spawns are not "
+                   "supported");
+    return;
+  }
   // Batch 3 defensive marker: this entry point runs on the Node main-loop
   // thread (the prime below executes here) -- see g_emb_rpc_on_main_thread.
   g_emb_rpc_on_main_thread = true;
@@ -11135,7 +11167,8 @@ static void PersistDrive(const FunctionCallbackInfo<Value>& args) {
 
   Isolate* green = GetGreenIsolate(isolate);
   // Batch 3 detached-mode RPC service: arm the main-thread service async once
-  // (PersistDrive is main-thread only, so the lazy arm needs no lock). It is
+  // (PersistDrive is main-thread only -- enforced by the entry guard against
+  // g_emb_main_thread -- so the lazy arm needs no lock). It is
   // UNREF'd -- the per-set ref'd arms created below stay the loop-alive
   // anchors while a body can be blocked on an RPC (Risk 7); see the handle's
   // declaration for why it is never closed.

@@ -11,6 +11,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <vector>
 
@@ -311,6 +312,20 @@ std::mutex g_tbl_mtx;
 std::unordered_map<int64_t, std::shared_ptr<GreenConduitEndpoint>> g_tbl;
 std::atomic<int64_t> g_next_id{1000};
 }  // namespace
+
+// The embedding main thread, captured ONCE at static-init time -- the same
+// owning-boundary capture as g_emb_main_thread in src/green_threads.cc (full
+// soundness argument there: C++ dynamic initializers of namespace-scope
+// statics run at process load, before main(), on the process's initial
+// thread, and no worker/Environment thread can exist before main()).
+// FnCreateEndpoint's arm initializes on uv_default_loop() and its callback
+// services the CALLER's conduit RPC, so a foreign-thread (worker-realm)
+// caller must be rejected before it races the main loop's uv_run or makes the
+// main thread service a foreign Environment's emb RPC (plan §4.5 Row 2b).
+// pthread_t is an opaque id stable for a thread's lifetime; pthread_equal is
+// the portable compare. Hot-path cost: one pthread_self read + one compare,
+// no lock.
+static const pthread_t g_emb_main_thread = pthread_self();
 
 std::shared_ptr<GreenConduitEndpoint> LookupEndpoint(int64_t id) {
   std::lock_guard<std::mutex> lk(g_tbl_mtx);
@@ -875,6 +890,23 @@ void FnConduitQuery(const v8::FunctionCallbackInfo<v8::Value>& args) {
 void FnCreateEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* iso = args.GetIsolate();
   v8::HandleScope scope(iso);
+  // Owning-boundary guard (plan §4.5 Row 2b teardown-exclusivity hard gate):
+  // the arm below initializes on uv_default_loop() and its callback services
+  // the CALLER's conduit RPC, so a foreign-thread (worker-realm) caller would
+  // race the main loop's uv_run AND make the main thread service a foreign
+  // Environment's emb RPC after that Environment may already be draining its
+  // cleanup queue -- the same owning-boundary class as PersistDrive's guard
+  // in src/green_threads.cc. Reject before ANY state mutation (id fetch,
+  // endpoint allocation, arm init, table insert). The captured thread is
+  // provably the embedding main thread -- see g_emb_main_thread.
+  if (!pthread_equal(pthread_self(), g_emb_main_thread)) {
+    ThrowConduitError(
+        iso,
+        "green_threads.create_conduit_endpoint: must be called on the "
+        "embedding main thread; worker-thread conduit endpoints are not "
+        "supported");
+    return;
+  }
   int64_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
   auto ep = std::make_shared<GreenConduitEndpoint>();
   ep->id = id;
@@ -888,9 +920,10 @@ void FnCreateEndpoint(const v8::FunctionCallbackInfo<v8::Value>& args) {
                  ? kResWrite
                  : kBudgetDepth;
   GreenConduitEndpoint* ep_raw = ep.get();
-  // The arm is created on the embedding (main) loop; endpoint creation happens
-  // on the main loop, so this is safe. uv_async_send from any thread then just
-  // wakes the loop; the callback runs on the main loop only.
+  // The arm is created on the embedding (main) loop; endpoint creation is
+  // main-thread-only -- enforced by the entry guard against g_emb_main_thread
+  // -- so this is safe. uv_async_send from any thread then just wakes the
+  // loop; the callback runs on the main loop only.
   if (uv_async_init(uv_default_loop(), reinterpret_cast<uv_async_t*>(&ep->arm),
                     FnConduitArmCb) == 0) {
     ep->arm.data = ep_raw;
