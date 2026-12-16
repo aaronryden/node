@@ -609,19 +609,39 @@ static Persistent<Value>& g_green_emb_loader_p = *g_green_emb_loader_p_storage;
 static Isolate* g_green_embedding_isolate = nullptr;
 static auto* g_green_emb_ctx_p_storage = new Persistent<Context>();
 static Persistent<Context>& g_green_emb_ctx_p = *g_green_emb_ctx_p_storage;
+// The anchor MODULE object (process.mainModule, or the `node -e` eval wrapper
+// globalThis.module) captured alongside the loader: receiver-fixed resolution
+// (`mod.constructor._resolveFilename(name, mod, ...)`) and receiver-fixed
+// loads (`mod.require(name)`) both need the module itself, not just its
+// require function (plans/green-inbody-require.md §3.2).
+static auto* g_green_emb_module_p_storage = new Persistent<Object>();
+static Persistent<Object>& g_green_emb_module_p = *g_green_emb_module_p_storage;
 
-// Capture (once) a working embedding loader and root it on the embedding
-// isolate. require/module are module-scoped (not global) in file-entry, so we
-// reach the entry module's own `require` through the always-global `process`:
-// `process.mainModule.require` is `Module.prototype.require` bound to the entry
-// module and loads node: builtins. Returns false (leaving loader unset) only if
-// the chain is somehow unavailable -- GreenBridgeRequire then reports clearly.
+// Capture (once) a working embedding loader + anchor module and root them on
+// the embedding isolate. require/module are module-scoped (not global) in
+// file-entry, so we reach the entry module's own `require` through the
+// always-global `process`: `process.mainModule.require` loads node: builtins.
+// The anchor module object is rooted too -- receiver-fixed resolution and
+// loads go through it (§3.2). Under `node -e` mainModule is undefined but the
+// eval wrapper module is global (globalThis.module, filename '<cwd>/[eval]'),
+// so that is the fallback anchor -- relative requires then resolve against
+// cwd, matching plain `node -e` semantics. Returns with the loader unset only
+// if no anchor module / its require is somehow unavailable --
+// EmbRpcServiceRequire then reports clearly.
 static void GreenCaptureEmbLoader(Isolate* emb, Local<Context> emb_ctx) {
   if (!g_green_emb_loader_p.IsEmpty()) return;
   {
     v8::Isolate::Scope iso_scope(emb);
     HandleScope hs(emb);
     v8::Context::Scope cs(emb_ctx);
+    // Root the emb realm BEFORE any anchor check. Every consumer of these two
+    // persistents is an IsEmpty()-guarded fallback, and the RPC service loop
+    // gates on the ctx persistent (EmbRpcServiceQueue): leaving them unset
+    // while service_active is armed makes a require RPC enqueue with no
+    // servicer and block forever. Rooting here degrades that failure to the
+    // honest "loader unavailable" error EmbRpcServiceRequire already reports.
+    g_green_embedding_isolate = emb;
+    g_green_emb_ctx_p.Reset(emb, emb_ctx);
     Local<Value> proc;
     Local<String> pkey =
         String::NewFromUtf8(emb, "process", v8::NewStringType::kNormal)
@@ -629,25 +649,36 @@ static void GreenCaptureEmbLoader(Isolate* emb, Local<Context> emb_ctx) {
     if (!emb_ctx->Global()->Get(emb_ctx, pkey).ToLocal(&proc) ||
         !proc->IsObject())
       return;
-    // proc.mainModule.require (mainModule may be absent in some runtimes).
+    // Anchor module: process.mainModule (file entry), else the `node -e` eval
+    // wrapper (globalThis.module -- filename '<cwd>/[eval]', so relative
+    // resolution anchors at cwd, the documented fallback rule §3.1 step 3).
     Local<Value> main_mod;
     Local<String> mkey =
         String::NewFromUtf8(emb, "mainModule", v8::NewStringType::kNormal)
             .ToLocalChecked();
-    if (!Local<Object>::Cast(proc)->Get(emb_ctx, mkey).ToLocal(&main_mod) ||
-        !main_mod->IsObject())
-      return;
+    Local<Object> anchor;
+    if (Local<Object>::Cast(proc)->Get(emb_ctx, mkey).ToLocal(&main_mod) &&
+        main_mod->IsObject()) {
+      anchor = main_mod.As<Object>();
+    } else {
+      Local<Value> gmod;
+      Local<String> gkey =
+          String::NewFromUtf8(emb, "module", v8::NewStringType::kNormal)
+              .ToLocalChecked();
+      if (!emb_ctx->Global()->Get(emb_ctx, gkey).ToLocal(&gmod) ||
+          !gmod->IsObject())
+        return;
+      anchor = gmod.As<Object>();
+    }
     Local<Value> req;
     Local<String> rkey =
         String::NewFromUtf8(emb, "require", v8::NewStringType::kNormal)
             .ToLocalChecked();
-    if (!Local<Object>::Cast(main_mod)->Get(emb_ctx, rkey).ToLocal(&req) ||
-        !req->IsFunction())
+    if (!anchor->Get(emb_ctx, rkey).ToLocal(&req) || !req->IsFunction())
       return;
     g_green_emb_loader_isolate = emb;
     g_green_emb_loader_p.Reset(emb, Local<Function>::Cast(req));
-    g_green_embedding_isolate = emb;
-    g_green_emb_ctx_p.Reset(emb, emb_ctx);
+    g_green_emb_module_p.Reset(emb, anchor);
   }
 }
 
@@ -978,6 +1009,11 @@ struct GreenEmbRpcRequest {
   enum Kind : uint8_t { kRequire, kCall, kInstanceCall };
   Kind kind;
   std::string module_name;              // kRequire
+  // Source-feed caller directory (the requiring fed module's __dirname); "" =
+  // resolve against the captured module's own base (entry dir / -e cwd). Set
+  // only by the injected __gtRequire; the global require leaves it empty.
+  // See plans/green-inbody-require.md §3.3.
+  std::string caller_dir;
   uint32_t method_id = 0;               // kCall
   // Batch 5a: construct dispatch (kCall with this set -- a constructor IS a
   // registered function, no new registry): the service side runs the compiled
@@ -1362,12 +1398,12 @@ EmbRpcModuleCache() {
 // registers as a live instance (§2.3 -- construct results are never
 // value-snapshotted).
 static auto* g_emb_rpc_invoke_fn_storage = new v8::Global<v8::Function>();
-static auto* g_emb_rpc_require_fn_storage = new v8::Global<v8::Function>();
+static auto* g_emb_rpc_require_feed_fn_storage = new v8::Global<v8::Function>();
 static auto* g_emb_rpc_construct_fn_storage = new v8::Global<v8::Function>();
 static v8::Global<v8::Function>& g_emb_rpc_invoke_fn =
     *g_emb_rpc_invoke_fn_storage;
-static v8::Global<v8::Function>& g_emb_rpc_require_fn =
-    *g_emb_rpc_require_fn_storage;
+static v8::Global<v8::Function>& g_emb_rpc_require_feed_fn =
+    *g_emb_rpc_require_feed_fn_storage;
 static v8::Global<v8::Function>& g_emb_rpc_construct_fn =
     *g_emb_rpc_construct_fn_storage;
 
@@ -1383,10 +1419,31 @@ static const char* kEmbRpcConstructSrc =
     "  catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
     "})";
 
-static const char* kEmbRpcRequireSrc =
-    "(function (loader, name) {"
-    "  try { return { ok: true, v: loader(name) }; }"
-    "  catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
+// Source-feed-aware require helper (replaces the old bare `loader(name)`
+// helper). Classify the specifier, resolve it receiver-fixed against the
+// captured anchor module, then either load it (builtins / internal / anything
+// that is not a resolved .js/.cjs file -- byte-identical RPC descriptor path
+// as before, except resolution now anchors at the entry module's dir instead
+// of cwd, §3.2) or -- for a resolved .js/.cjs file -- read its source and
+// return the {ok, feed, path, source, name} envelope that ships the SOURCE to
+// the body for in-body execution (plans/green-inbody-require.md §3.1).
+static const char* kEmbRpcRequireFeedSrc =
+    "(function (mod, caller_dir, name) {"
+    "  try {"
+    "    if (name.startsWith('node:') || name.startsWith('internal/'))"
+    "      return { ok: true, v: mod.require(name) };"
+    "    if (mod.constructor && mod.constructor.builtinModules &&"
+    "        mod.constructor.builtinModules.includes(name))"
+    "      return { ok: true, v: mod.require(name) };"
+    "    var opts = caller_dir ? { paths: [caller_dir] } : undefined;"
+    "    var abs = mod.constructor._resolveFilename(name, mod, false, opts);"
+    "    if (/\\.c?js$/.test(abs)) {"
+    "      var fs = mod.require('fs');"
+    "      return { ok: true, feed: true, path: abs,"
+    "               source: fs.readFileSync(abs, 'utf8'), name: name };"
+    "    }"
+    "    return { ok: true, v: mod.require(name) };"
+    "  } catch (e) { return { ok: false, e: String((e && e.message) || e) }; }"
     "})";
 
 static bool EmbRpcCompileHelper(v8::Isolate* emb, v8::Local<v8::Context> ctx,
@@ -1404,14 +1461,15 @@ static bool EmbRpcCompileHelper(v8::Isolate* emb, v8::Local<v8::Context> ctx,
 }
 
 static bool EmbRpcEnsureHelpers(v8::Isolate* emb, v8::Local<v8::Context> ctx) {
-  if (!g_emb_rpc_invoke_fn.IsEmpty() && !g_emb_rpc_require_fn.IsEmpty() &&
+  if (!g_emb_rpc_invoke_fn.IsEmpty() && !g_emb_rpc_require_feed_fn.IsEmpty() &&
       !g_emb_rpc_construct_fn.IsEmpty())
     return true;
   if (g_emb_rpc_invoke_fn.IsEmpty() &&
       !EmbRpcCompileHelper(emb, ctx, kEmbRpcInvokeSrc, &g_emb_rpc_invoke_fn))
     return false;
-  if (g_emb_rpc_require_fn.IsEmpty() &&
-      !EmbRpcCompileHelper(emb, ctx, kEmbRpcRequireSrc, &g_emb_rpc_require_fn))
+  if (g_emb_rpc_require_feed_fn.IsEmpty() &&
+      !EmbRpcCompileHelper(emb, ctx, kEmbRpcRequireFeedSrc,
+                           &g_emb_rpc_require_feed_fn))
     return false;
   if (g_emb_rpc_construct_fn.IsEmpty() &&
       !EmbRpcCompileHelper(emb, ctx, kEmbRpcConstructSrc,
@@ -3142,17 +3200,69 @@ static void EmbRpcServiceRequire(v8::Isolate* emb, v8::Local<v8::Context> ctx,
   v8::Local<v8::String> name = v8::String::NewFromUtf8(
       emb, req->module_name.c_str(), v8::NewStringType::kNormal,
       static_cast<int>(req->module_name.size())).ToLocalChecked();
+  v8::Local<v8::Value> mod_v =
+      v8::Local<v8::Object>::New(emb, g_green_emb_module_p);
+  v8::Local<v8::String> caller_dir = v8::String::NewFromUtf8(
+      emb, req->caller_dir.c_str(), v8::NewStringType::kNormal,
+      static_cast<int>(req->caller_dir.size())).ToLocalChecked();
   v8::Local<v8::Function> helper =
-      v8::Local<v8::Function>::New(emb, g_emb_rpc_require_fn);
-  v8::Local<v8::Value> loader_v =
-      v8::Local<v8::Value>::New(emb, g_green_emb_loader_p);
-  v8::Local<v8::Value> argv[2] = {loader_v, name};
+      v8::Local<v8::Function>::New(emb, g_emb_rpc_require_feed_fn);
+  v8::Local<v8::Value> argv[3] = {mod_v, caller_dir, name};
   v8::Local<v8::Value> env_v;
-  if (!helper->Call(ctx, ctx->Global(), 2, argv).ToLocal(&env_v)) {
+  if (!helper->Call(ctx, ctx->Global(), 3, argv).ToLocal(&env_v)) {
     req->ok = false;
     req->error =
         "green require RPC: require('" + req->module_name + "') failed (helper)";
     return;
+  }
+  // Feed branch: the helper resolved `name` to an absolute .js/.cjs file and
+  // read its source. Ship the SOURCE descriptor -- the body runs the module
+  // in-body and caches it in its own per-ctx registry. The emb module cache
+  // is deliberately NOT populated for feeds (the body registry is the
+  // authoritative cache for them, §3.3).
+  if (env_v->IsObject()) {
+    v8::Local<v8::Object> env = env_v.As<v8::Object>();
+    v8::Local<v8::Value> ok_v, feed_v;
+    if (env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "ok"))
+            .ToLocal(&ok_v) &&
+        ok_v->BooleanValue(emb) &&
+        env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "feed"))
+            .ToLocal(&feed_v) &&
+        feed_v->BooleanValue(emb)) {
+      v8::Local<v8::Value> path_v, source_v, fname_v;
+      if (!env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "path"))
+               .ToLocal(&path_v) || !path_v->IsString() ||
+          !env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "source"))
+               .ToLocal(&source_v) || !source_v->IsString() ||
+          !env->Get(ctx, v8::String::NewFromUtf8Literal(emb, "name"))
+               .ToLocal(&fname_v) || !fname_v->IsString()) {
+        req->ok = false;
+        req->error = "green require RPC: feed descriptor malformed";
+        return;
+      }
+      v8::Local<v8::Object> desc = v8::Object::New(emb);
+      desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "kind"),
+                v8::String::NewFromUtf8Literal(emb, "source"))
+          .FromMaybe(false);
+      desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "path"), path_v)
+          .FromMaybe(false);
+      desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "source"), source_v)
+          .FromMaybe(false);
+      desc->Set(ctx, v8::String::NewFromUtf8Literal(emb, "name"), fname_v)
+          .FromMaybe(false);
+      GreenQueuedMessage qm;
+      std::string serr;
+      if (!GreenSerializeValue(emb, ctx, desc, &qm, &serr)) {
+        req->ok = false;
+        req->error =
+            "green require RPC: descriptor serialization failed (" + serr + ")";
+        return;
+      }
+      req->result_wire = std::move(qm.data);
+      req->result_sabs = std::move(qm.shared_array_buffers);
+      req->ok = true;
+      return;
+    }
   }
   bool mod_ok = false;
   std::string mod_err;
@@ -4816,6 +4926,374 @@ static v8::Local<v8::Function> EmbRpcMakeProxy(v8::Isolate* green,
       ->GetFunction(gctx).ToLocalChecked();
 }
 
+// ============================================================================
+// Tier-1 source-feed: in-body module execution (plans/green-inbody-require.md)
+// ----------------------------------------------------------------------------
+// The emb side ships the SOURCE of a resolved .js/.cjs file ({kind:'source'}
+// descriptor); the body compiles it as a CJS wrapper in its OWN context and
+// runs it on the body's own thread (§3.4). Nested requires go back through
+// the RPC bridge via the injected __gtRequire, so no native object is ever
+// created or held in-body (§3.6). The require dispatch <-> feed materialization
+// cycle (dispatch builds green values via EmbRpcBuildGreen; the source branch
+// materializes feeds, whose injected require re-enters the dispatch) needs the
+// forward declarations.
+static v8::Local<v8::Value> EmbRpcBuildGreen(v8::Isolate* green,
+                                             v8::Local<v8::Context> gctx,
+                                             v8::Local<v8::Object> desc,
+                                             const char* key_hint,
+                                             std::string* err_out = nullptr);
+static void GreenGtRequire(const FunctionCallbackInfo<Value>& args);
+static void GreenEmbRpcRequireDispatch(const FunctionCallbackInfo<Value>& args,
+                                       const char* fn_label,
+                                       const std::string& caller_dir);
+
+// Per-ctx cached makeRequire helper: turns the injected native __gtRequire
+// into the CJS-style `require(name)` closure a fed module receives, with the
+// fed module's __dirname baked in (compiled once per body context).
+static const char* kGtMakeRequireSrc =
+    "(function (d) { return function (n) { return __gtRequire(n, d); }; })";
+
+// Materialize a {kind:'source'} descriptor in-body. Registry hit -> the
+// module's exports AT HIT TIME (a cycle mid-load sees partial exports -- the
+// standard CJS semantics of register-before-run, §3.5); miss -> build
+// `module = {exports:{}}`, register it, compile
+// `(function(exports, require, module, __filename, __dirname){ <SOURCE> })`
+// in the body ctx (the RelocateFunction compile precedent -- same
+// execution-state discipline, §6 kill-gate strategy (1)), run it with the
+// injected require, and return module.exports. Failures set *err_out to the
+// formatted envelope message and return an empty Local -- the caller throws it
+// as a plain Error; never a FATAL, and no pending exception survives the
+// scoped TryCatches (v8::TryCatch::~TryCatch resets a non-rethrown catch).
+static v8::Local<v8::Value> GreenFeedBuildModule(v8::Isolate* green,
+                                                 v8::Local<v8::Context> gctx,
+                                                 v8::Local<v8::Object> desc,
+                                                 std::string* err_out) {
+  v8::Local<v8::Value> path_v, source_v, name_v;
+  if (!desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "path"))
+           .ToLocal(&path_v) || !path_v->IsString() ||
+      !desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "source"))
+           .ToLocal(&source_v) || !source_v->IsString() ||
+      !desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "name"))
+           .ToLocal(&name_v) || !name_v->IsString()) {
+    if (err_out != nullptr)
+      *err_out = "green require RPC: source descriptor malformed";
+    return v8::Local<v8::Value>();
+  }
+  v8::String::Utf8Value path_utf8(green, path_v);
+  if (*path_utf8 == nullptr) {
+    if (err_out != nullptr)
+      *err_out = "green require RPC: source descriptor path unreadable";
+    return v8::Local<v8::Value>();
+  }
+  const std::string path_s(*path_utf8, static_cast<size_t>(path_utf8.length()));
+  std::string name_s;
+  {
+    v8::String::Utf8Value name_utf8(green, name_v);
+    if (*name_utf8 != nullptr)
+      name_s.assign(*name_utf8, static_cast<size_t>(name_utf8.length()));
+  }
+  // __dirname: everything before the last '/'; a bare "/" root or a
+  // slash-less path keeps "." (posix fork: darwin-arm64 + linux-x64 only).
+  std::string dirname = ".";
+  const size_t slash = path_s.find_last_of('/');
+  if (slash != std::string::npos) {
+    dirname = path_s.substr(0, slash);
+    if (dirname.empty()) dirname = "/";
+  }
+  // Per-ctx registry (get-or-create): path -> module object. It lives on the
+  // body's realm, NOT in a C++ map: bodies resume on any pool worker, so the
+  // registry must follow the body, not the thread (§3.5). Absolute paths
+  // always start with '/', so a plain object cannot collide with
+  // Object.prototype keys.
+  const v8::Local<v8::String> reg_key =
+      v8::String::NewFromUtf8Literal(green, "__gtFeedRegistry");
+  v8::Local<v8::Value> reg_v;
+  v8::Local<v8::Object> registry;
+  if (gctx->Global()->Get(gctx, reg_key).ToLocal(&reg_v) &&
+      reg_v->IsObject()) {
+    registry = reg_v.As<v8::Object>();
+  } else {
+    registry = v8::Object::New(green);
+    if (gctx->Global()->Set(gctx, reg_key, registry).IsEmpty()) {
+      if (err_out != nullptr)
+        *err_out = "green require RPC: failed to create feed registry";
+      return v8::Local<v8::Value>();
+    }
+  }
+  // Registry hit: return the module's exports AT HIT TIME -- partial exports
+  // for a cycle mid-load, the settled object for a completed module.
+  v8::Local<v8::Value> mod_v;
+  if (registry->Get(gctx, path_v).ToLocal(&mod_v) && mod_v->IsObject()) {
+    v8::Local<v8::Value> exports_v;
+    if (mod_v.As<v8::Object>()
+            ->Get(gctx, v8::String::NewFromUtf8Literal(green, "exports"))
+            .ToLocal(&exports_v))
+      return exports_v;
+    if (err_out != nullptr)
+      *err_out = "green require RPC: feed registry entry unreadable";
+    return v8::Local<v8::Value>();
+  }
+  // Miss: module = { exports: {} }; REGISTER BEFORE RUN so a nested require of
+  // this same path settles with the partial exports instead of re-running.
+  v8::Local<v8::Object> module_obj = v8::Object::New(green);
+  v8::Local<v8::Object> exports_obj = v8::Object::New(green);
+  module_obj->Set(gctx, v8::String::NewFromUtf8Literal(green, "exports"),
+                  exports_obj)
+      .FromMaybe(false);
+  registry->Set(gctx, path_v, module_obj).FromMaybe(false);
+  // Node evicts a module from Module._cache when its load throws (cjs
+  // loader.js: delete Module._cache[filename]); mirror that on every failure
+  // path below so a re-require re-runs the source and re-throws instead of
+  // handing back the partial exports this failed load left registered.
+  auto evict = [&]() { registry->Delete(gctx, path_v).FromMaybe(false); };
+  // Injected require: get-or-create the native __gtRequire bridge + the
+  // per-ctx makeRequire helper, then bind the fed module's __dirname.
+  const v8::Local<v8::String> gtreq_key =
+      v8::String::NewFromUtf8Literal(green, "__gtRequire");
+  if (!gctx->Global()->Get(gctx, gtreq_key).ToLocal(&reg_v) ||
+      !reg_v->IsFunction()) {
+    v8::Local<v8::Function> gtreq =
+        v8::FunctionTemplate::New(green, GreenGtRequire)
+            ->GetFunction(gctx)
+            .ToLocalChecked();
+    gctx->Global()->Set(gctx, gtreq_key, gtreq).FromMaybe(false);
+  }
+  const v8::Local<v8::String> mr_key =
+      v8::String::NewFromUtf8Literal(green, "__gtMakeRequire");
+  v8::Local<v8::Value> mr_v;
+  if (gctx->Global()->Get(gctx, mr_key).ToLocal(&mr_v) &&
+      mr_v->IsFunction()) {
+    // Reuse the per-ctx helper.
+  } else {
+    v8::MaybeLocal<v8::Script> mr_compiled = v8::Script::Compile(
+        gctx,
+        v8::String::NewFromUtf8(green, kGtMakeRequireSrc,
+                                v8::NewStringType::kNormal)
+            .ToLocalChecked());
+    v8::Local<v8::Script> mr_script;
+    v8::Local<v8::Value> mr_out;
+    if (!mr_compiled.ToLocal(&mr_script) ||
+        !mr_script->Run(gctx).ToLocal(&mr_out) || !mr_out->IsFunction()) {
+      if (err_out != nullptr)
+        *err_out = "green require RPC: makeRequire helper compilation failed";
+      evict();
+      return v8::Local<v8::Value>();
+    }
+    gctx->Global()->Set(gctx, mr_key, mr_out).FromMaybe(false);
+    mr_v = mr_out;
+  }
+  v8::Local<v8::String> dirname_str = v8::String::NewFromUtf8(
+      green, dirname.c_str(), v8::NewStringType::kNormal,
+      static_cast<int>(dirname.size())).ToLocalChecked();
+  v8::Local<v8::Value> mr_argv[1] = {dirname_str};
+  v8::Local<v8::Value> req_fn;
+  if (!mr_v.As<v8::Function>()->Call(gctx, gctx->Global(), 1, mr_argv)
+           .ToLocal(&req_fn) || !req_fn->IsFunction()) {
+    if (err_out != nullptr)
+      *err_out = "green require RPC: makeRequire call failed";
+    evict();
+    return v8::Local<v8::Value>();
+  }
+  // Compile the CJS wrapper around the fed source: kill-gate strategy (1),
+  // v8::Script::Compile in the body ctx -- the RelocateFunction precedent
+  // (every body runs through it, so it is x25-execution-state safe). A
+  // syntax error in the source surfaces here (compile) or at run; both report
+  // through the envelope, never a FATAL.
+  v8::String::Utf8Value source_utf8(green, source_v);
+  if (*source_utf8 == nullptr) {
+    if (err_out != nullptr)
+      *err_out = "green require RPC: source descriptor source unreadable";
+    evict();
+    return v8::Local<v8::Value>();
+  }
+  std::string wrapper =
+      "(function(exports, require, module, __filename, __dirname){";
+  wrapper.append(*source_utf8, static_cast<size_t>(source_utf8.length()));
+  wrapper.append("\n})");
+  v8::Local<v8::String> wrapper_str = v8::String::NewFromUtf8(
+      green, wrapper.c_str(), v8::NewStringType::kNormal,
+      static_cast<int>(wrapper.size())).ToLocalChecked();
+  v8::Local<v8::Function> wrapper_fn;
+  {
+    v8::TryCatch tc(green);
+    v8::MaybeLocal<v8::Script> compiled =
+        v8::Script::Compile(gctx, wrapper_str);
+    v8::Local<v8::Script> script;
+    v8::Local<v8::Value> run_v;
+    bool ok = compiled.ToLocal(&script) && script->Run(gctx).ToLocal(&run_v) &&
+              run_v->IsFunction();
+    if (!ok) {
+      std::string msg = "<no message>";
+      if (tc.HasCaught()) {
+        v8::String::Utf8Value m(green, tc.Exception());
+        if (*m != nullptr) msg = *m;
+      }
+      if (err_out != nullptr)
+        *err_out =
+            "green require RPC: require('" + name_s + "') threw: " + msg;
+      evict();
+      return v8::Local<v8::Value>();
+    }
+    wrapper_fn = run_v.As<v8::Function>();
+  }
+  // Run the module. The receiver mirrors Node's CJS wrapper call
+  // (module.exports as `this`; strict-mode sources ignore it).
+  {
+    v8::TryCatch tc(green);
+    v8::Local<v8::Value> argv[5] = {exports_obj, req_fn, module_obj, path_v,
+                                    dirname_str};
+    v8::Local<v8::Value> run_v;
+    if (!wrapper_fn->Call(gctx, exports_obj, 5, argv).ToLocal(&run_v)) {
+      std::string msg = "<no message>";
+      if (tc.HasCaught()) {
+        v8::String::Utf8Value m(green, tc.Exception());
+        if (*m != nullptr) msg = *m;
+      }
+      if (err_out != nullptr)
+        *err_out =
+            "green require RPC: require('" + name_s + "') threw: " + msg;
+      evict();
+      return v8::Local<v8::Value>();
+    }
+  }
+  // Post-run: read module.exports (reassignment-safe -- a module that did
+  // `module.exports = ...` returns the new object).
+  v8::Local<v8::Value> final_exports;
+  if (!module_obj
+           ->Get(gctx, v8::String::NewFromUtf8Literal(green, "exports"))
+           .ToLocal(&final_exports)) {
+    if (err_out != nullptr)
+      *err_out =
+          "green require RPC: require('" + name_s + "') exports unreadable";
+    evict();
+    return v8::Local<v8::Value>();
+  }
+  return final_exports;
+}
+
+// Green global `__gtRequire(name, dir)` -- the require injected into fed
+// modules (Tier-1 source-feed). Same RPC bridge as the body's global
+// `require`, but resolution anchors at `dir` (the requiring fed module's
+// __dirname), so nested relative specifiers resolve next to the file that
+// asked for them. The gates mirror GreenBridgeRequire exactly: a fed module
+// that stashes its injected require and calls it after the drive ends fails
+// honestly instead of enqueuing with no servicer.
+static void GreenGtRequire(const FunctionCallbackInfo<Value>& args) {
+  v8::Isolate* green = args.GetIsolate();
+  if (args.Length() < 1 || !args[0]->IsString()) {
+    green->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(
+        green, "__gtRequire(specifier): specifier must be a string",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  if (!g_emb_rpc_service_active.load(std::memory_order_acquire)) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green require RPC: no embedding service thread (require is served "
+        "only inside an async drive or while a persistent set is live)",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  if (g_green_no_rpc_servicer_thread) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green require RPC: no embedding service thread for this body "
+        "(one-shot worker without a pump; require is unavailable while a "
+        "service context is armed)",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  std::string caller_dir;
+  if (args.Length() >= 2 && args[1]->IsString()) {
+    v8::String::Utf8Value dir(green, args[1]);
+    if (*dir != nullptr)
+      caller_dir.assign(*dir, static_cast<size_t>(dir.length()));
+  }
+  GreenEmbRpcRequireDispatch(args, "__gtRequire", caller_dir);
+}
+
+// Shared require-RPC core for the global `require` and the fed-module
+// injected `__gtRequire`: the green worker NEVER enters emb. It ships the
+// module name (+ caller dir) to the pump (which owns emb during the drive);
+// the pump loads + describes the module into a neutral descriptor (functions
+// -> registry ids, data -> inline clones, .js/.cjs userland -> SOURCE for
+// in-body execution); the worker rebuilds the green-side exports from it.
+// Errors marshal back as plain strings -- no emb object, no emb persistent,
+// and no emb handle ever touches the green heap.
+static void GreenEmbRpcRequireDispatch(const FunctionCallbackInfo<Value>& args,
+                                       const char* fn_label,
+                                       const std::string& caller_dir) {
+  v8::Isolate* green = args.GetIsolate();
+  v8::HandleScope hs(green);
+  v8::Local<v8::Context> gctx = green->GetCurrentContext();
+  if (args.Length() < 1 || !args[0]->IsString()) {
+    std::string msg = std::string(fn_label) +
+                      "(specifier): specifier must be a string";
+    green->ThrowException(v8::Exception::TypeError(
+        v8::String::NewFromUtf8(green, msg.c_str(),
+                                v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  // Defensive prime check (Batch 3 item 2): enqueueing from the main-loop
+  // thread would block on req->cv with no servicer -- unreachable under the
+  // leading-await contract, so fail honestly instead of deadlocking.
+  if (g_emb_rpc_on_main_thread) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green,
+        "green require RPC: require during prime -- body must await first",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  v8::String::Utf8Value u(green, args[0]);
+  auto* req = new GreenEmbRpcRequest();
+  req->kind = GreenEmbRpcRequest::kRequire;
+  if (*u != nullptr)
+    req->module_name.assign(*u, static_cast<size_t>(u.length()));
+  req->caller_dir = caller_dir;
+  if (!EmbRpcRoundTrip(req)) {
+    std::string err = req->error;
+    EMB_RPC_FREE_REQ(req);
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  GreenQueuedMessage qm;
+  qm.data = std::move(req->result_wire);
+  qm.shared_array_buffers = std::move(req->result_sabs);
+  EMB_RPC_FREE_REQ(req);
+  v8::Local<v8::Value> desc_v;
+  if (!ConduitDeserializeMsg(green, gctx, qm, &desc_v) || !desc_v->IsObject()) {
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, "green require RPC: module descriptor deserialization failed",
+        v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  // BuildGreen may carry a detailed message (the source-feed branch formats
+  // compile/run failures with the module name + message); fall back to the
+  // generic build-failure text when it does not.
+  std::string build_err;
+  v8::Local<v8::Value> exports =
+      EmbRpcBuildGreen(green, gctx, desc_v.As<v8::Object>(), nullptr,
+                       &build_err);
+  if (exports.IsEmpty()) {
+    std::string msg =
+        build_err.empty() ? "green require RPC: failed to build green exports"
+                          : build_err;
+    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
+        green, msg.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
+    args.GetReturnValue().SetUndefined();
+    return;
+  }
+  args.GetReturnValue().Set(exports);
+}
+
 // Rebuild the module's green-side export value from the pump's descriptor
 // (already deserialized in the body's OWN green context): 'fn' -> RPC proxy;
 // 'value' -> the inlined clone; 'object' -> green object with per-entry
@@ -4824,7 +5302,8 @@ static v8::Local<v8::Function> EmbRpcMakeProxy(v8::Isolate* green,
 static v8::Local<v8::Value> EmbRpcBuildGreen(v8::Isolate* green,
                                              v8::Local<v8::Context> gctx,
                                              v8::Local<v8::Object> desc,
-                                             const char* key_hint) {
+                                             const char* key_hint,
+                                             std::string* err_out) {
   v8::Local<v8::Value> kind_v;
   if (!desc->Get(gctx, v8::String::NewFromUtf8Literal(green, "kind"))
            .ToLocal(&kind_v) ||
@@ -4847,6 +5326,12 @@ static v8::Local<v8::Value> EmbRpcBuildGreen(v8::Isolate* green,
              .ToLocal(&v))
       return v8::Local<v8::Value>();
     return v;
+  }
+  if (kind_s == "source") {
+    // Tier-1 source-feed: run the module's SOURCE in-body (per-ctx registry +
+    // CJS wrapper, §3.4/§3.5). Detailed failures come back through err_out;
+    // the caller throws them as plain Errors -- never a FATAL.
+    return GreenFeedBuildModule(green, gctx, desc, err_out);
   }
   if (kind_s == "unsupported") {
     (void)key_hint;
@@ -4889,68 +5374,12 @@ static v8::Local<v8::Value> EmbRpcBuildGreen(v8::Isolate* green,
   return v8::Local<v8::Value>();  // unknown kind
 }
 
-// RPC-path `require`: the green worker NEVER enters emb. It ships the module
-// name to the pump (which owns emb during the drive); the pump loads + describes
-// the module into a neutral descriptor (functions -> registry ids, data ->
-// inline clones); the worker rebuilds the green-side exports from it. Errors
-// marshal back as plain strings -- no emb object, no emb persistent, and no emb
-// handle ever touches the green heap.
+// Green global `require(specifier)` -- RPC bridge entry point; the service
+// gates live in GreenBridgeRequire below. The shared core (validation, prime
+// check, round-trip, descriptor build) is GreenEmbRpcRequireDispatch, also
+// used by the fed-module injected __gtRequire.
 static void GreenBridgeRequireRpc(const FunctionCallbackInfo<Value>& args) {
-  v8::Isolate* green = args.GetIsolate();
-  v8::HandleScope hs(green);
-  v8::Local<v8::Context> gctx = green->GetCurrentContext();
-  if (args.Length() < 1 || !args[0]->IsString()) {
-    green->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(
-        green, "green_threads.require(specifier): specifier must be a string",
-        v8::NewStringType::kNormal).ToLocalChecked()));
-    args.GetReturnValue().SetUndefined();
-    return;
-  }
-  // Defensive prime check (Batch 3 item 2): enqueueing from the main-loop
-  // thread would block on req->cv with no servicer -- unreachable under the
-  // leading-await contract, so fail honestly instead of deadlocking.
-  if (g_emb_rpc_on_main_thread) {
-    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
-        green,
-        "green require RPC: require during prime -- body must await first",
-        v8::NewStringType::kNormal).ToLocalChecked()));
-    args.GetReturnValue().SetUndefined();
-    return;
-  }
-  v8::String::Utf8Value u(green, args[0]);
-  auto* req = new GreenEmbRpcRequest();
-  req->kind = GreenEmbRpcRequest::kRequire;
-  if (*u != nullptr) req->module_name.assign(*u, static_cast<size_t>(u.length()));
-  if (!EmbRpcRoundTrip(req)) {
-    std::string err = req->error;
-    EMB_RPC_FREE_REQ(req);
-    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
-        green, err.c_str(), v8::NewStringType::kNormal).ToLocalChecked()));
-    args.GetReturnValue().SetUndefined();
-    return;
-  }
-  GreenQueuedMessage qm;
-  qm.data = std::move(req->result_wire);
-  qm.shared_array_buffers = std::move(req->result_sabs);
-  EMB_RPC_FREE_REQ(req);
-  v8::Local<v8::Value> desc_v;
-  if (!ConduitDeserializeMsg(green, gctx, qm, &desc_v) || !desc_v->IsObject()) {
-    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
-        green, "green require RPC: module descriptor deserialization failed",
-        v8::NewStringType::kNormal).ToLocalChecked()));
-    args.GetReturnValue().SetUndefined();
-    return;
-  }
-  v8::Local<v8::Value> exports =
-      EmbRpcBuildGreen(green, gctx, desc_v.As<v8::Object>(), nullptr);
-  if (exports.IsEmpty()) {
-    green->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8(
-        green, "green require RPC: failed to build green exports",
-        v8::NewStringType::kNormal).ToLocalChecked()));
-    args.GetReturnValue().SetUndefined();
-    return;
-  }
-  args.GetReturnValue().Set(exports);
+  GreenEmbRpcRequireDispatch(args, "green_threads.require", "");
 }
 
 // Green global `require(specifier)` -- dispatch: the RPC bridge is the ONLY
