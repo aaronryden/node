@@ -234,7 +234,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  process.stderr.write(
+  process.stdout.write(
     `[srv] http://127.0.0.1:${PORT} -- curl -N 'http://127.0.0.1:${PORT}/api/top?limit=4' ` +
       `(PORT=${PORT} LIMIT=${LIMIT} MAX_LIMIT=${MAX_LIMIT} MAX_TEXT=${MAX_TEXT})\n`,
   );
