@@ -255,7 +255,9 @@ f1/f2 green; build `LINK node` + `LINK cctest`, 0 errors (`-j20`, tee).
 - **F1** spawn-origin stack capture (worker-file resolution base).
 - **F2** in-body ESM via Design A (own-heap isolate bootstrap).
 - **F3** example adoption: streaming HN example worker uses
-  `require('./gt_hn_stream_server_utils')` (showcase commit after this lands).
+  `require('./gt_hn_stream_server_utils')` — SHIPPED 2026-12-15 (showcase
+  commit: worker requires the helpers in-body; GT_LOG event tracing rides
+  along).
 - **F4** console-guard ergonomics for fed modules (existing behavior).
 - **F5** package-type border: `_resolveFilename` ignores the `"type":"module"`
   package type, so a `.js` file under a type:module package is fed and rejected
