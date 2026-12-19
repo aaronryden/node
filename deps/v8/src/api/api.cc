@@ -152,7 +152,6 @@
 #include "src/wasm/value-type.h"
 #include "src/wasm/wasm-engine.h"
 #include "src/wasm/wasm-js.h"
-#include "src/wasm/wasm-limits.h"
 #include "src/wasm/wasm-objects-inl.h"
 #include "src/wasm/wasm-result.h"
 #include "src/wasm/wasm-serialization.h"
@@ -910,8 +909,7 @@ void Context::Exit() {
   i::Isolate* i_isolate = i::Isolate::Current();
   EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
   i::HandleScopeImplementer* impl = i_isolate->handle_scope_implementer();
-  if (!Utils::ApiCheck(impl->LastEnteredContextWas(*env), "v8::Context::Exit()",
-                       "Cannot exit non-entered context")) {
+  if (!impl->LastEnteredContextWas(*env)) {
     return;
   }
   impl->LeaveContext();
@@ -4752,16 +4750,6 @@ MaybeLocal<Value> v8::Object::GetPrivate(Local<Context> context,
 
 Maybe<PropertyAttribute> v8::Object::GetPropertyAttributes(
     Local<Context> context, Local<Value> key) {
-  PropertyAttribute attributes = PropertyAttribute::None;
-  auto result = GetPropertyAttributes(context, key, &attributes);
-  if (result.IsNothing()) return {};
-  // This will confusingly return None when the property doesn't exist.
-  return Just(attributes);
-}
-
-Maybe<bool> v8::Object::GetPropertyAttributes(
-    Local<Context> context, Local<Value> key,
-    PropertyAttribute* out_attributes) {
   auto i_isolate = i::Isolate::Current();
   EnterV8Scope<> api_scope{i_isolate, context,
                            RCCId::kAPI_Object_GetPropertyAttributes};
@@ -4774,10 +4762,9 @@ Maybe<bool> v8::Object::GetPropertyAttributes(
   auto result = i::JSReceiver::GetPropertyAttributes(i_isolate, self, key_name);
   if (result.IsNothing()) return {};
   if (result.FromJust() == i::ABSENT) {
-    return Just(false);
+    return Just(static_cast<PropertyAttribute>(i::NONE));
   }
-  *out_attributes = static_cast<PropertyAttribute>(result.FromJust());
-  return Just(true);
+  return Just(static_cast<PropertyAttribute>(result.FromJust()));
 }
 
 MaybeLocal<Value> v8::Object::GetOwnPropertyDescriptor(Local<Context> context,
@@ -6369,26 +6356,6 @@ bool TryHandleWebAssemblyTrapWindows(EXCEPTION_POINTERS* exception) {
 #endif
 }
 #endif
-
-size_t V8::GetWasmMemoryReservationSizeInBytes(WasmMemoryType type,
-                                               size_t byte_capacity) {
-#if V8_ENABLE_WEBASSEMBLY
-  bool is_memory64 = type == WasmMemoryType::kMemory64;
-  uint64_t max_byte_capacity =
-      is_memory64 ? i::wasm::max_mem64_bytes() : i::wasm::max_mem32_bytes();
-  if (byte_capacity > max_byte_capacity) {
-    byte_capacity = static_cast<size_t>(max_byte_capacity);
-  }
-#if V8_TRAP_HANDLER_SUPPORTED
-  if (!is_memory64 || i::v8_flags.wasm_memory64_trap_handling) {
-    return i::BackingStore::GetWasmReservationSize(
-        /* has_guard_regions */ true, byte_capacity,
-        /* is_wasm_memory64 */ is_memory64);
-  }
-#endif  // V8_TRAP_HANDLER_SUPPORTED
-#endif  // V8_ENABLE_WEBASSEMBLY
-  return byte_capacity;
-}
 
 bool V8::EnableWebAssemblyTrapHandler(bool use_v8_signal_handler) {
 #if V8_ENABLE_WEBASSEMBLY
@@ -8115,6 +8082,16 @@ uint32_t GetLength(Tagged<JSArray> array) {
   Tagged<Number> length = array->length();
   if (IsSmi(length)) return Smi::ToInt(length);
   return static_cast<uint32_t>(Object::NumberValue(length));
+}
+
+// Public-API route to Isolate::handle_scope_data() (see the declaration in
+// v8-internal.h). Needed here because it dereferences the complete Isolate type;
+// the inline public path in v8-local-handle.h only has v8::Isolate*. Routed
+// through the member so the public HandleScope / CreateHandle / Local::New see
+// the same per-worker cursor the internal allocation path uses under the green
+// handle-scope phase.
+HandleScopeData* GetRoutedHandleScopeData(v8::Isolate* isolate) {
+  return reinterpret_cast<Isolate*>(isolate)->handle_scope_data();
 }
 
 }  // namespace internal
@@ -10145,6 +10122,17 @@ void Isolate::Enter() {
 void Isolate::Exit() {
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
   i_isolate->Exit();
+}
+
+void Isolate::SetGreenThreadMode(bool mode) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
+  i_isolate->set_green_thread_mode(mode);
+}
+
+bool Isolate::isGreenThreadMode() const {
+  i::Isolate* i_isolate =
+      reinterpret_cast<i::Isolate*>(const_cast<Isolate*>(this));
+  return i_isolate->is_green_thread_mode();
 }
 
 void Isolate::SetAbortOnUncaughtExceptionCallback(

@@ -15,6 +15,19 @@ using v8::Platform;
 using v8::Task;
 using v8::TaskPriority;
 
+// item-3c fix: green-isolate foreground-drain gate, DEFINED in green_threads.cc.
+// The green isolate is registered on uv_default_loop, so V8's scheduled young-GC
+// task (MinorGCJob -> Heap::CollectGarbage, which opens a
+// DisallowJavascriptExecutionScope for the whole collection) is flushed on the
+// MAIN thread -- concurrently with a persistent-drive worker running JS on the
+// same isolate under g_green_mutator_lock. That race trips
+// "Invoke in DisallowJavascriptExecutionScope". The drain below DEFERS when a
+// pass holds the lock (the main thread must never block on it: a pass blocked on
+// an embedding RPC holds it and main is the only RPC servicer). See the gate's
+// definition in green_threads.cc for the full analysis.
+int GreenForegroundDrainGate(v8::Isolate* isolate);
+void GreenForegroundDrainUnlock(int state);
+
 namespace {
 
 struct PlatformWorkerData {
@@ -605,6 +618,20 @@ void NodePlatform::DrainTasks(Isolate* isolate) {
 }
 
 bool PerIsolatePlatformData::FlushForegroundTasksInternal() {
+  // item-3c fix: for a GREEN isolate, defer this drain while a persistent-drive
+  // pass holds g_green_mutator_lock (the main thread must not run a
+  // JS-disallowing GC on the isolate concurrently with the worker's JS, and must
+  // not block on the lock). Non-green isolates and an idle green isolate drain
+  // exactly as before. Deferred tasks stay queued for the next lock-free flush;
+  // the synchronous allocation-failure GC on the allocating worker (already under
+  // the lock) is the no-starvation backstop. RAII so any exit path unlocks.
+  const int gt_gate_state = GreenForegroundDrainGate(isolate_);
+  if (gt_gate_state == 0) return false;  // deferred: a pass holds the lock
+  struct GtDrainGate {
+    int state;
+    ~GtDrainGate() { GreenForegroundDrainUnlock(state); }
+  } gt_gate{gt_gate_state};
+
   bool did_work = false;
 
   auto delayed_tasks_to_schedule = foreground_delayed_tasks_.Lock().PopAll();

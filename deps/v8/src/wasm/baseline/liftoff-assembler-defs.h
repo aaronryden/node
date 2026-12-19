@@ -31,14 +31,34 @@ constexpr Register kLiftoffFrameSetupFunctionReg = edi;
 // r11: kScratchRegister2 (Liftoff)
 // r13: kRootRegister
 // r14: kPtrComprCageBaseRegister
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+// X2 site 7: r12 is the execution-state transport register under the green flag
+// (register-x64.h ALLOC_R12), so it is dropped from Liftoff's GP cache regs --
+// mirroring arm64's x25 drop. r8 takes over as the WasmLiftoffFrameSetup
+// function register (below): r8 is in this cache list, is NOT a wasm GP param
+// register {rsi,rax,rdx,rcx,rbx,r9} (liftoff-assembler-x64-inl.h:203-206
+// static_assert), is not a scratch reg (r10/r11), and satisfies the
+// defs.h:158-162 asserts (!= rsi/r13/r14). kMaxGpRegCode (=...last().code()) is
+// unaffected (r15 stays last). WasmDebugBreakFrameConstants::kPushedGpRegs
+// (frame-constants-x64.h) is kept in sync.
+constexpr RegList kLiftoffAssemblerGpCacheRegs = {rax, rcx, rdx, rbx, rsi,
+                                                  rdi, r8,  r9,  r15};
+#else
 constexpr RegList kLiftoffAssemblerGpCacheRegs = {rax, rcx, rdx, rbx, rsi,
                                                   rdi, r8,  r9,  r12, r15};
+#endif
 
 constexpr DoubleRegList kLiftoffAssemblerFpCacheRegs = {xmm0, xmm1, xmm2, xmm3,
                                                         xmm4, xmm5, xmm6, xmm7};
 
 // For the "WasmLiftoffFrameSetup" builtin.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+// X2 site 7: r8 (in the GP cache list, not a param/scratch/static register) --
+// mirrors arm64's x8 frame-setup choice. See the cache-regs note above.
+constexpr Register kLiftoffFrameSetupFunctionReg = r8;
+#else
 constexpr Register kLiftoffFrameSetupFunctionReg = r12;
+#endif
 
 #elif V8_TARGET_ARCH_MIPS64
 
@@ -87,7 +107,17 @@ constexpr Register kLiftoffFrameSetupFunctionReg = r4;
 // x30: lr, x31: xzr.
 constexpr RegList kLiftoffAssemblerGpCacheRegs = {
     x0,  x1,  x2,  x3,  x4,  x5,  x6,  x7,  x8,  x9,  x10, x11,
-    x12, x13, x14, x15, x19, x20, x21, x22, x23, x24, x25, x27};
+    x12, x13, x14, x15, x19, x20, x21, x22, x23, x24
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+    // x25 is reserved as kExecutionStateRegister in the green build and is never
+    // handed out as scratch by the generated-code allocator either; excluding it
+    // from Liftoff's cache-reg list keeps a direct-wasm blr into CEntry carrying
+    // the correct per-worker x25 (Candidate 1) instead of JIT scratch.
+    , x27
+#else
+    , x25, x27
+#endif
+};
 
 // d15: fp_zero, d28-d31: not allocatable registers, d30-d31: macro-assembler
 // scratch V Registers.

@@ -685,6 +685,31 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
   __ Mov(x12, StackFrame::TypeToMarker(type));
   __ Push(x12, xzr);
 
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // Arm the per-worker execution-state base register (x25) at JS entry, AFTER
+  // the entry frame (fp + type markers) is built so this arm runs over a valid
+  // unwind frame (a runtime call before the frame is laid out would leave a
+  // spurious pending exception that aborts later API boundaries). Under
+  // true-parallel green mode each OS worker carries its OWN ExecutionState* in a
+  // caller register, so x25 is armed to THIS worker's block instead of the
+  // shared IsolateData::execution_state_base_ mirror -- that shared-mirror read
+  // is what desynced x25 across workers and SIGSEGV'd. x2/x6 are caller-saved
+  // but untouched by the prologue below (PushCalleeSavedRegisters saves only
+  // x19-x29 + VFP; the Mov(kRootRegister,x0) and cage load never touch x2/x6),
+  // so they survive to this arm. x25 is callee-saved and stays valid for every
+  // execution-field access below. x2 (kRunMicrotasks) and x6 (kCallable/
+  // kConstruct) are the per-worker blocks passed by Execution::RunMicrotasks /
+  // Execution::Call / Execution::Construct in execution.cc.
+  if (entry_trampoline == Builtin::kRunMicrotasksTrampoline) {
+    __ Mov(kExecutionStateRegister, x2);
+  } else if (entry_trampoline == Builtin::kJSEntryTrampoline ||
+             entry_trampoline == Builtin::kJSConstructEntryTrampoline) {
+    __ Mov(kExecutionStateRegister, x6);
+  } else {
+    __ InitializeExecutionStateRegister();
+  }
+#endif
+
   // x10 = C entry FP.
   __ Ldr(x10, __ AsMemOperand(IsolateFieldId::kCEntryFP));
 
@@ -952,12 +977,24 @@ static void Generate_JSEntryTrampolineHelper(MacroAssembler* masm,
     __ Mov(x22, x19);
     __ Mov(x23, x19);
     __ Mov(x24, x19);
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+    // x25 is the reserved per-worker execution-state base register
+    // (kExecutionStateRegister, &thread_local_top_ on the serial path). It is
+    // not a JS callee-save scratch register, so it must not be reseeded to
+    // undefined: doing so would destroy the exec-state base that generated code
+    // reads execution fields through (AsMemOperand / LoadExecutionField). It
+    // addresses a cage-outside base the conservative GC scanner rejects (like
+    // kRootRegister/x26), so leaving it alone is GC-safe.
+#else
     __ Mov(x25, x19);
+#endif
 #ifndef V8_COMPRESS_POINTERS
     __ Mov(x28, x19);
 #endif
     // Don't initialize the reserved registers.
     // x26 : root register (kRootRegister).
+    // x25 : execution-state base register (kExecutionStateRegister) -- reserved
+    //       in the flag-on build above; absent (ordinary allocatable) otherwise.
     // x27 : context pointer (cp).
     // x28 : pointer cage base register (kPtrComprCageBaseRegister).
     // x29 : frame pointer (fp).
@@ -4451,6 +4488,29 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
                                ArgvMode argv_mode, bool builtin_exit_frame,
                                bool switch_to_central_stack) {
   ASM_LOCATION("CEntry::Generate entry");
+
+  // Arm the root register (x26) at the top of the C entry and, under green mode,
+  // PRESERVE the incoming execution-state register (x25) rather than reloading
+  // it from the shared mirror. CEntry is reached two ways: (a) from a generated
+  // JS or runtime routine whose prologue already armed x25 via the JS entry, and
+  // (b) directly from JITted wasm code via an unadorned "blr", which runs no
+  // JS/routine prologue. The exit frame (EnterExitFrame below) stores c_entry_fp
+  // and js_entry_sp through the execution fields of THIS worker's ExecutionState
+  // block ([x25]), and ER::isolate_address() is a root-relative load needing x26
+  // armed. x26 is the isolate root -- identical across every OS worker of one
+  // shared green heap -- so arming it unconditionally is safe and IS mandatory on
+  // the wasm path (where x26 was scratch). x25, however, is per-worker; arming it
+  // from the shared mirror would desync it under parallel -- the reader race the
+  // whole per-worker-arming effort removes. Candidate 1 resolves the wasm path:
+  // x25 is excluded from Liftoff's
+  // cache-reg list under this flag (so a wasm blr carries the caller's x25
+  // through the register), and the JS path keeps x25 callee-saved. Both leave
+  // x25 correct on entry, so CEntry preserves it. x26/x25 are not the CEntry
+  // input args (x0=argc, x1=target, x11=argv), so incoming args are untouched.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // arm_execution_state=false: keep the incoming per-worker x25, arm only x26.
+  __ InitializeRootRegister(/*arm_execution_state=*/false);
+#endif
 
   using ER = ExternalReference;
 

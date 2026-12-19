@@ -114,8 +114,16 @@ class WasmLiftoffFrameConstants : public TypedFrameConstants {
 // registers (see liftoff-assembler-defs.h).
 class WasmDebugBreakFrameConstants : public TypedFrameConstants {
  public:
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // X2 site 7 sync: mirrors kLiftoffAssemblerGpCacheRegs (r12 dropped under the
+  // green flag -- see liftoff-assembler-defs.h). WasmDebugBreak pushes and
+  // restores exactly the Liftoff GP cache regs, so the two lists must agree.
+  static constexpr RegList kPushedGpRegs = {rax, rcx, rdx, rbx, rsi,
+                                            rdi, r8,  r9,  r15};
+#else
   static constexpr RegList kPushedGpRegs = {rax, rcx, rdx, rbx, rsi,
                                             rdi, r8,  r9,  r12, r15};
+#endif
 
   static constexpr DoubleRegList kPushedFpRegs = {xmm0, xmm1, xmm2, xmm3,
                                                   xmm4, xmm5, xmm6, xmm7};

@@ -1,0 +1,30 @@
+# Native x64 (AMD64) build verification for the green-threads fork.
+#
+# Docker-on-Apple-Silicon is QEMU-emulated (~7x slower, 2 CPU/3.8GB VM) and
+# stays probe-only (tools/green-threads-x64/docker-probe.sh); this workflow
+# is the full-build + smoke path on a native x64 runner. Trigger manually
+# from the Actions tab on the working branch until X0 of
+# plans/green-threads-x64-port-plan.md lands, then add a push trigger.
+name: x64 build verification (green-threads)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: x64 full build + smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: Configure (x64 native)
+        run: python3 configure.py --ninja
+      - name: Build node
+        run: ninja -C out/Release node -j4 2>&1 | tee /tmp/build.log
+      - name: Build-log error scan
+        if: always()
+        run: |
+          grep -E 'error:|undefined reference|LINK node|ninja: build stopped' /tmp/build.log | tail -40 || true
+      - name: Smoke
+        run: |
+          ./out/Release/node -p "process.arch + ' ' + process.platform"
+          ./out/Release/node -e "try { const g = require('green_threads'); console.log('GREEN_THREADS_ON:', typeof g.spawn === 'function'); } catch (e) { console.log('GREEN_THREADS_OFF (expected until the x64 port lands):', e.code || e.message); }"

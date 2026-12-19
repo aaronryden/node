@@ -21,7 +21,28 @@ void GetRootCertificates(
 
 X509_STORE* NewRootCertStore(Environment* env);
 
+// COMPARISON-ONLY: returns a BORROWED pointer to the Environment's root cert
+// store, valid only for the duration of the comparison expression it
+// participates in -- never dereference it or retain it across a concurrent
+// reset. Installing callers must use AcquireRootCertStore() instead.
 X509_STORE* GetOrCreateRootCertStore(Environment* env);
+
+// Returns an OWNED reference (X509_STORE_up_ref'd) to the Environment's
+// current root cert store, building it on first use and registering the
+// per-Environment cleanup hook exactly once. Acquisition and up_ref are
+// atomic with respect to a concurrent reset (both happen under the state
+// mutex), so the result is safe to hand to SSL_CTX_set_cert_store(), which
+// takes ownership of the passed reference. CHECK_NOT_NULL(env).
+X509_STORE* AcquireRootCertStore(Environment* env);
+
+// Internal reset entry (tls.setDefaultCACertificates native side and cctest).
+// TAKES OWNERSHIP of the vector AND of every slot: each slot must hold
+// exactly one independently owned X509 reference -- an already-owned parse
+// result serves as that slot's reference without an extra up_ref, and each
+// additional alias needs its own X509_up_ref. The vector is deleted
+// internally. An empty vector resets to no user certs: the store is freed
+// and rebuilt lazily on the next acquire. CHECK_NOT_NULL(env).
+void ResetRootCertStoreForEnv(Environment* env, std::vector<X509*>* user_certs);
 
 ncrypto::BIOPointer LoadBIO(Environment* env, v8::Local<v8::Value> v);
 

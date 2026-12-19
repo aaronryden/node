@@ -229,7 +229,21 @@ class V8_EXPORT_PRIVATE MacroAssembler : public MacroAssemblerBase {
   }
   void LeaveFrame(StackFrame::Type type);
 
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // arm_execution_state=false lets CEntry keep its incoming per-worker x25
+  // instead of reloading it from the shared mirror (the reader race that
+  // desyncs x25 under parallel). Default true preserves the serial green path.
+  inline void InitializeRootRegister(bool arm_execution_state = true);
+#else
   inline void InitializeRootRegister();
+#endif
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // Arm the per-worker execution-state base register (kExecutionStateRegister,
+  // x25) next to the root register. Both are armed together and both are
+  // callee-saved, so x25 is valid on exactly the entry windows where kRootRegister
+  // is, and both survive across C boundaries. See InitializeRootRegister.
+  inline void InitializeExecutionStateRegister();
+#endif
 
   void Mov(const Register& rd, const Operand& operand,
            DiscardMoveMode discard_mode = kDontDiscardForSameWReg);
@@ -1084,6 +1098,17 @@ class V8_EXPORT_PRIVATE MacroAssembler : public MacroAssemblerBase {
   void LoadRootRegisterOffset(Register destination, intptr_t offset) final;
   void LoadRootRelative(Register destination, int32_t offset) final;
   void StoreRootRelative(int32_t offset, Register value) final;
+
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+  // Access an execution-state field (context / exception / handler / c_entry_fp /
+  // js_entry_sp / ...) of the worker whose kExecutionStateRegister base is
+  // currently loaded, via   kExecutionStateRegister + ExecutionState::FieldOffset(id)
+  // -- the same offset generated code bakes, but rebased on the per-worker
+  // execution-state register instead of kRootRegister.
+  void LoadExecutionField(Register destination, IsolateFieldId id);
+  void StoreExecutionField(IsolateFieldId id, Register value);
+  void LoadExecutionFieldAddress(Register destination, IsolateFieldId id);
+#endif
 
   void PreCheckSkippedWriteBarrier(Register object, Register value,
                                    Register scratch, Label* ok);

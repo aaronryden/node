@@ -513,6 +513,11 @@ DirectHandle<NativeContext> HandleScopeImplementer::LastEnteredContext() {
   return direct_handle(entered_contexts_.back(), isolate_);
 }
 
+DirectHandle<NativeContext> HandleScopeImplementer::EnteredContextAt(size_t i) {
+  if (i >= entered_contexts_.size()) return {};
+  return direct_handle(entered_contexts_.at(i), isolate_);
+}
+
 }  // namespace internal
 }  // namespace v8
 

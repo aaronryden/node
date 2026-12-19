@@ -22,7 +22,16 @@ namespace detail {
 
 // Avoid using kScratchRegister(==r10) since the macro-assembler doesn't use
 // this scope and will conflict.
+#ifdef V8_ENABLE_GREEN_WORKER_EXECUTION_STATE
+// X2 site 8: r12 is the execution-state transport register under the green flag
+// (register-x64.h ALLOC_R12), so it is dropped from the Baseline scratch pool
+// (mirroring arm64's x25 drop). The remaining four are ample: every
+// AcquireScratch site in baseline/x64 takes at most a few per (possibly nested)
+// scope, well under kNumScratchRegisters.
+static constexpr Register kScratchRegisters[] = {r8, r9, r11, r15};
+#else
 static constexpr Register kScratchRegisters[] = {r8, r9, r11, r12, r15};
+#endif
 static constexpr int kNumScratchRegisters = arraysize(kScratchRegisters);
 
 }  // namespace detail
